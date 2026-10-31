@@ -1,7 +1,8 @@
 /*
  * Built-in IOMobileFramebuffer for PEARL: the ABL's continuous-splash
- * framebuffer (1088x2460 a8r8g8b8 in RAM, the panel scans it out by
- * itself) as the main display, driven by CoreAnimation's CPU renderer.
+ * framebuffer (1080x2460 visible, 1088-pixel pitch, a8r8g8b8 in RAM; the
+ * panel scans it out by itself) as the main display, driven by
+ * CoreAnimation's CPU renderer.
  *
  * IOMobileFramebuffer.framework (iOS 16.7) counts /arm-io children with
  * device_type "display-subsystem", waits for that many services matching
@@ -76,7 +77,7 @@ enum {
  * screens (UIKit: "No status bar visual provider for screen", the red
  * rdar://45025538 bar for 360x800 points). The display is therefore
  * presented as the iPhone X panel, 1125x2436 (375x812 points @3x), and the
- * centered 1088x2460 part of it is shown on the 1088x2460 panel.
+ * centered 1080x2460 part of it is shown on the 1080x2460 panel.
  * Boot-arg pearlfb_native=1 presents the real panel size instead.
  */
 #define PEARL_FB_LOGICAL_W              1125

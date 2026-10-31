@@ -9,11 +9,12 @@
  * working pearl bring-up reference paints straight at that address over the
  * inherited window and its text console appears on the panel, so the geometry
  * below is taken from it rather than inferred:
- *   FB_BASE 0xFE14F000, FB_W 1088, FB_H 2460, FB_STRIDE 1088*4, a8r8g8b8
+ *   FB_BASE 0xFE14F000, visible 1080x2460, pitch 1088*4, a8r8g8b8
+ * The panel's DRM mode is 1080x2460; the extra 8 pixels are row padding.
  * No display-controller or panel submission is needed; the panel keeps
  * scanning the buffer LK set up.
  */
-#define PEARL_FB_WIDTH 1088U
+#define PEARL_FB_WIDTH 1080U
 #define PEARL_FB_HEIGHT 2460U
 #define PEARL_FB_STRIDE (1088U * 4U)
 #define PEARL_FB_FORMAT LK_PIXEL_ARGB8888
