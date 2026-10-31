@@ -155,11 +155,19 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
             if (i >= 10) name[at++] = '1';
             name[at++] = '0' + i % 10; name[at] = 0;
             unsigned char affinity[8], midr[8];
-            lk_u32 core=i,die=0;
+            /* The live pearl capture reports three hardware clusters:
+             * four A55 cores (cluster 0, cores 0-3), three A78 cores
+             * (cluster 1, cores 0-2) and one prime A78 (cluster 2, core 0).
+             * XNU's PEARL profile has two scheduler clusters, so publish the
+             * A55s as E and all A78s (including the prime) as P. */
+            lk_u32 core = (i < 4) ? i : (i < 7 ? i - 4 : 0);
+            lk_u32 die = (i < 4) ? 0 : (i < 7 ? 1 : 2);
+            lk_u32 cluster_type = (i < 4) ? 'E' : 'P';
             put64(affinity, lk_smp_cpus[i].target); put64(midr, lk_smp_cpus[i].midr);
             if (lk_adt_begin(&w, name) || lk_adt_string(&w, "device_type", "cpu") ||
                 lk_adt_string(&w, "compatible", "arm,armv8") ||
                 lk_adt_property(&w, "reg", affinity, 8) || lk_adt_property(&w, "midr", midr, 8) ||
+                lk_adt_property(&w, "cluster-type", &cluster_type, 4) ||
                 lk_adt_property(&w,"cluster-core-id",&core,4) || lk_adt_property(&w,"die-cluster-id",&die,4) ||
                 lk_adt_property(&w, "timebase-frequency", &env->counter_frequency, 4) ||
                 lk_adt_string(&w, "state", lk_smp_cpus[i].target == env->boot_affinity ? "running" : "halted") ||
