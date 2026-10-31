@@ -23,8 +23,29 @@ def arguments(args, root=ROOT):
     # The kernel uses its own __mod_term_func lifecycle, including kext unload.
     if any(arg.endswith((".cpp", ".cc", ".cxx")) for arg in result):
         result += ["-mllvm", "-disable-atexit-based-global-dtor-lowering"]
+    # Pin the ISA baseline to the target core instead of patching individual
+    # features out of XNU's VMAPPLE profile. Cortex-A55 (and the A78 in the
+    # same cluster) are ARMv8.2: no PAuth, no LRCPC, no TLBIRANGE, no SSBS2.
+    # With this baseline clang refuses to emit them, so unsupported
+    # instructions fail at build time rather than trapping on the device.
+    filtered = []
+    skip = False
+    for arg in result:
+        if skip:
+            skip = False
+            continue
+        if arg == "-arch":
+            skip = True
+            continue
+        if arg.startswith("-march=") or arg.startswith("-mcpu="):
+            continue
+        filtered.append(arg)
+    filtered += ["-arch", "arm64"]
+    if not any(arg.endswith((".s", ".S")) for arg in result):
+        filtered += ["-march=armv8.2-a", "-mcpu=cortex-a55"]
+
     return ["--target=arm64-apple-macos13.5", "-DYUKINO_EXPERIMENTAL_CLANG=1",
-            "-include", str(root / "build/linux/compiler-compat.h"), *result]
+            "-include", str(root / "build/linux/compiler-compat.h"), *filtered]
 
 
 if __name__ == "__main__":

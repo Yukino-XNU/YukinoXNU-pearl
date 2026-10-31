@@ -248,7 +248,9 @@ def bootstrap(manifest, jobs):
     obj = TOOLS / "obj/unifdef"
     obj.mkdir(parents=True, exist_ok=True)
     (obj / "version.h").write_text('"@(#) $Version: unifdef-2.12 $\\n"\n')
-    run(["gcc", "-O2", "-I" + str(obj), sources["unifdef"] / "unifdef.c", "-o", TOOLS / "bin/unifdef"], "unifdef-build")
+    # GCC 15+ defaults to gnu23, where `constexpr` is a keyword and unifdef's
+    # historical variable name no longer parses. Pin the C dialect explicitly.
+    run(["gcc", "-std=gnu11", "-O2", "-I" + str(obj), sources["unifdef"] / "unifdef.c", "-o", TOOLS / "bin/unifdef"], "unifdef-build")
     (TOOLS / "receipt.json").write_text(json.dumps({"manifest_sha256": digest(MANIFEST),
                                                   "kernel_support_archive": False}, indent=2) + "\n")
 
@@ -367,6 +369,33 @@ def stage_hid(source, manifest):
         shutil.copy2(ROOT/"application/hid"/source_name,target/target_name)
 
 
+def apply_source_overlay(source, device_config=None):
+    """Copy a device/SoC source overlay over the patched tree, last.
+
+    Bring-up ports carry files that are not upstreamed and edit files that are
+    also touched by the shared patch series. Keeping those exact sources in
+    <device>/xnu/source makes the resulting kernel reproducible without
+    encoding every experiment as a fuzzy patch.
+    """
+    config = Path(device_config or selected_device()).resolve()
+    values = {}
+    for line in config.read_text().splitlines():
+        match = re.fullmatch(r"\s*(SOC_VENDOR|SOC)\s*:=\s*([A-Za-z0-9_-]+)\s*(?:#.*)?", line)
+        if match:
+            values[match[1]] = match[2]
+    overlays = (ROOT / "platform" / values["SOC_VENDOR"] / values["SOC"] / "xnu/source",
+                config.parent / "xnu/source")
+    for overlay in overlays:
+        if not overlay.is_dir():
+            continue
+        for path in sorted(overlay.rglob("*")):
+            if not path.is_file():
+                continue
+            target = source / path.relative_to(overlay)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+
+
 def stage_sdk(manifest):
     sdk = OUT / "sdk"
     sources = {name: ROOT / "build/tools" / pin["directory"] for name, pin in manifest["sources"].items()}
@@ -412,12 +441,21 @@ def make_options(source, jobs):
                "TARGET_CONFIGS": "RELEASE ARM64 VMAPPLE", "VERBOSE": "YES", "RC_DARWIN_KERNEL_VERSION": "22.6.0"}
     # Upstream tracks command-line flags, including for assembly. Changing our
     # wrappers/profile must invalidate objects just like changing the compiler.
-    options["OTHER_CFLAGS"] = ("-DYUKINO_BUILD_ABI_HASH=" + build_fingerprint()[:16] +
+    device_cfg = native_configuration(str(selected_device()))
+    pstore_console = device_cfg.get("XNU_PSTORE_CONSOLE", "0")
+    staged_includes = "".join(" -I" + str(source / item) for item in (
+        "libkern/crypto/yukino_bearssl/src",
+        "libkern/crypto/yukino_bearssl/inc",
+        "bsd/pthread/yukino_provider",
+        "bsd/pthread/yukino_provider/include",
+        "bsd/pthread/yukino_provider/private"))
+    options["OTHER_CFLAGS"] = ("-DYUKINO_BUILD_ABI_HASH=" + build_fingerprint()[:16] + staged_includes +
+                              " -DYUKINO_PSTORE_CONSOLE=" + str(pstore_console) + " -DYUKINO_KEEP_BOOTSTRAP_MAP=1" +
                               " -I" + str(ROOT / "application/include") +
                               "".join(" -I" + str(ROOT / item) for item in
                                       native_configuration(str(selected_device()))["PLATFORM_INCLUDES"].split()) +
                               " -I" + str(source / "iokit/Kernel/arm/yukino_hid"))
-    warnings = "unused-parameter missing-field-initializers unknown-warning-option deprecated-declarations unused-but-set-variable enum-enum-conversion enum-conversion reserved-identifier single-bit-bitfield-constant-conversion null-pointer-subtraction invalid-offsetof gnu-folding-constant reorder-init-list void-pointer-to-enum-cast void-pointer-to-int-cast pointer-to-int-cast sign-compare c99-designator cast-function-type-strict"
+    warnings = "address-of-packed-member misleading-indentation unused-parameter missing-field-initializers unknown-warning-option deprecated-declarations unused-but-set-variable enum-enum-conversion enum-conversion reserved-identifier single-bit-bitfield-constant-conversion null-pointer-subtraction invalid-offsetof gnu-folding-constant reorder-init-list void-pointer-to-enum-cast void-pointer-to-int-cast pointer-to-int-cast sign-compare c99-designator cast-function-type-strict"
     options["WARNFLAGS_STD"] = "-Wall -Wextra -Werror " + " ".join("-Wno-" + name for name in warnings.split())
     for name in ("strip", "lipo", "libtool", "otool", "nm", "nmedit"):
         options[name.upper()] = TOOLS / ("bin/arm64-apple-darwin22-" + name)
@@ -562,6 +600,7 @@ def main():
         stage_crypto(source, manifest)
         stage_hfs(source, manifest)
         stage_hid(source, manifest)
+        apply_source_overlay(source)
         stage_sdk(manifest)
         install = TOOLS / "bin/install"
         install.unlink(missing_ok=True)

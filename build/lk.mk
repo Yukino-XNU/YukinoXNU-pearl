@@ -38,6 +38,9 @@ endif
 ifeq ($(DIAGNOSTIC),ramoops-display)
 DIAGNOSTIC_FLAGS += -DLK_DIAGNOSTIC_DISPLAY
 endif
+ifeq ($(DIAGNOSTIC),probe)
+DIAGNOSTIC_FLAGS += -DLK_DIAGNOSTIC_PROBE -DLK_DIAGNOSTIC_RAMOOPS
+endif
 endif
 LK_XNU_BOOTSTRAP ?= 0
 ifeq ($(LK_XNU_BOOTSTRAP),1)
@@ -163,6 +166,7 @@ DEPFILES += $(OUT)/build/tests/irq_entry.c.d $(OUT)/build/tests/secure_rng_entry
 CFLAGS := $(TARGET_FLAGS) $(DIAGNOSTIC_FLAGS) $(PLATFORM_FLAGS) $(DEBUG_FLAGS) \
           -DLK_BUILD_PROFILE='"$(TOOLCHAIN)/$(DIAGNOSTIC)/$(BUILD_MODE)"' -march=armv8-a -ffreestanding -fno-builtin \
           -DLK_SOC_VENDOR='"$(SOC_VENDOR)"' -DLK_SOC_NAME='"$(SOC)"' \
+          -DLK_DEVICE_CODENAME='"$(or $(DEVICE_CODENAME),$(DEVICE))"' \
           -fno-stack-protector -fpie -fvisibility=hidden -ffunction-sections -fdata-sections -mgeneral-regs-only -mstrict-align \
           -Wall -Wextra -Werror $(APP_INCLUDE_FLAGS) $(PLATFORM_INCLUDE_FLAGS) -MMD -MP
 
@@ -176,7 +180,7 @@ export LK_CFG_DEVICE_CONFIG := $(DEVICE_CONFIG)
 $(OUT)/build-config.json: force-lk-config build/stamp.py
 	@python3 build/stamp.py "$@"
 
-.PHONY: all toolchain xnu-source xnu-linux xnu-linux-tools xnu-linux-headers xnu-linux-smoke xnu-bundle-smoke irq-smoke rng-smoke check smoke test boot boot-v2 clean
+.PHONY: all toolchain xnu-source xnu-linux xnu-linux-tools xnu-linux-headers xnu-linux-smoke xnu-bundle-smoke irq-smoke rng-smoke check smoke test boot boot-v2 boot-v4 clean
 all: $(OUT)/lk.bin
 
 .PHONY: ios-tools
@@ -195,6 +199,7 @@ xnu-linux:
 # format, resize or select a root device for normal/probe builds.
 XNU_BUILD_OUT ?= out/$(DEVICE)/xnu/linux
 XNU_JOBS ?= 8
+BOOT_PAD ?= 0
 XNU_KERNEL ?= $(XNU_BUILD_OUT)/kernel
 XNU_STORAGE_STATS ?= 0
 XNU_TOUCH_DEBUG ?= 0
@@ -398,6 +403,18 @@ boot-v2: all
 		$(if $(BOOT_PARTITION_SIZE),--partition-size "$(BOOT_PARTITION_SIZE)") \
 		$(if $(BOOT_KERNEL_COMPRESSION),--compression "$(BOOT_KERNEL_COMPRESSION)") \
 		--output $(OUT)/lk-boot-v2.img --report $(OUT)/lk-boot-v2.json
+
+# Android boot header v4: preserve the captured stock header page and the
+# vendor_boot DT table; no load addresses or signature are synthesized.
+boot-v4: all
+	@test -n "$(BOOT_HEADER)" -a -n "$(VENDOR_BOOT)" || { echo 'Set BOOT_HEADER and VENDOR_BOOT to captured originals'; exit 1; }
+	python3 build/pack-boot-v4.py --header "$(BOOT_HEADER)" --vendor-boot "$(VENDOR_BOOT)" \
+		--kernel $(OUT)/lk.bin $(if $(LIVE_FDT),--live-fdt "$(LIVE_FDT)") \
+		$(if $(XNU_PAYLOAD),--ramdisk "$(XNU_PAYLOAD)") \
+		$(if $(BOOT_PARTITION_SIZE),--partition-size "$(BOOT_PARTITION_SIZE)") \
+		$(if $(BOOT_KERNEL_COMPRESSION),--compression "$(BOOT_KERNEL_COMPRESSION)") \
+		$(if $(filter 1,$(BOOT_PAD)),--pad) \
+		--output $(OUT)/lk-boot-v4.img --report $(OUT)/lk-boot-v4.json
 
 smoke: out/tests/simplefb_test out/tests/xnu_test
 	$(MAKE) DEVICE=qemu-virt DEVICE_CONFIG=devices/qemu-virt/device.mk OUT=$(QEMU_OUT) LK_XNU_BOOTSTRAP=0 DIAGNOSTIC=none LK_RNG_TEST=0 XNU_BUNDLE= all $(QEMU_OUT)/exception.bin $(QEMU_OUT)/smp.bin $(QEMU_OUT)/main-handoff.bin $(QEMU_OUT)/menu.bin $(QEMU_OUT)/xnu-flow.bin

@@ -135,12 +135,7 @@ def empty_ramdisk():
     return gzip_payload(cpio + bytes((-len(cpio)) % 4))
 
 
-def pack_v2(header, kernel, vendor, live_fdt=None, ramdisk=None, compression="gzip", partition_size=None):
-    if (len(header) < 1584 or header[:8] != b"ANDROID!" or
-            struct.unpack_from("<I", header, 40)[0] != 4 or
-            struct.unpack_from("<I", header, 20)[0] != 1584 or
-            not struct.unpack_from("<I", header, 8)[0] or struct.unpack_from("<I", header, 12)[0]):
-        raise ValueError("expected the captured kernel-only boot v4 header, not init_boot")
+def validate_lk(kernel):
     if (len(kernel) < 68 or len(kernel) >= 1 << 32 or kernel[56:60] != b"ARM\x64" or
             struct.unpack_from("<Q", kernel, 16)[0] != len(kernel) or
             struct.unpack_from("<I", kernel)[0] & 0xFC000000 != 0x14000000):
@@ -151,6 +146,20 @@ def pack_v2(header, kernel, vendor, live_fdt=None, ramdisk=None, compression="gz
     if (not 64 <= displacement * 4 < len(kernel) or offset != 0x80000 or flags != 8 or
             any((reserved, r2, r3, r4, pe))):
         raise ValueError("unsupported lk entry header")
+
+
+def boot_v4_header(header, allow_ramdisk=False):
+    if (len(header) < 1584 or header[:8] != b"ANDROID!" or
+            struct.unpack_from("<I", header, 40)[0] != 4 or
+            struct.unpack_from("<I", header, 20)[0] != 1584 or
+            not struct.unpack_from("<I", header, 8)[0] or
+            (not allow_ramdisk and struct.unpack_from("<I", header, 12)[0])):
+        raise ValueError("expected the captured kernel-only boot v4 header, not init_boot")
+
+
+def pack_v2(header, kernel, vendor, live_fdt=None, ramdisk=None, compression="gzip", partition_size=None):
+    boot_v4_header(header)
+    validate_lk(kernel)
     source = vendor_info(vendor)
     if live_fdt is not None:
         live = set(fdt_info(live_fdt)["compatible"])
@@ -192,4 +201,55 @@ def pack_v2(header, kernel, vendor, live_fdt=None, ramdisk=None, compression="gz
     result.extend(bytes((-len(result)) % page))
     if partition_size is not None and (partition_size <= 0 or len(result) > partition_size):
         raise ValueError("boot image exceeds the device boot partition size")
+    return bytes(result), source
+
+
+def pack_v4(header, kernel, vendor, live_fdt=None, ramdisk=None, compression="gzip",
+            partition_size=None, pad_to_partition=False):
+    """Preserve the stock v4 boot header and replace kernel/ramdisk.
+
+    v4 boot images carry no load addresses or DTB; the bootloader takes those
+    from the stock vendor_boot. No AVB signature is copied or forged, so the
+    target must accept unsigned images (verified unlocked/orange state).
+    """
+    boot_v4_header(header, allow_ramdisk=True)
+    validate_lk(kernel)
+    source = vendor_info(vendor)
+    if live_fdt is not None:
+        live = set(fdt_info(live_fdt)["compatible"])
+        if not live or not any(live.intersection(entry["compatible"]) for entry in source["dtb"]["entries"]):
+            raise ValueError("vendor DTB does not match live FDT compatible")
+    ramdisk = empty_ramdisk() if ramdisk is None else ramdisk
+    if not ramdisk or len(ramdisk) >= 1 << 32:
+        raise ValueError("non-empty bounded ramdisk required")
+    # Android enters the kernel at the vendor_boot kernel_addr, and the stock
+    # Image declares text_offset 0 for exactly that reason. The lk Image is
+    # linked for QEMU's loader, which wants 0x80000, so the copy that goes into
+    # the boot image is re-stamped: the vendor LK computes kernel_addr +
+    # text_offset, and 0x80000 lands past the 406 KB image.
+    kernel = bytearray(kernel)
+    struct.pack_into("<Q", kernel, 8, 0)
+    kernel = bytes(kernel)
+    # The stock bootloader gunzips this slot unconditionally: a raw Image is
+    # rejected with "gzip header is not correct" before any entry is reached.
+    if compression == "gzip": kernel = gzip_payload(kernel)
+    elif compression != "none": raise ValueError("unsupported kernel compression")
+
+    page = 4096  # boot header v3/v4 fixes the page size at 4096.
+    result = bytearray(header[:page])
+    struct.pack_into("<I", result, 8, len(kernel))
+    struct.pack_into("<I", result, 12, len(ramdisk))
+    struct.pack_into("<I", result, 20, 1584)
+    struct.pack_into("<I", result, 40, 4)
+    struct.pack_into("<I", result, 1580, 0)  # no signature is copied
+    result[1584:page] = bytes(page - 1584)
+    result.extend(bytes((-len(result)) % page)); result.extend(kernel)
+    result.extend(bytes((-len(result)) % page)); result.extend(ramdisk)
+    result.extend(bytes((-len(result)) % page))
+    if partition_size is not None and (partition_size <= 0 or len(result) > partition_size):
+        raise ValueError("boot image exceeds the device boot partition size")
+    if pad_to_partition:
+        if partition_size is None:
+            raise ValueError("padding requires a captured partition size")
+        result.extend(bytes(partition_size - len(result)))
     return bytes(result), source
