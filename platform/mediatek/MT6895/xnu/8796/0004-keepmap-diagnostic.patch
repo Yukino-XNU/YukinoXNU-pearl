@@ -1,0 +1,20 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2325,9 +2325,17 @@
+     if (yukino_fb && yukino_console_activate() != 1)
+         panic("YukinoXNU: final console activation failed");
+     yukino_trace_fault_leave();
++#if defined(YUKINO_KEEP_BOOTSTRAP_MAP)
++	/* Bring-up diagnostic: keep the bootstrap V=P mapping so the kernel can
++	 * still reach the panel and the LK console while the real console is
++	 * being brought up. Revert once the kernel boots with its own tables. */
++#else
+ 	yukino_trace_disable();
+ #endif
++#endif
++#if !defined(YUKINO_KEEP_BOOTSTRAP_MAP)
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
++#endif
+ 
+ 	flush_mmu_tlb();
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)

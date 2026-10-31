@@ -19,6 +19,12 @@ void lk_hardware_detect(const struct lk_hardware_layout *layout,
         info->dram_status = lk_emi_v2_capacity(layout, io, &info->dram);
 }
 
+__attribute__((weak)) int lk_platform_hardware_known(struct lk_hardware_info *info)
+{
+    (void)info;
+    return -1;
+}
+
 static int read32(lk_u64 address, lk_u32 *value, void *context)
 {
     (void)context;

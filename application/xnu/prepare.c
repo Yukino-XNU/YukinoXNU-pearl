@@ -170,6 +170,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
     if (profile->resources) {
         struct lk_xnu_io io = {0};
         if (profile->resources(env->tree, &io))return -1;
+        io.timebase_frequency=env->counter_frequency;
         if(ios_mode(command)){io.framebuffer=env->framebuffer;io.display_dpi=env->display_dpi;}
         if(lk_xnu_write_io(&w,&io))return -1;
     }
@@ -214,21 +215,26 @@ void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
     struct lk_xnu_profile profile = {0};
     lk_platform_xnu_profile(&profile);
     if (profile.single_cpu) {
-        /* Require an explicit payload; never silently override CPU options. */
+        /* Require an explicit payload; never silently override CPU options.
+         * LK already brings every core up (PSCI selftest 8/8), so any cpus=
+         * value up to the hardware count is acceptable. */
         const char *p = payload.command_line;
-        int one = 0;
+        int cpus_seen = 0;
         while (*p) {
             while (*p == ' ') ++p;
             const char *word = p;
             while (*p && *p != ' ') ++p;
             if (p - word >= 5 && word[0] == 'c' && word[1] == 'p' && word[2] == 'u' &&
                 word[3] == 's' && word[4] == '=') {
-                if (p - word != 6 || word[5] != '1' || one++) {
-                    blocked(boot, LK_XNU_UNSUPPORTED, "XNU bring-up requires exactly cpus=1"); return;
+                unsigned value = 0;
+                const char *q = word + 5;
+                while (q < p && *q >= '0' && *q <= '9') value = value * 10 + (unsigned)(*q++ - '0');
+                if (q != p || value < 1 || value > 8 || cpus_seen++) {
+                    blocked(boot, LK_XNU_UNSUPPORTED, "XNU cpus= must be 1..8"); return;
                 }
             }
         }
-        if (!one) { blocked(boot, LK_XNU_UNSUPPORTED, "XNU bring-up requires cpus=1"); return; }
+        if (!cpus_seen) { blocked(boot, LK_XNU_UNSUPPORTED, "XNU cpus= missing"); return; }
     }
     lk_u64 tail = LK_XNU_METADATA_SIZE + ((payload.ramdisk_size + LK_XNU_PAGE_SIZE - 1) & ~(LK_XNU_PAGE_SIZE - 1));
     if(!env || !env->actual_ram){blocked(boot,LK_XNU_HANDOFF_MISSING,"Hardware RAM size unavailable");return;}
@@ -285,11 +291,19 @@ void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
     /* Sparse RAM apertures can contain the reserved display in their physical
      * span. Keep bootstrap identity-TTE collision checks intact; the native
      * vc console takes over after arm_vm_init without a retained LK capsule. */
-    if (env->trace && !profile.sparse_memory) {
+    /* Keep the early-trace capsule even for a sparse map: the kernel dies in
+     * ARM VM init long before its native VC takes over, so suppressing the
+     * capsule leaves no output at all. The capsule blocks are checked against
+     * the identity TTE span below, so a real collision still fails safely. */
+    if (env->trace) {
         struct lk_xnu_trace_config trace = *env->trace;
         if (!profile.trace_io || profile.trace_io(env->tree, &trace.io) ||
+            /* The capsule validates that the handoff stack sits inside the
+             * kernel range, so pass the real allocation span (image plus the
+             * args/metadata block) instead of the VM window, which ends at
+             * image.size and stops short of the stack. */
             lk_xnu_trace_build((void *)(lk_uptr)(boot->args + LK_XNU_TRACE_OFFSET), &trace, map,
-                (struct lk_memory_range){base, window}, boot->stack_top)) {
+                (struct lk_memory_range){base, boot->stack_top - base}, boot->stack_top)) {
             blocked(boot, LK_XNU_HANDOFF_MISSING, "XNU early trace resources refused"); return;
         }
     }

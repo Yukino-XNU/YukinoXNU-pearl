@@ -1,0 +1,576 @@
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -676,6 +676,9 @@
+ void
+ cpu_init(void)
+ {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	extern void yukino_trace_stage(unsigned);
++#endif
+ 	cpu_data_t     *cdp = getCpuDatap();
+ 	arm_cpu_info_t *cpu_info_p;
+ 
+@@ -688,8 +691,17 @@
+ 		cdp->rtclock_timer.deadline = EndOfAllTime;
+ 
+ 		if (cdp == &BootCpuData) {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++			yukino_trace_stage(0x90);
++#endif
+ 			do_cpuid();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++			yukino_trace_stage(0x91);
++#endif
+ 			do_mvfpid();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++			yukino_trace_stage(0x92);
++#endif
+ 		} else {
+ 			/*
+ 			 * We initialize non-boot CPUs here; the boot CPU is
+@@ -698,10 +710,19 @@
+ 			pmap_cpu_data_init();
+ 		}
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0x93);
++#endif
+ 		do_cacheid();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0x94);
++#endif
+ 
+ 		/* ARM_SMP: Assuming identical cpu */
+ 		do_debugid();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0x95);
++#endif
+ 
+ 		cpu_info_p = cpuid_info();
+ 
+@@ -734,7 +755,13 @@
+ 	kpc_idle_exit();
+ #endif /* KPC */
+ #if MONOTONIC
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0x96);
++#endif
+ 	mt_cpu_up(cdp);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0x97);
++#endif
+ #endif /* MONOTONIC */
+ }
+ 
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -740,6 +740,7 @@
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
+ 	yukino_trace_map
+ 	yukino_trace_mark 2
++	yukino_trace_mark 0xbb		/* identity: this build reached the map */
+ #endif
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+@@ -816,6 +817,9 @@
+ 	isb
+ 	tlbi	vmalle1
+ 	dsb		ish
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_mark 0xbc		/* identity: MMU attributes installed */
++#endif
+ 
+ 
+ #if defined(BCM2837)
+@@ -878,11 +882,17 @@
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_mark 0xbd		/* about to enable the MMU */
++#endif
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb sy
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_mark 0xbe		/* MMU is on */
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
+ 	cbnz x21, 8f
+ 	yukino_trace_mark 3, 1
+ 8:
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -379,12 +379,24 @@
+ #endif
+ 
+ #if __arm64__
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x62);
++#endif
+ 	configure_timer_apple_regs();
+ 	wfe_timeout_configure();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x63);
++#endif
+ 	wfe_timeout_init();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x64);
++#endif
+ 
+ 	configure_misc_apple_boot_args();
+ 	configure_misc_apple_regs();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x65);
++#endif
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	unsigned long const *platform_stall_ptr = NULL;
+@@ -437,14 +449,30 @@
+ 	}
+ #endif
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x66);
++	yukino_trace_stage(0x60);
++#endif
+ 	ml_parse_cpu_topology();
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x61);
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
+ 	yukino_trace_stage(7);
+ #endif
+ 
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x70);
++#endif
+ 	master_cpu = ml_get_boot_cpu_number();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x71);
++#endif
+ 	assert(master_cpu >= 0 && master_cpu <= ml_get_max_cpu_number());
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x72);
++#endif
+ 
+ 	BootCpuData.cpu_number = (unsigned short)master_cpu;
+ 	BootCpuData.intstack_top = (vm_offset_t) &intstack_top;
+@@ -458,10 +486,19 @@
+ 	    + ((uintptr_t)&BootCpuData
+ 	    - (uintptr_t)(args->virtBase)));
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x73);
++#endif
+ 	thread = thread_bootstrap();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x74);
++#endif
+ 	thread->machine.CpuDatap = &BootCpuData;
+ 	thread->machine.pcpu_data_base = (vm_offset_t)0;
+ 	machine_set_current_thread(thread);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x75);
++#endif
+ 
+ 	/*
+ 	 * Preemption is enabled for this thread so that it can lock mutexes without
+@@ -486,14 +523,29 @@
+ 	/*
+ 	 * Initialize the timer callout world
+ 	 */
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x80);
++#endif
+ 	timer_call_init();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x81);
++#endif
+ 
+ 	cpu_init();
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x82);
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
+ 	yukino_trace_stage(10);
+ #endif
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xb0);
++#endif
+ 	processor_bootstrap();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xb1);
++#endif
+ 
+ 	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
+ 		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
+@@ -527,7 +579,13 @@
+ 	}
+ #endif /* SCHED_HYGIENE_DEBUG */
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xb2);
++#endif
+ 	nanoseconds_to_absolutetime(XCALL_ACK_TIMEOUT_NS, &xcall_ack_timeout_abstime);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xb3);
++#endif
+ 
+ #if HAS_BP_RET
+ 	PE_parse_boot_argn("bpret", &bp_ret, sizeof(bp_ret));
+@@ -545,6 +603,25 @@
+ #endif
+ 	arm_vm_init(xmaxmem, args);
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xe0);
++	{
++		/* Android reads this region back as /sys/fs/pstore/console-ramoops-0,
++		 * so a record written here survives a reboot without any LK help.
++		 * pstore is "no-map" in the boot DT, hence the explicit io map. */
++		extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
++		volatile unsigned char *rec =
++		    (volatile unsigned char *)(uintptr_t)ml_io_map(0x48120000, 0x40000);
++		if (rec) {
++			static const char msg[] = "XNU-HELLO-FROM-PEARL\n";
++			*(volatile unsigned int *)(rec + 0) = 0x43474244U; /* 'DBGC' */
++			*(volatile unsigned int *)(rec + 4) = 0;            /* start */
++			*(volatile unsigned long *)(rec + 8) = sizeof(msg) - 1;
++			for (unsigned i = 0; i < sizeof(msg) - 1; ++i) rec[16 + i] = msg[i];
++			yukino_trace_stage(0xe3);
++		}
++	}
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
+     yukino_trace_stage(0x1f);
+ #endif
+ 
+@@ -607,7 +684,13 @@
+ 		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xe1);
++#endif
+ 	PE_create_console();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xe2);
++#endif
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -295,7 +295,14 @@
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+ 	 * Skip this if some other core of the same type has already parsed them.
+ 	 */
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	extern void yukino_trace_stage(unsigned);
++	yukino_trace_stage(0x98);
++#endif
+ 	cluster_type_t cluster_type = ml_get_topology_info()->cpus[ml_get_cpu_number_local()].cluster_type;
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x99);
++#endif
+ 	uint8_t prev_cpuid_cache_info_bitmap = os_atomic_or_orig(&cpuid_cache_info_bitmap,
+ 	    (uint8_t)(1 << cluster_type), acq_rel);
+ 	if (prev_cpuid_cache_info_bitmap & (1 << cluster_type)) {
+@@ -304,7 +311,13 @@
+ 
+ 	cache_info_t *cpuid_cache_info_p = &cpuid_cache_info[cluster_type];
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x9a);
++#endif
+ 	arm_cache_clidr_info.value = machine_read_clidr();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x9b);
++#endif
+ 
+ 	/*
+ 	 * For compatibility purposes with existing callers, let's cache the boot CPU
+@@ -316,8 +329,13 @@
+ 
+ 	/* Select L1 data/unified cache */
+ 
++	yukino_trace_stage(0x9c);
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
++	yukino_trace_stage(0x9d);
+ 	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0x9e);
++#endif
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+@@ -350,6 +368,9 @@
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+ 	    (arm_cache_clidr_info.bits.Ctype2 == 0x4) || (arm_cache_clidr_info.bits.Ctype2 == 0x2)) {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0xa3);
++#endif
+ 		if (arm_cache_clidr_info.bits.Ctype3 == 0x4) {
+ 			/* Select L3 (LLC) if the SoC is new enough to have that.
+ 			 * This will be the second-level cache for the highest-performing ACC. */
+@@ -358,7 +379,13 @@
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0xa4);
++#endif
+ 		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0xa5);
++#endif
+ 
+ 		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+ 		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+@@ -381,7 +408,12 @@
+ 		 * cache geometries (3MB)?
+ 		 */
+ 		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++#if !defined(YUKINO_EXPERIMENTAL_CLANG)
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0xa8);
++#endif
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+ 
+@@ -390,14 +422,23 @@
+ 	}
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0xa6);
++#endif
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+ 		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++		yukino_trace_stage(0xa7);
++#endif
+ 		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+ 		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+ 		/* I cache size */
+ 		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
+ 	}
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xa1);
++#endif
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+ 		cpuid_cache_info_p->c_valid = true;
+ 	} else {
+@@ -407,6 +448,10 @@
+ 		lck_rw_unlock_exclusive(&cpuid_cache_info_lck_rw);
+ 	}
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xa2);
++#endif
++#if !defined(YUKINO_EXPERIMENTAL_CLANG)
+ 	kprintf("%s() - %u bytes %s cache (I:%u D:%u (%s)), %u-way assoc, %u bytes/line\n",
+ 	    __FUNCTION__,
+ 	    cpuid_cache_info_p->c_dsize + cpuid_cache_info_p->c_isize,
+@@ -417,6 +462,10 @@
+ 	    (cpuid_cache_info_p->c_unified) ? "unified" : "separate",
+ 	    cpuid_cache_info_p->c_assoc,
+ 	    cpuid_cache_info_p->c_linesz);
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xa9);
++#endif
+ }
+ 
+ cache_info_t   *
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -191,6 +191,9 @@
+ void
+ processor_bootstrap(void)
+ {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	extern void yukino_trace_stage(unsigned);
++#endif
+ 	/* Initialize PSET node and PSET associated with boot cluster */
+ 	pset_node0.psets = &pset0;
+ 	pset_node0.pset_cluster_type = PSET_SMP;
+@@ -225,14 +228,26 @@
+ 	pset_node0.node_list = &pset_node1;
+ #endif
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc0);
++#endif
+ 	pset_init(&pset0, &pset_node0);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc1);
++#endif
+ 	queue_init(&tasks);
+ 	queue_init(&terminated_tasks);
+ 	queue_init(&threads);
+ 	queue_init(&terminated_threads);
+ 	queue_init(&corpse_tasks);
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc2);
++#endif
+ 	processor_init(master_processor, master_cpu, &pset0);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc3);
++#endif
+ }
+ 
+ /*
+@@ -246,6 +261,9 @@
+ 	int                    cpu_id,
+ 	processor_set_t        pset)
+ {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	extern void yukino_trace_stage(unsigned);
++#endif
+ 	spl_t           s;
+ 
+ 	assert(cpu_id < MAX_SCHED_CPUS);
+@@ -284,25 +302,57 @@
+ 		    running_timer_funcs[i], processor);
+ 		running_timer_clear(processor, i);
+ 	}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc4);
++#endif
+ 	recount_processor_init(processor);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc5);
++#endif
+ 	simple_lock_init(&processor->start_state_lock, 0);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc6);
++#endif
+ 
+ 	s = splsched();
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc7);
++#endif
+ 	pset_lock(pset);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xc8);
++#endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xce);
++#endif
+ 	bit_set(pset->cpu_bitmask, cpu_id);
+ 	bit_set(pset->recommended_bitmask, cpu_id);
+ 	bit_set(pset->primary_map, cpu_id);
+ 	bit_set(pset->cpu_state_map[PROCESSOR_OFF_LINE], cpu_id);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xcf);
++#endif
+ 	if (pset->cpu_set_count++ == 0) {
+ 		pset->cpu_set_low = pset->cpu_set_hi = cpu_id;
+ 	} else {
+ 		pset->cpu_set_low = (cpu_id < pset->cpu_set_low)? cpu_id: pset->cpu_set_low;
+ 		pset->cpu_set_hi = (cpu_id > pset->cpu_set_hi)? cpu_id: pset->cpu_set_hi;
+ 	}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Experiment: keep splx, skip only the pset release. */
++	yukino_trace_stage(0xc9);
++#else
+ 	pset_unlock(pset);
++#endif
+ 	splx(s);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xcd);
++#endif
+ 
+ 	simple_lock(&processor_list_lock, LCK_GRP_NULL);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xca);
++#endif
+ 	if (processor_list == NULL) {
+ 		processor_list = processor;
+ 	} else {
+@@ -312,6 +362,9 @@
+ 	processor_count++;
+ 	simple_unlock(&processor_list_lock);
+ 	processor_array[cpu_id] = processor;
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	yukino_trace_stage(0xcb);
++#endif
+ }
+ 
+ bool system_is_SMT = false;
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -526,11 +526,22 @@
+         return;
+     }
+ #endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* The native VC is not usable until initialize_screen() finishes, and that
++	 * path itself calls kprintf. Silence console output while it is built so
++	 * those calls cannot dereference a half-initialised video console. */
++	extern int disableConsoleOutput;
++	int yukino_saved_console = disableConsoleOutput;
++	disableConsoleOutput = 1;
++#endif
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 	}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	disableConsoleOutput = yukino_saved_console;
++#endif
+ }
+ 
+ int
+--- a/pexpert/pexpert/arm64/VMAPPLE.h
++++ b/pexpert/pexpert/arm64/VMAPPLE.h
+@@ -35,14 +35,17 @@
+ #define VMAPPLE                   1
+ #define APPLEVIRTUALPLATFORM      1
+ 
+-#define CPU_HAS_APPLE_PAC         1
+-#define HAS_PARAVIRTUALIZED_PAC   1
++/* Cortex-A55/A78 are ARMv8.2: no pointer authentication. */
++#define CPU_HAS_APPLE_PAC         0
++#define HAS_PARAVIRTUALIZED_PAC   0
+ #define HAS_GIC_V3                1
+-#define HAS_ARM_FEAT_SSBS2        1
++/* FEAT_SSBS2 is ARMv8.5 and absent on this SoC. */
++#define HAS_ARM_FEAT_SSBS2        0
+ 
+ #define __ARM_PAN_AVAILABLE__     1
+ #define __ARM_16K_PG__            1
+-#define __ARM_RANGE_TLBI__        1
++/* FEAT_TLBIRANGE is ARMv8.4: TLBI ...RVA... traps here. */
++#define __ARM_RANGE_TLBI__        0
+ 
+ #define ARM_PARAMETERIZED_PMAP    1
+ #define __ARM_MIXED_PAGE_SIZE__   1
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -4555,10 +4555,15 @@
+ 
+ #if __ARM_MIXED_PAGE_SIZE__
+ 	if (__improbable(do_commpage_flush)) {
++#if __ARM_RANGE_TLBI__
+ 		const uint64_t commpage_shift = cpu_data_ptr->commpage_page_shift;
+ 		const uint64_t rtlbi_param = generate_rtlbi_param((ppnum_t)_COMM_PAGE64_NESTING_SIZE >> commpage_shift,
+ 		    0, _COMM_PAGE64_NESTING_START, commpage_shift);
+ 		flush_core_tlb_allrange_async(rtlbi_param);
++#else
++		/* No FEAT_TLBIRANGE on this SoC: fall back to a full local flush. */
++		flush_core_tlb_async();
++#endif
+ 	}
+ #endif
+ 	if (__improbable(do_asid_flush)) {

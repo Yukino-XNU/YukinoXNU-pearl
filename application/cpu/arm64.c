@@ -5,7 +5,9 @@ const char *lk_cpu_arm_part(lk_u32 part)
 {
     switch (part) {
     case 0xd03: return "Cortex-A53";
+    case 0xd05: return "Cortex-A55";
     case 0xd07: return "Cortex-A57";
+    case 0xd41: return "Cortex-A78";
     case 0xd46: return "Cortex-A510";
     case 0xd4d: return "Cortex-A715";
     case 0xd4e: return "Cortex-X3";
@@ -21,6 +23,7 @@ void lk_cpu_log_info(const char *role)
     lk_u32 implementer = (midr >> 24) & 255, part = (midr >> 4) & 4095;
     lk_puts("YukinoXNU: "); lk_puts(role); lk_puts(" CPU ");
     lk_puts(implementer == 0x41 ? lk_cpu_arm_part(part) : "unidentified implementer");
+    lk_puts(" part="); lk_puthex(part);
     lk_puts(" affinity="); lk_puthex(mpidr & 0xff00ffffffULL);
     lk_puts("\n");
     lk_debug_event("cpu.midr", midr);

@@ -2,7 +2,11 @@
 
 /* Private, optional sidecar in our reserved boot-args page. Apple boot_args
  * stays unchanged. All mappings are temporary 32 MiB bootstrap blocks. */
-#define LK_XNU_TRACE_OFFSET 768
+/* The capsule must sit before the ADT (offset 4096) and after the boot_args
+ * structure (736 bytes). Keep it in the last aligned slot below the ADT: the
+ * kernel's early bootstrap writes near the start of boot_args and was
+ * clobbering the MAGIC at 768, which made every later mark skip silently. */
+#define LK_XNU_TRACE_OFFSET 3896
 #define LK_XNU_TRACE_MAGIC 0x31524354584b5559
 #define LK_XNU_TRACE_BLOCK 0x2000000
 #define LK_XNU_TRACE_MAX 4

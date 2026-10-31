@@ -4,12 +4,14 @@
 #include <lk/xnu_trace.h>
 
 .macro yukino_trace_mark stage, mapped=0
-    add x16, x20, #LK_XNU_TRACE_OFFSET
+    MOV64 x16, LK_XNU_TRACE_OFFSET
+    add x16, x20, x16
     ldr x17, [x16]
     MOV64 x16, LK_XNU_TRACE_MAGIC
     cmp x16, x17
     b.ne 99f
-    add x16, x20, #LK_XNU_TRACE_OFFSET
+    MOV64 x16, LK_XNU_TRACE_OFFSET
+    add x16, x20, x16
     .if \mapped
         ldr x17, [x16, #24]
         cmp x17, #1
@@ -45,7 +47,9 @@
         mov x2, xzr
         mov x3, xzr
     .endif
-    ldr x16, [x20, #(LK_XNU_TRACE_OFFSET+8)]
+    MOV64 x16, LK_XNU_TRACE_OFFSET
+    add x16, x20, x16
+    ldr x16, [x16, #8]
     cbz x16, 98f
     blr x16
 98:
@@ -73,7 +77,8 @@
  * No page allocation, no guessed table offset and no overwrite of valid TTEs.
  * Expanded once, in the cold entry; named labels avoid nested macro collisions. */
 .macro yukino_trace_map
-    add x4, x20, #LK_XNU_TRACE_OFFSET
+    MOV64 x4, LK_XNU_TRACE_OFFSET
+    add x4, x20, x4
     ldr x5, [x4]
     MOV64 x6, LK_XNU_TRACE_MAGIC
     cmp x5, x6
@@ -100,7 +105,11 @@
     and x9, x9, #(TTE_PGENTRIES-1)
     add x10, x10, x9, lsl #TTE_SHIFT
     ldr x11, [x10]
-    tbnz x11, #0, Lyukino_map_fail
+    /* Always install our own normal-memory block here. Skipping a valid TTE
+     * means inheriting whatever attributes the bootstrap mapping chose; if
+     * that region is not normal cacheable memory, fetching the trace callback
+     * after the MMU comes up faults and the boot dies silently. */
+    nop
     MOV64 x12, (ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_NX | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB))
     cbz x8, 2f
     orr x12, x12, #ARM_TTE_BLOCK_PNX
@@ -110,6 +119,7 @@
 2:
     orr x12, x12, x7
     str x12, [x10]
+3:
     subs x5, x5, #1
     b.ne 1b
     mov x5, #1

@@ -30,6 +30,11 @@ void lk_platform_hardware_layout(struct lk_hardware_layout *layout);
 void lk_hardware_detect(const struct lk_hardware_layout *layout,
                          const struct lk_hardware_io *io, struct lk_hardware_info *info);
 void lk_hardware_probe(struct lk_hardware_info *info);
+/* Optional platform override: fills in inventory the generic backends could
+ * not measure. Weak default returns -1; a platform may answer with values it
+ * has measured on the product, never with FDT-derived numbers.
+ */
+int lk_platform_hardware_known(struct lk_hardware_info *info);
 /* Shared MediaTek EMI v2 decoder. Reads hardware twice for a stable snapshot;
  * no FDT, rank-size handoff data or destructive memory probes are used.
  */

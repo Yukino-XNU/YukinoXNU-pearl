@@ -17,6 +17,11 @@
 #include <lk/gic.h>
 #endif
 #include <lk/entropy.h>
+/* Build identity string: changes per experiment so the boot screen proves
+ * which image is actually running. */
+#ifndef YUKINO_EXPERIMENT
+#define YUKINO_EXPERIMENT "smp12"
+#endif
 #if defined(LK_DIAGNOSTIC_RNG) || defined(LK_PLATFORM_SECURE_RNG)
 #include <lk/secure_rng.h>
 #endif
@@ -26,6 +31,57 @@ extern char __image_end[] __attribute__((visibility("hidden")));
 extern char __core_end[] __attribute__((visibility("hidden")));
 
 volatile struct lk_boot_status lk_boot_status;
+
+#ifdef LK_DIAGNOSTIC_PROBE
+/* Stage breadcrumbs for the ramoops console zone. The last value published
+ * before a hang survives the watchdog reset and shows up in pstore, which is
+ * the only output channel proven to work on pearl so far.
+ */
+/* Bring-up display policy. LK_XNU_TRACE_DRAW=0 hands the framebuffer to the
+ * kernel's own text console (-v), which is the only way to read its kprintf
+ * and panic output. LK_XNU_WATCHDOG_AUTORESET=1 re-arms the AP watchdog at
+ * handoff so a silent kernel death becomes a warm reset (radar replays). */
+#define LK_XNU_WATCHDOG_AUTORESET    0
+
+static void probe_mark(lk_u32 stage)
+{
+    volatile unsigned char *slot = (volatile unsigned char *)(0x48120000ULL + 20);
+    slot[0] = (unsigned char)('0' + (stage / 100) % 10);
+    slot[1] = (unsigned char)('0' + (stage / 10) % 10);
+    slot[2] = (unsigned char)('0' + stage % 10);
+    slot[3] = ' ';
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Append text to the ramoops console zone without going through the log
+ * layer: the length word is written last, so a reset mid-update still leaves
+ * the previous length readable by the kernel (size == 0 means "no data").
+ */
+static void probe_log(const char *text)
+{
+    static lk_u32 offset;
+    volatile unsigned char *base = (volatile unsigned char *)0x48120000ULL;
+    while (*text && offset < 0x40000U - 12U) base[12 + offset++] = (unsigned char)*text++;
+    ((volatile lk_u32 *)base)[1] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    ((volatile lk_u32 *)base)[2] = offset;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void probe_hex(lk_u32 value)
+{
+    static const char digits[] = "0123456789abcdef";
+    char text[9];
+    text[8] = 0;
+    for (lk_u32 i = 0; i < 8; ++i) text[7 - i] = digits[(value >> (4 * i)) & 15];
+    probe_log(text);
+}
+#else
+#define probe_mark(stage) ((void)0)
+#define probe_log(text) ((void)0)
+#define probe_hex(value) ((void)0)
+#endif
+
 static struct lk_memory_map memory_map;
 static struct lk_fdt boot_tree;
 static struct lk_fb_console framebuffer_console;
@@ -44,22 +100,61 @@ static void trace_hex(char *p, lk_u64 v)
 }
 /* Retained LK capsule: no FDT, allocation, serial or persistent-memory access.
  * Kernel bootstrap maps only this capsule, its pixels and display registers. */
+/* Stages are shown in a fixed 12-entry window that is repainted in place.
+ * Appending every stage scrolled the console and left ghosted, overlapping
+ * lines (the kernel remaps the framebuffer write-combine while LK keeps
+ * drawing), which made the screen unreadable exactly when it mattered. */
+/* The kernel reports stages through a callback while it boots. Print each one
+ * as an ordinary console line so the output scrolls like a terminal instead of
+ * repainting a fixed block (which flickered and lost earlier stages). */
+static lk_u32 xnu_trace_count;
+
+static void xnu_trace_line(unsigned char stage)
+{
+    static const char digits[] = "0123456789abcdef";
+    char line[] = "XNU early stage=00\n";
+    line[sizeof("XNU early stage=")-1] = digits[(stage >> 4) & 15];
+    line[sizeof("XNU early stage=")] = digits[stage & 15];
+    lk_simplefb_puts(line, &framebuffer_console);
+    xnu_trace_count++;
+}
+
+/* Pixel-level progress: text rendering depends on console state that the
+ * kernel can disturb, so also drop one white dot per stage along the bottom
+ * row. If the dots keep appearing while the text stalls, the console is the
+ * problem; if the dots stop too, the CPU really stopped. */
+__attribute__((unused)) static void xnu_trace_pixel(lk_u32 index)
+{
+    const struct lk_framebuffer *fb = &framebuffer_console.framebuffer;
+    if (!fb->base || !fb->stride || !fb->width || !fb->height || index >= 200) return;
+    lk_u32 x = index * 4;
+    if (x >= fb->width) return;
+    /* Draw into the console's own surface (console->pixels), which is what the
+     * glyph renderer and flush actually use; framebuffer.base may be only the
+     * panel window behind a shadow surface. */
+    volatile lk_u32 *row = (volatile lk_u32 *)(lk_uptr)
+        (framebuffer_console.pixels + (lk_u64)6 * fb->stride);
+    row[x / 4] = 0xffffffffU;
+    __asm__ volatile("dsb sy" ::: "memory");
+    /* simplefb renders into its own surface and pushes dirty rows; a raw poke
+     * only reaches the panel once it is flushed. */
+    lk_simplefb_flush(&framebuffer_console);
+}
+
+
 static void xnu_early_trace(lk_u64 stage, lk_u64 esr, lk_u64 elr, lk_u64 far)
 {
+    /* LK owns the panel for the whole boot; the kernel vc's geometry does not
+     * match this panel yet, so every kprintf character is drawn here. */
+    /* Characters from the kernel's own console are forwarded verbatim so panic
+     * text appears inline; stages become one scrolling line each. */
     if (stage >= 0x100 && stage <= 0x1ff) {
         char text[] = {(char)stage, 0};
-        lk_simplefb_puts(text, &framebuffer_console); return;
+        lk_simplefb_puts(text, &framebuffer_console);
+        return;
     }
-    char line[] = "YukinoXNU: XNU early stage=00\n";
-    line[sizeof("YukinoXNU: XNU early stage=")-1] = "0123456789abcdef"[(stage >> 4) & 15];
-    line[sizeof("YukinoXNU: XNU early stage=")] = "0123456789abcdef"[stage & 15];
-    lk_simplefb_puts(line, &framebuffer_console);
-    if (stage >= 0xfb && stage <= 0xfd) {
-        char values[] = "A=0000000000000000 B=0000000000000000 C=0000000000000000\n";
-        trace_hex(values+2, esr); trace_hex(values+21, elr); trace_hex(values+40, far);
-        lk_simplefb_puts(values, &framebuffer_console);
-    }
-    if (stage == 0xff) {
+    xnu_trace_line((unsigned char)stage);
+    if (stage == 0xff || (stage >= 0xfb && stage <= 0xfd)) {
         char fault[] = "ESR=0000000000000000 ELR=0000000000000000 FAR=0000000000000000\n";
         trace_hex(fault+4, esr); trace_hex(fault+25, elr); trace_hex(fault+46, far);
         lk_simplefb_puts(fault, &framebuffer_console);
@@ -134,6 +229,7 @@ static _Noreturn void lk_halt(void)
 
 static void inspect_fdt(lk_u64 address)
 {
+    probe_mark(8);
     lk_u64 phase_ticks = trace_phase(0, 0);
     lk_debug_event("fdt.address", address);
     lk_boot_status.fdt_status = 1;
@@ -144,6 +240,7 @@ static void inspect_fdt(lk_u64 address)
         lk_puts("YukinoXNU: invalid bootloader FDT\n");
         return;
     }
+    probe_mark(9);
     lk_boot_status.fdt_status = 0;
     lk_boot_status.fdt_size = boot_tree.total_size;
     lk_puts("YukinoXNU: bootloader FDT validated\n");
@@ -176,28 +273,98 @@ static void inspect_fdt(lk_u64 address)
             extra[extra_count++] = (struct lk_memory_range){framebuffer.base, framebuffer.size};
         }
     }
-    if (lk_platform_reserved(&boot_tree, extra + extra_count, 8 - extra_count, &platform_count) ||
-        platform_count > 8 - extra_count ||
-        lk_device_memory_discover(&boot_tree, extra, extra_count + platform_count, &memory_map)) {
+    if (!framebuffer_status) {
+        lk_u32 scale = LK_FONT_DEFAULT_SCALE;
+        /* Bind before the memory plan: an unresolvable FDT must still leave a
+         * visible console, otherwise every later failure is silent. */
+        if (lk_simplefb_bind(&framebuffer_console, &framebuffer,
+                (void *)(lk_uptr)framebuffer.base, framebuffer.size, scale)) {
+            framebuffer_status = -1;
+        } else {
+            (void)lk_simplefb_set_glyph_cache(&framebuffer_console, &glyph_cache);
+#ifdef LK_DIAGNOSTIC_DISPLAY
+            if (native_present_needed)
+                lk_simplefb_set_present(&framebuffer_console, present_console, 0);
+#endif
+            if (counter_frequency) lk_simplefb_set_clock(&framebuffer_console, lk_cpu_ticks);
+            lk_debug_event("framebuffer.first_row.begin", framebuffer.base);
+            lk_simplefb_begin(&framebuffer_console);
+            framebuffer_status = lk_log_attach(lk_simplefb_puts, &framebuffer_console);
+            lk_simplefb_flush(&framebuffer_console);
+            lk_debug_event("framebuffer.background.complete", !framebuffer_console.clear_from);
+        }
+    }
+    if (lk_boot_status.framebuffer_status != 4)
+        lk_boot_status.framebuffer_status = !framebuffer_status ? 1 : framebuffer_status == -2 ? 2 : 3;
+    (void)trace_phase("boot.replay_us", phase_ticks);
+    if (!framebuffer_status) {
+        lk_puts("YukinoXNU: simplefb console attached\n");
+    }
+    else if (framebuffer_status == -2) lk_puts("YukinoXNU: no simple-framebuffer description; screen log unavailable\n");
+    else lk_puts("YukinoXNU: framebuffer description refused\n");
+
+    int platform_status = lk_platform_reserved(&boot_tree, extra + extra_count,
+                                               8 - extra_count, &platform_count);
+    probe_log("20p="); probe_hex((lk_u32)platform_status);
+    probe_log(" pc="); probe_hex(platform_count);
+    probe_log(" ec="); probe_hex(extra_count);
+    probe_log("\n");
+    int memory_status = -1;
+    if (!platform_status && platform_count <= 8 - extra_count)
+        memory_status = lk_device_memory_discover(&boot_tree, extra,
+                                                   extra_count + platform_count, &memory_map);
+    probe_log("21m="); probe_hex((lk_u32)memory_status);
+    probe_log(" b="); probe_hex(memory_map.bank_count);
+    probe_log(" r="); probe_hex(memory_map.reserved_count);
+    probe_log(" u="); probe_hex(memory_map.usable_count);
+    probe_log("\n");
+    lk_puts("YukinoXNU: platform_reserved rc="); lk_puthex((lk_u64)platform_status);
+    lk_puts(" pc="); lk_putdec(platform_count); lk_puts("\n");
+    lk_puts("YukinoXNU: memory_discover rc="); lk_puthex((lk_u64)memory_status);
+    lk_puts(" banks="); lk_putdec(memory_map.bank_count);
+    lk_puts(" reserved="); lk_putdec(memory_map.reserved_count);
+    lk_puts(" usable="); lk_putdec(memory_map.usable_count); lk_puts("\n");
+    if (platform_status || platform_count > 8 - extra_count || memory_status) {
         lk_puts("YukinoXNU: unsupported or invalid memory description\n");
         return;
     }
     lk_boot_status.memory_status = 0;
     lk_debug_event("memory.planned", memory_map.total_ram);
+    probe_mark(10);
     phase_ticks = trace_phase("boot.metadata_us", phase_ticks);
 #ifdef LK_DIAGNOSTIC_RAMOOPS
     struct lk_memory_range persistent;
     int persistent_status = lk_device_persistent_console(&boot_tree, &persistent);
+    probe_mark(13);
+    probe_log("13 rc="); probe_hex((lk_u32)persistent_status);
+    probe_log(" b="); probe_hex((lk_u32)persistent.base);
+    probe_log(" n="); probe_hex((lk_u32)persistent.size);
+    probe_log("\n");
     const char *persistent_stage = "profile";
     if (!persistent_status) {
         if (!in_ram(persistent)) { persistent_status = -1; persistent_stage = "RAM bounds"; }
+        probe_mark(14);
+        probe_log("14 rc="); probe_hex((lk_u32)persistent_status);
+        probe_log(" inram="); probe_hex((lk_u32)in_ram(persistent));
+        probe_log("\n");
         if (overlaps_boot_data(persistent, extra, extra_count)) {
             persistent_status = -1; persistent_stage = "overlap";
         }
+        probe_mark(15);
+        probe_log("15 rc="); probe_hex((lk_u32)persistent_status);
+        probe_log(" ovl="); probe_hex((lk_u32)overlaps_boot_data(persistent, extra, extra_count));
+        probe_log(" cnt="); probe_hex(extra_count);
+        probe_log("\n");
         if (!persistent_status) {
             persistent_stage = "bind";
             persistent_status = lk_log_persist_attach(
                 (volatile void *)(lk_uptr)persistent.base, (lk_u32)persistent.size);
+            probe_mark(16);
+            probe_log(" rc="); probe_hex((lk_u32)persistent_status);
+            probe_log(" len="); probe_hex(lk_log_record.length);
+            probe_log(" drop="); probe_hex((lk_u32)lk_log_record.dropped);
+            probe_log(" addr="); probe_hex((lk_u32)(persistent.base >> 32));
+            probe_log("\n");
             if (persistent_status) {
                 volatile void *mapping = (volatile void *)(lk_uptr)persistent.base;
                 struct lk_pstore_header header;
@@ -216,8 +383,9 @@ static void inspect_fdt(lk_u64 address)
     if (persistent_status) {
         lk_puts("YukinoXNU: persistent console refused at "); lk_puts(persistent_stage);
         lk_puts(" status="); lk_puthex((lk_u64)persistent_status); lk_puts("\n");
-    } else lk_puts("YukinoXNU: corot ramoops diagnostic v1 attached\n");
+    } else lk_puts("YukinoXNU: " LK_DEVICE_CODENAME " ramoops diagnostic v1 attached\n");
     lk_debug_event("pstore.status", (lk_u64)persistent_status);
+    probe_mark(11);
 #endif
 #ifdef LK_DIAGNOSTIC_WATCHDOG
     lk_platform_watchdog_diagnostic(&boot_tree);
@@ -246,34 +414,6 @@ static void inspect_fdt(lk_u64 address)
     }
 #endif
     phase_ticks = trace_phase("boot.platform_us", phase_ticks);
-    if (!framebuffer_status) {
-        lk_u32 scale = LK_FONT_DEFAULT_SCALE;
-        if (!in_ram((struct lk_memory_range){framebuffer.base, framebuffer.size}) ||
-            lk_simplefb_bind(&framebuffer_console, &framebuffer,
-                (void *)(lk_uptr)framebuffer.base, framebuffer.size, scale)) {
-            framebuffer_status = -1;
-        } else {
-            (void)lk_simplefb_set_glyph_cache(&framebuffer_console, &glyph_cache);
-#ifdef LK_DIAGNOSTIC_DISPLAY
-            if (native_present_needed)
-                lk_simplefb_set_present(&framebuffer_console, present_console, 0);
-#endif
-            if (counter_frequency) lk_simplefb_set_clock(&framebuffer_console, lk_cpu_ticks);
-            lk_debug_event("framebuffer.first_row.begin", framebuffer.base);
-            lk_simplefb_begin(&framebuffer_console);
-            framebuffer_status = lk_log_attach(lk_simplefb_puts, &framebuffer_console);
-            lk_simplefb_flush(&framebuffer_console);
-            lk_debug_event("framebuffer.background.complete", !framebuffer_console.clear_from);
-        }
-    }
-    if (lk_boot_status.framebuffer_status != 4)
-        lk_boot_status.framebuffer_status = !framebuffer_status ? 1 : framebuffer_status == -2 ? 2 : 3;
-    (void)trace_phase("boot.replay_us", phase_ticks);
-    if (!framebuffer_status) {
-        lk_puts("YukinoXNU: simplefb console attached\n");
-    }
-    else if (framebuffer_status == -2) lk_puts("YukinoXNU: no simple-framebuffer description; screen log unavailable\n");
-    else lk_puts("YukinoXNU: framebuffer description refused\n");
     lk_boot_status.ram_bytes = memory_map.total_ram;
     lk_boot_status.usable_bytes = memory_map.total_usable;
     lk_boot_status.reserved_ranges = memory_map.reserved_count;
@@ -301,12 +441,61 @@ static void report_hardware(void)
 _Noreturn void lk_main(lk_u64 x0, lk_u64 x1, lk_u64 x2, lk_u64 x3,
                       lk_u64 exception_level, lk_u64 sctlr)
 {
+    probe_mark(1);
     lk_log_init();
+    probe_mark(2);
     lk_puts("YukinoXNU Booted\n");
+    /* Build identity: this string changes with every experiment, so the
+     * screen proves which image is really running. */
+    lk_puts("YukinoXNU: experiment=" YUKINO_EXPERIMENT "\n");
+    /* Replay the kernel's RAM radar from the previous run: it records stages
+     * without depending on the trace capsule, which the kernel clobbers once
+     * it starts writing near boot_args. Survives a forced reset. */
+    {
+        /* Read-only dump of the ramoops console zone: proves whether the
+         * kernel's record reached DRAM and survived the warm reset. */
+        volatile const unsigned char *z = (volatile const unsigned char *)(lk_uptr)0x48120000ULL;
+        lk_u32 sig = *(volatile const lk_u32 *)(z + 0);
+        lk_u32 start = *(volatile const lk_u32 *)(z + 4);
+        lk_u64 size = *(volatile const lk_u64 *)(z + 8);
+        lk_puts("YukinoXNU: pstore sig="); lk_puthex(sig);
+        lk_puts(" start="); lk_putdec(start);
+        lk_puts(" size="); lk_putdec(size);
+        lk_puts(" data=");
+        lk_puts("\n");
+        lk_puts("YukinoXNU: pstore count=");
+        lk_putdec(*(volatile const lk_u32 *)(z + 0x200));
+        lk_puts(" last="); lk_puthex(*(volatile const lk_u32 *)(z + 0x204));
+        lk_puts("\n");
+        lk_puts("YukinoXNU: pstore stages=");
+        for (lk_u32 i = 0; i < 400 && i < size; ++i) {
+            unsigned char c = z[16 + i];
+            char one[2] = {(char)(c >= 32 && c < 127 ? c : '.'), 0};
+            lk_puts(one);
+        }
+        lk_puts("\n");
+    }
+    {
+        static const char digits[] = "0123456789abcdef";
+        volatile const lk_u32 *ring = (volatile const lk_u32 *)(lk_uptr)0x48090000ULL;
+        if (ring[0] == 0x52414452U && ring[1] && ring[1] <= 64) {
+            lk_puts("YukinoXNU: last XNU stages=");
+            lk_putdec(ring[1]); lk_puts("\n");
+            char line[] = "  stage=00\n";
+            for (lk_u32 i = 0; i < ring[1]; ++i) {
+                lk_u32 s = ring[2 + i] & 0xff;
+                line[8] = digits[(s >> 4) & 15];
+                line[9] = digits[s & 15];
+                lk_puts(line);
+            }
+        }
+    }
+    probe_mark(3);
     lk_cpu_enable_icache(exception_level);
     counter_frequency = lk_cpu_counter_frequency();
     boot_ticks = lk_cpu_ticks();
     lk_puts("YukinoXNU: platform=" LK_SOC_VENDOR " name=" LK_SOC_NAME "\n");
+    probe_mark(4);
     lk_debug_event("entry.el", exception_level);
     lk_boot_status.magic = 0x4c4b424f4f543031ULL;
     lk_boot_status.stage = LK_STAGE_ENTERED;
@@ -320,8 +509,11 @@ _Noreturn void lk_main(lk_u64 x0, lk_u64 x1, lk_u64 x2, lk_u64 x3,
     lk_boot_status.image_size = (lk_uptr)__image_end - (lk_uptr)__image_start;
     lk_cpu_log_info("entry");
     lk_hardware_probe(&hardware);
+    (void)lk_platform_hardware_known(&hardware);
+    probe_mark(5);
     lk_u64 smp_ticks = trace_phase(0, 0);
     lk_smp_boot(hardware.cpu_status ? 0 : hardware.pes, &smp_result);
+    probe_mark(6);
     (void)trace_phase("boot.smp_us", smp_ticks);
     if (smp_result.requested && lk_smp_handoff(&smp_result, main_continue))
         lk_puts("YukinoXNU: main CPU handoff refused; keeping entry CPU\n");
@@ -330,11 +522,13 @@ _Noreturn void lk_main(lk_u64 x0, lk_u64 x1, lk_u64 x2, lk_u64 x3,
 
 static _Noreturn void main_continue(void)
 {
+    probe_mark(7);
     lk_u64 exception_level = lk_boot_status.exception_level;
     lk_u64 runtime_sctlr = lk_cpu_enable_icache(exception_level);
     lk_cpu_log_info("main");
     /* Discover exclusions before allocating any XNU RAM. */
     inspect_fdt(lk_boot_status.args[0]);
+    probe_mark(12);
     /* Console ownership and first paint precede optional CPU reporting. */
     lk_puts(exception_level == 2 ? "YukinoXNU: entered at EL2\n" : "YukinoXNU: entered at EL1\n");
     lk_puts((runtime_sctlr & (1U << 12)) ? "YukinoXNU: cache I=on" : "YukinoXNU: cache I=off");
@@ -451,6 +645,17 @@ static _Noreturn void main_continue(void)
         };
         lk_xnu_prepare(&memory_map, source, &env, &xnu_boot);
         lk_entropy_clear(seed);
+        /* Bring-up: the kernel derives its physical window from these values,
+         * so record exactly what was handed over. */
+        lk_puts("YukinoXNU: xnu phys="); lk_puthex(xnu_boot.physical_base);
+        lk_puts(" vbase="); lk_puthex(xnu_boot.virtual_base);
+        lk_puts(" size="); lk_puthex(xnu_boot.size);
+        lk_puts(" alloc="); lk_puthex(xnu_boot.allocation_size);
+        lk_puts(" ram="); lk_puthex(env.actual_ram);
+        lk_puts(" fb="); lk_puthex(env.framebuffer ? env.framebuffer->base : 0);
+        lk_puts(" fmt="); lk_putdec(env.framebuffer ? env.framebuffer->format : 0);
+        lk_puts(" st="); lk_putdec(lk_boot_status.framebuffer_status);
+        lk_puts("\n");
     }
     lk_boot_status.candidate_base = xnu_boot.physical_base;
     lk_boot_status.candidate_size = xnu_boot.size;

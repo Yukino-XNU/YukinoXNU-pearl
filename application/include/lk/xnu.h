@@ -46,6 +46,10 @@ struct lk_xnu_environment {
 };
 struct lk_xnu_io {
     struct lk_memory_range soc, gicd, gicr, pl011;
+    struct lk_memory_range ufs;  /* UFSHCI controller window, if the SoC has one */
+    struct lk_memory_range ufs_ao_clk;   /* UFS AO clock-gate controller */
+    struct lk_memory_range ufs_pdn_clk;  /* UFS PDN clock-gate controller */
+    lk_u32 timebase_frequency; /* CNTFRQ_EL0; the kernel defaults to 24 MHz otherwise */
     const struct lk_framebuffer *framebuffer;
     lk_u32 display_dpi;
 };

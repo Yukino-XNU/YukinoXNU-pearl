@@ -1,4 +1,9 @@
 #include <lk/xnu_trace.h>
+#include <kern/processor.h>
+#include <pexpert/device_tree.h>
+#include <pexpert/pexpert.h>
+#include <mach/vm_types.h>
+/* Kernel-side helpers used by the post-teardown sink. */
 
 /* The original boot-args page, including our sidecar, remains reserved. Apple's
  * later const_boot_args copy contains only the public 736-byte structure. */
@@ -52,11 +57,166 @@ void yukino_trace_fault_leave(void)
     fault_vectors_active = 0;
 }
 
+/* Bring-up radar: a tiny ring in the reserved pstore window (physical, never
+ * reused by the kernel image). The capsule path dies silently once the early
+ * bootstrap touches it, so record stages here as well; LK reads this back
+ * after a forced reset. Layout: [magic, count, stage...]. */
+/* Android pstore console zone from the live DT:
+ *   ramoops.mem_address=0x48090000  mem_size=0xe0000
+ *   console_size=0x40000 -> console zone at 0x48120000
+ * A valid persistent_ram_buffer there is exposed after the next boot as
+ * /sys/fs/pstore/console-ramoops-0, which is readable without root. Writing
+ * the stage stream here survives the point where LK's trace is disabled. */
+/* Physical console zone from the device configuration; absent means the
+ * device does not publish one and the stage log stays disabled. */
+#ifndef YUKINO_PSTORE_CONSOLE
+#define YUKINO_PSTORE_CONSOLE 0ULL
+#endif
+#define YUKINO_PSTORE_BASE   (YUKINO_PSTORE_CONSOLE)
+#define YUKINO_PSTORE_LIMIT  0x40000U
+#define YUKINO_PSTORE_SIG    0x43474244U  /* "DBGC" */
+
+static int yukino_pstore_enabled(void)
+{
+    return YUKINO_PSTORE_CONSOLE != 0;
+}
+
+/* The kernel writes with the D-cache enabled: without an explicit clean the
+ * record never reaches DRAM, and the reboot drops it, so the next boot finds
+ * no valid buffer. */
+static void yukino_dcache_clean(unsigned long addr, unsigned long len)
+{
+    unsigned long a = addr & ~63UL;
+    unsigned long end = (addr + len + 63UL) & ~63UL;
+    for (; a < end; a += 64UL)
+        __asm__ volatile("dc civac, %0" :: "r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void yukino_pstore_stage(unsigned stage)
+{
+    if (!yukino_pstore_enabled()) return;
+    volatile unsigned char *z = (volatile unsigned char *)(lk_uptr)YUKINO_PSTORE_BASE;
+    volatile unsigned int  *sig   = (volatile unsigned int *)(z + 0);
+    volatile unsigned int  *start = (volatile unsigned int *)(z + 4);
+    volatile unsigned long *size  = (volatile unsigned long *)(z + 8);
+    static const char digits[] = "0123456789abcdef";
+
+    if (*sig != YUKINO_PSTORE_SIG) {
+        *start = 0;
+        *size = 0;
+        *sig = YUKINO_PSTORE_SIG;
+    }
+    unsigned long n = *size;
+    if (n + 4 >= YUKINO_PSTORE_LIMIT - 16) return;
+    unsigned char *data = (unsigned char *)(z + 16 + n);
+    /* Independent counters at a fixed offset: they separate "the append ran"
+     * from "the size bookkeeping reached DRAM". */
+    *(volatile unsigned int *)(z + 0x200) += 1;
+    *(volatile unsigned int *)(z + 0x204) = stage;
+    data[0] = digits[(stage >> 4) & 15];
+    data[1] = digits[stage & 15];
+    data[2] = ' ';
+    data[3] = '\n';
+    __asm__ volatile("dsb sy" ::: "memory");
+    *size = n + 4;
+    yukino_dcache_clean((unsigned long)z, 16 + n + 4);
+}
+
 void yukino_trace_stage(unsigned stage)
 {
+    yukino_pstore_stage(stage);
     if (!trace || trace[0] != LK_XNU_TRACE_MAGIC || trace[3] != 1 || !trace[1]) return;
     void (*callback)(lk_u64, lk_u64, lk_u64, lk_u64) = (void *)(lk_uptr)trace[1];
     callback(stage, 0, 0, 0);
+}
+
+/* One-shot ramoops probe with a fixed tag. Nothing else writes pstore in this
+ * build, so a single reboot tells us whether the write/format is accepted. */
+static void yukino_pstore_probe(void)
+{
+    if (!yukino_pstore_enabled()) return;
+    volatile unsigned char *z = (volatile unsigned char *)(lk_uptr)YUKINO_PSTORE_BASE;
+    static const char tag[] = "XNU-PROBE-PEARL\n";
+    *(volatile unsigned int  *)(z + 0) = YUKINO_PSTORE_SIG;
+    *(volatile unsigned int  *)(z + 4) = 0;
+    *(volatile unsigned long *)(z + 8) = sizeof(tag) - 1;
+    for (unsigned i = 0; i < sizeof(tag) - 1; ++i) z[16 + i] = (unsigned char)tag[i];
+    yukino_dcache_clean((unsigned long)z, 16 + sizeof(tag) - 1);
+}
+
+/* Post-teardown channel: the capsule lives in boot_args, which the kernel's
+ * linear window does not cover, and LK's code is unreachable once TTBR0 is
+ * invalidated. So the capsule is copied into kernel memory and the callback
+ * becomes this kernel-side sink, which maps the framebuffer with ml_io_map
+ * (a normal device mapping, no aliasing) and draws one pixel per stage. */
+static volatile lk_u64 yukino_capsule_copy[LK_XNU_TRACE_SIZE / 8];
+static unsigned long yukino_fb_pa;      /* from boot_args->Video, valid early */
+static unsigned long yukino_fb_stride;
+static unsigned long yukino_fb_height;
+static unsigned long yukino_kfb;
+static unsigned long yukino_kstride;
+static unsigned yukino_kcount;
+
+/* Reason the sink is unavailable, reported on screen as 3c/3e/3f. */
+static int yukino_kfail;
+
+static void yukino_kernel_dot(void)
+{
+    if (!yukino_kfb) {
+        extern PE_state_t PE_state;
+        extern vm_offset_t ml_static_ptovirt(vm_offset_t);
+        unsigned long base = 0, stride = 0, height = 0;
+        /* PE_state.video is what the kernel itself was told about the panel;
+         * the device tree node may already be out of reach here. */
+        if (yukino_fb_pa && yukino_fb_stride && yukino_fb_height) {
+            base = yukino_fb_pa;
+            stride = yukino_fb_stride;
+            height = yukino_fb_height;
+        } else if (PE_state.video.v_baseAddr) {
+            base = (unsigned long)PE_state.video.v_baseAddr;
+            stride = (unsigned long)PE_state.video.v_rowBytes;
+            height = (unsigned long)PE_state.video.v_height;
+        }
+        if (!base || !stride || !height) {
+            DTEntry node; const void *value; unsigned size;
+            unsigned field[3];
+            static const char *names[3] = {"width", "height", "stride"};
+            if (SecureDTLookupEntry(NULL, "/yukino-framebuffer", &node) != kSuccess) {
+                yukino_kfail = 2; yukino_kfb = ~0UL; return;
+            }
+            if (SecureDTGetProperty(node, "reg", &value, &size) != kSuccess || size != 16) {
+                yukino_kfail = 2; yukino_kfb = ~0UL; return;
+            }
+            memcpy(&base, value, 8);
+            for (unsigned i = 0; i < 3; ++i) {
+                if (SecureDTGetProperty(node, names[i], &value, &size) != kSuccess || size != 4) {
+                    yukino_kfail = 2; yukino_kfb = ~0UL; return;
+                }
+                memcpy(&field[i], value, 4);
+            }
+            stride = field[2];
+            height = field[1];
+        }
+        if (!base || !stride || !height) { yukino_kfail = 2; yukino_kfb = ~0UL; return; }
+        vm_offset_t va = ml_static_ptovirt((vm_offset_t)base);
+        if (!va) { yukino_kfail = 3; yukino_kfb = ~0UL; return; }
+        yukino_kfb = (unsigned long)va;
+        yukino_kstride = stride;
+        yukino_kfail = 1;
+    }
+    if (yukino_kfb == ~0UL || yukino_kcount >= 200) return;
+    volatile unsigned int *row = (volatile unsigned int *)(yukino_kfb + 8UL * yukino_kstride);
+    row[yukino_kcount] = 0xffffffffU;
+    __asm__ volatile("dc civac, %0" :: "r"(row + yukino_kcount) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+    yukino_kcount++;
+}
+
+static void yukino_kernel_callback(lk_u64 stage, lk_u64 a, lk_u64 b, lk_u64 c)
+{
+    (void)stage; (void)a; (void)b; (void)c;
+    yukino_kernel_dot();
 }
 
 void yukino_trace_begin(const void *args)
@@ -67,7 +227,24 @@ void yukino_trace_begin(const void *args)
         yukino_trace_fault_capsule[0] = trace[1];
         yukino_trace_fault_capsule[1] = trace[2];
     }
+    /* boot_args->Video is the authoritative panel description at this point;
+     * PE_state.video is only filled later by PE_init_platform(). */
+    {
+        const volatile lk_u64 *video =
+            (const volatile lk_u64 *)((const unsigned char *)args + 40);
+        yukino_fb_pa = video[0];
+        yukino_fb_stride = video[2];
+        yukino_fb_height = video[4];
+    }
+    yukino_pstore_probe();
     yukino_trace_stage(4);
+}
+
+/* Direct dot, callable from kernel code to prove the sink is still reachable
+ * after the bootstrap mapping is torn down. */
+void yukino_trace_dot(void)
+{
+    yukino_kernel_dot();
 }
 
 void yukino_trace_disable(void)
@@ -76,7 +253,24 @@ void yukino_trace_disable(void)
     yukino_trace_fault_leave();
     yukino_trace_fault_capsule[0] = 0;
     yukino_trace_fault_capsule[1] = 0;
-    trace = 0; /* Before bootstrap TTBR0 is invalidated, never afterwards. */
+    /* Keep tracing across the teardown without keeping the bootstrap map:
+     * copy the capsule into kernel memory and switch to the kernel-side sink,
+     * which reaches the framebuffer through a normal ml_io_map mapping. */
+    if (trace && trace[0] == LK_XNU_TRACE_MAGIC) {
+        /* Build the kernel-side mapping while the LK callback still works, so
+         * its success or failure can be reported on screen. */
+        yukino_kernel_dot();
+        yukino_trace_stage(yukino_kfail == 1 ? 0x3c :
+            (yukino_kfail == 2 ? 0x3e : 0x3f));
+        for (unsigned i = 0; i < LK_XNU_TRACE_SIZE / 8; ++i) {
+            yukino_capsule_copy[i] = trace[i];
+        }
+        yukino_capsule_copy[1] = (lk_u64)(lk_uptr)&yukino_kernel_callback;
+        yukino_capsule_copy[3] = 1;
+        trace = yukino_capsule_copy;
+    } else {
+        trace = 0;
+    }
 }
 
 void yukino_trace_putc(char ch)

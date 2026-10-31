@@ -12,6 +12,17 @@ _start:
     .long 0
 
 lk_entry:
+#ifdef LK_DIAGNOSTIC_PROBE
+    /* Probe A: paint the first scan-out pixel blue before any handoff check,
+     * so "executed but rejected" is distinguishable from "never reached".
+     * x9/x10 are scratch here and re-assigned below; x0-x3 stay untouched.
+     */
+    movz x9, #0x3000
+    movk x9, #0xff5c, lsl #16
+    movz w10, #0x00ff
+    str w10, [x9]
+    dsb sy
+#endif
     /* Preserve x0-x3 exactly as the existing bootloader supplied them. */
     mrs x4, CurrentEL
     lsr x4, x4, #2
@@ -24,10 +35,43 @@ lk_entry:
 1:
     mrs x5, sctlr_el1
 2:
-    /* This entry implements the MMU-off, D-cache-off arm64 boot protocol. */
+    /* The handoff must arrive with MMU and D-cache off. pearl's LK does:
+     * the running image reports "cache I=on D=off MMU=off", so this stays a
+     * hard requirement rather than a tolerated condition.
+     */
     tbnz x5, #0, lk_rejected
     tbnz x5, #2, lk_rejected
     msr daifset, #0xf
+#ifdef LK_DIAGNOSTIC_PROBE
+    /* Entry probe: publish proof this Image executed before any C code.
+     * 0x48120000 is the ramoops console zone (sig/start/size + payload);
+     * 0xff5c3000 is the LK scan-out layer the mainline pearl DTS pins.
+     * Deliberately no FDT parsing, no memory plan, no console attach.
+     */
+    movz x9, #0x0000
+    movk x9, #0x4812, lsl #16
+    str wzr, [x9, #4]
+    str wzr, [x9, #8]
+    movz w10, #0x5250
+    movk w10, #0x424f, lsl #16
+    str w10, [x9, #12]
+    movz w10, #0x0a45
+    str w10, [x9, #16]
+    movz w10, #6
+    str w10, [x9, #8]
+    movz w10, #0x4244
+    movk w10, #0x4347, lsl #16
+    str w10, [x9]
+    movz x11, #0x3000
+    movk x11, #0xff5c, lsl #16
+    movz w12, #0x0000
+    movk w12, #0x00ff, lsl #16
+    str w12, [x11]
+    str w12, [x11, #4]
+    str w12, [x11, #8]
+    str w12, [x11, #12]
+    dsb sy
+#endif
     msr spsel, #1
     adr x9, __stack_top
     mov sp, x9
