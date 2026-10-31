@@ -1,0 +1,29 @@
+iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+
+# Power Domains
+iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+
+# SMP
+iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
+iokit/Kernel/arm/PearlSurface.cpp	optional iokitcpp
+iokit/Kernel/arm/PearlFramebuffer.cpp	optional iokitcpp
+
+iokit/Kernel/arm/YukinoPlatformExpert.cpp optional iokitcpp
+iokit/Kernel/arm/YukinoCPU.cpp optional iokitcpp
+
+iokit/Kernel/arm/YukinoEntitlements.cpp                         optional iokitcpp
+
+libkern/yukino/kernel_keystore.cpp optional iokitcpp
+
+libkern/yukino/kernel_watchdog.cpp optional iokitcpp
+
+libkern/yukino/kernel_surface.cpp optional iokitcpp
+libkern/yukino/kernel_framebuffer.cpp optional iokitcpp
+
+libkern/yukino/kernel_hid.cpp optional iokitcpp
+iokit/Kernel/arm/yukino_hid/IOHIDEvent.cpp optional iokitcpp
+iokit/Kernel/arm/yukino_hid/IOHIDEventServiceQueue.cpp optional iokitcpp
+iokit/Kernel/arm/yukino_hid/IOHIDEventServiceUserClient.cpp optional iokitcpp
+libkern/yukino/read.c optional iokitcpp
+libkern/yukino/platform_ufs.c optional iokitcpp
+libkern/yukino/xnu_touch.c optional iokitcpp

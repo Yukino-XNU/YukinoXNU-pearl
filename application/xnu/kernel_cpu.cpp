@@ -13,6 +13,7 @@
 extern "C" {
 #include <lk/xnu_irq.h>
 void yukino_secondary_entry(void);
+void *processor_to_cpu_datap(processor_t);
 boolean_t yukino_cpu_signal_ready(unsigned int);
 processor_t thread_bind(processor_t);
 }
@@ -168,7 +169,12 @@ kern_return_t YukinoCPU::startCPU(vm_offset_t entry,vm_offset_t context)
     if(entry || context || cpu==topology->boot_cpu || __atomic_load_n(&initialized,__ATOMIC_ACQUIRE))
         panic("YukinoXNU: unsupported CPU restart");
     __asm__ volatile("dsb sy" ::: "memory");
-    int32_t status=cpu_on(cpu->phys_id,ml_static_vtop((vm_offset_t)&yukino_secondary_entry),getCPUNumber());
+    /* Hand the secondary its own cpu_data physical address. The reset-vector
+     * MPIDR lookup is not reliable on this port and can select BootCpuData,
+     * which makes the "secondary" re-run the boot-only init path. */
+    void *cdp=processor_to_cpu_datap(getMachProcessor());
+    int32_t status=cpu_on(cpu->phys_id,ml_static_vtop((vm_offset_t)&yukino_secondary_entry),
+                          ml_static_vtop((vm_offset_t)cdp));
     if(status)panic("YukinoXNU: cpu%u PSCI CPU_ON failed: %d",getCPUNumber(),status);
     return KERN_SUCCESS;
 }
