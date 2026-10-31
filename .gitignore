@@ -11,5 +11,3 @@ __pycache__/
 *.md
 .DS_Store
 
-# Pearl shim build artifacts
-/shim-pearl/out/

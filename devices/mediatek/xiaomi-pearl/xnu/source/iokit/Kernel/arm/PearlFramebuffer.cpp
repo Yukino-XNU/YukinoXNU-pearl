@@ -178,10 +178,11 @@ AppleCLCD::start(IOService *provider)
 	fRowBytes = (uint32_t)video.v_rowBytes;
 	if (fPhys == 0) {
 		/*
-		 * The shim leaves boot_args Video empty so the video console never
-		 * treats the panel physical address as a kernel VA. Take the panel
-		 * from the device tree node this driver matches instead:
-		 * reg = <phys size>, canvas-width, canvas-height, framebuffer-pitch.
+		 * The LK handoff may leave boot_args Video empty so the video
+		 * console never treats the panel physical address as a kernel VA.
+		 * Take the panel from the device tree node this driver matches
+		 * instead: reg = <phys size>, canvas-width, canvas-height,
+		 * framebuffer-pitch.
 		 */
 		DTEntry entry;
 		void const *prop;
@@ -272,7 +273,7 @@ AppleCLCD::start(IOService *provider)
 	int console_quiet = 0;
 	PE_parse_boot_argn("pearlfb_noconsole", &console_quiet, sizeof(console_quiet));
 	if (console_off || console_quiet) {
-		/* Mute before the console can paint over the shim's boot logo.
+		/* Mute before the console can paint over the boot logo.
 		 * The persistent ring logger and panic path remain active. */
 		pearl_console_muted = 1;
 		IOLog("PEARL FB: console muted from start (off=%d quiet=%d)\n",

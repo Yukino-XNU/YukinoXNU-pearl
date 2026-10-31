@@ -11,19 +11,18 @@ PLATFORM_CONFIG := platform/$(SOC_VENDOR)/$(SOC)/platform.mk
 include $(PLATFORM_CONFIG)
 
 # Bring-up profile: LK entry, UART log, memory plan and an optional framebuffer
-# candidate. Diagnostics are opt-in; XNU native support and WiFi remain absent
-# until their interfaces and hardware evidence exist.
+# candidate. Diagnostics are opt-in.
 DEVICE_DIAGNOSTICS := ramoops ramoops-watchdog probe
 # XNU must be told all eight PEs: 4x Cortex-A78 + 4x Cortex-A55.
-# Bring-up only: pearl has no MT6895/pearl XNU patch layers yet, so this
-# produces a generic arm64 kernel that can be packed and launched but carries
-# no pearl drivers. Flip to 0 again once the layers land and are verified.
 XNU_NATIVE_SUPPORTED := 1
 # Enables the LK-XNU early stage trace: the kernel calls back into LK, which
 # paints "XNU early stage=XX" plus ESR/ELR/FAR on the inherited framebuffer.
 XNU_BOOTSTRAP_DIAGNOSTIC := ramoops-watchdog
 XNU_CPU_COUNT := 8
-# Native XNU device layer: only a no-op touch backend so far.
+# Native root partition selected by the UFS driver overlay.
+XNU_UFS_ROOT_PARTITION := rootfs
+# Native XNU device layer. The pearl kernel overlay under xnu/source carries the
+# UFS root driver, framebuffer/surface drivers and the remaining bring-up.
 XNU_DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/xnu_touch.c
 APPLICATION_MODULES := runtime fdt memory entropy pstore log cpu font simplefb memu spmi xnu
 

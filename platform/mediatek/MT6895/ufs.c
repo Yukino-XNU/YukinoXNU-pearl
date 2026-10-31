@@ -1,12 +1,9 @@
 #include <lk/xnu_storage.h>
 
-/* pearl's UFS takeover is not implemented yet: the MT6895 host needs the
- * REFCLK -> SiP device reset -> HCE -> AHIT -> DME_SET -> LINK_STARTUP
- * sequence (see the pearl bring-up shim's mtkufs.c) before any queue can be
- * used. Until that lands and is verified on hardware, every hook reports the
- * controller as inadmissible so the native adapter runs without a root device
- * instead of driving registers we have not validated.
- */
+/* The pearl UFS root driver lives in the device XNU overlay
+ * (devices/mediatek/xiaomi-pearl/xnu/source/bsd/dev/pearl_ufs.c). This
+ * platform hook only guards the generic inherited-controller adapter; keep
+ * it disabled until the MTK sequence is shared with that adapter. */
 
 int lk_xnu_platform_ufs(const char *name, lk_u64 base, lk_u64 size,
                         const struct lk_dma_io *io, lk_u32 *flags)

@@ -5,12 +5,11 @@
  * atag,videolfb = { u64 fb_base; u32 islcmfound; u32 fps; u32 vram; name[] },
  * plus atag,videolfb-fb_base_l/h and atag,videolfb-vramSize.
  *
- * The scan-out base is fb_base itself, not the tail of the window. The working
- * pearl bring-up shim paints straight at that address over the inherited
- * window and its text console appears on the panel, so the geometry below is
- * taken from it rather than inferred:
- *   pearl-project-20261024/shim/console.h
- *     FB_BASE 0xFE14F000, FB_W 1088, FB_H 2460, FB_STRIDE 1088*4, a8r8g8b8
+ * The scan-out base is fb_base itself, not the tail of the window. The
+ * working pearl bring-up reference paints straight at that address over the
+ * inherited window and its text console appears on the panel, so the geometry
+ * below is taken from it rather than inferred:
+ *   FB_BASE 0xFE14F000, FB_W 1088, FB_H 2460, FB_STRIDE 1088*4, a8r8g8b8
  * No display-controller or panel submission is needed; the panel keeps
  * scanning the buffer LK set up.
  */

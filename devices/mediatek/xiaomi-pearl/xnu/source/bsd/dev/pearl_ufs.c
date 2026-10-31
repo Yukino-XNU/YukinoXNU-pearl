@@ -938,10 +938,10 @@ ufs_try_strategy(int strategy)
 		return e;
 	}
 	if (strategy == 7) {
-		/* Mu-Silicium's MT6895 order (also used by the pearl boot shim):
-		 * CLK_CG -> REFCLK -> SiP device reset -> HCE 0->1 -> AHIT ->
-		 * UniPro pre-link DME sets -> two link startups. No host reset and
-		 * no clock-gate syscon writes, so the bus never stalls. */
+		/* Mu-Silicium's MT6895 order (also used by the early pearl bring-up
+		 * reference): CLK_CG -> REFCLK -> SiP device reset -> HCE 0->1 ->
+		 * AHIT -> UniPro pre-link DME sets -> two link startups. No host
+		 * reset and no clock-gate syscon writes, so the bus never stalls. */
 		ufs_wr(REG_XOUFS, ufs_rd(REG_XOUFS) | 0x80);
 		(void)pearl_smc(MTK_SIP_UFS_CONTROL, UFS_MTK_SIP_DEVICE_RESET, 0, 0);
 		ufs_wr(REG_HCE, 0);
