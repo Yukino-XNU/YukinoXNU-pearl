@@ -523,9 +523,14 @@ PE_create_console(void)
 			/* Map and initialise the panel while the previous console still
 			 * owns kprintf: initialize_screen() itself prints, and switching
 			 * cons_ops before the mapping exists would fault. */
+			extern void yukino_trace_stage(unsigned);
+			yukino_trace_stage(0x40);
 			PE_initialize_console(&PE_state.video, kPETextMode);
+			yukino_trace_stage(0x41);
 			(void)switch_to_video_console();
+			yukino_trace_stage(0x42);
 			initialize_screen(NULL, kPEAcquireScreen);
+			yukino_trace_stage(0x43);
 			extern void yukino_trace_disable(void);
 			yukino_trace_disable();
 			return;
