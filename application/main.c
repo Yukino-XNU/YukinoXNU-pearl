@@ -20,7 +20,7 @@
 /* Build identity string: changes per experiment so the boot screen proves
  * which image is actually running. */
 #ifndef YUKINO_EXPERIMENT
-#define YUKINO_EXPERIMENT "smp12"
+#define YUKINO_EXPERIMENT "pearl"
 #endif
 #if defined(LK_DIAGNOSTIC_RNG) || defined(LK_PLATFORM_SECURE_RNG)
 #include <lk/secure_rng.h>

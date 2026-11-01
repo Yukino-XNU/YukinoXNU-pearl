@@ -509,14 +509,6 @@ PE_init_platform(boolean_t vm_initialized, void *args)
 void
 PE_create_console(void)
 {
-#if defined(YUKINO_EXPERIMENTAL_CLANG)
-	{
-		/* The framebuffer serial console owns kprintf output; creating the
-		 * native vc here would clear the panel and then render at the wrong
-		 * vertical pitch. */
-		return;
-	}
-#endif
 	/*
 	 * Check the head of VRAM for a panic log saved on last panic.
 	 * Do this before the VRAM is trashed.
@@ -524,15 +516,23 @@ PE_create_console(void)
 	check_for_panic_log();
 
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
-    int verbose = 0;
-    if (PE_state.video.v_baseAddr && PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
-        /* Native vc owns text, font, cursor and scrolling. Acquire before
-         * early kernel printf, rather than waiting for IOKit/vcattach. */
-        (void)switch_to_video_console();
-        PE_initialize_console(&PE_state.video, kPETextMode);
-        initialize_screen(NULL, kPEAcquireScreen);
-        return;
-    }
+	{
+		int verbose = 0;
+		if (PE_state.video.v_baseAddr &&
+		    PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
+			/* Map and initialise the panel while the previous console still
+			 * owns kprintf: initialize_screen() itself prints, and switching
+			 * cons_ops before the mapping exists would fault. */
+			PE_initialize_console(&PE_state.video, kPETextMode);
+			(void)switch_to_video_console();
+			initialize_screen(NULL, kPEAcquireScreen);
+			extern void yukino_trace_disable(void);
+			yukino_trace_disable();
+			return;
+		}
+		/* Without -v keep LK's framebuffer console in charge. */
+		return;
+	}
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	/* The native VC is not usable until initialize_screen() finishes, and that

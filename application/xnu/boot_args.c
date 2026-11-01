@@ -61,7 +61,10 @@ int lk_xnu_build_args(const struct lk_xnu_args_input *in, struct lk_xnu_boot_arg
         /* Boot_Video describes native little-endian B,G,R,unused pixels.
          * Other layouts need a real XNU console driver, not a fake depth. */
         if (fb->format == LK_PIXEL_XRGB8888 || fb->format == LK_PIXEL_ARGB8888)
-            args->video = (struct lk_xnu_video){fb->base, 1, fb->stride, fb->width, fb->height, 32};
+            /* XNU's Boot_Video uses bit 0 of v_baseAddr to mark the value as a
+             * physical address. Without it, initialize_screen() treats the
+             * panel PA as a kernel VA and never maps the framebuffer. */
+            args->video = (struct lk_xnu_video){fb->base | 1, 1, fb->stride, fb->width, fb->height, 32};
     }
     if (!lk_xnu_check_args(args)) return 0;
 invalid:

@@ -174,7 +174,7 @@ static void yukino_kernel_dot(void)
             stride = yukino_fb_stride;
             height = yukino_fb_height;
         } else if (PE_state.video.v_baseAddr) {
-            base = (unsigned long)PE_state.video.v_baseAddr;
+            base = (unsigned long)PE_state.video.v_baseAddr & ~3UL;
             stride = (unsigned long)PE_state.video.v_rowBytes;
             height = (unsigned long)PE_state.video.v_height;
         }
@@ -232,7 +232,7 @@ void yukino_trace_begin(const void *args)
     {
         const volatile lk_u64 *video =
             (const volatile lk_u64 *)((const unsigned char *)args + 40);
-        yukino_fb_pa = video[0];
+        yukino_fb_pa = video[0] & ~3ULL;
         yukino_fb_stride = video[2];
         yukino_fb_height = video[4];
     }

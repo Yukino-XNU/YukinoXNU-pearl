@@ -173,7 +173,7 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	PE_current_console(&video);
-	fPhys = video.v_baseAddr;
+	fPhys = video.v_baseAddr & ~3ULL;
 	fWidth = (uint32_t)video.v_width;
 	fHeight = (uint32_t)video.v_height;
 	fRowBytes = (uint32_t)video.v_rowBytes;
