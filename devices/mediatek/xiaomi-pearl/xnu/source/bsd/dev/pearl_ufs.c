@@ -166,6 +166,7 @@ static struct {
 	uint32_t secsize;                       /* logical sector size for the BSD layer */
 	uint32_t block;                         /* device logical block size in bytes */
 	bool writable;                          /* boot-arg ufsrw=1 */
+	bool uncached;                          /* DMA alias is non-cacheable */
 	bool host_up;                           /* UTP lists programmed */
 	bool cache;                             /* boot-arg ufscache=1 */
 	bool wait;                              /* boot-arg ufswait=1 */
@@ -200,12 +201,20 @@ ufs_wr(uint32_t off, uint32_t v)
 static void
 dma_sync(uint32_t off, uint32_t len)
 {
+	if (su.uncached) {
+		__builtin_arm_dsb(0xf);
+		return;
+	}
 	flush_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
 }
 
 static void
 dma_clean(uint32_t off, uint32_t len)
 {
+	if (su.uncached) {
+		__builtin_arm_dsb(0xf);
+		return;
+	}
 	clean_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
 }
 
@@ -277,6 +286,17 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 			dma_clean(DMA_BOUNCE, len);
 		} else {
 			dma_sync(DMA_BOUNCE, len);
+		}
+	}
+	{
+		static int once;
+		if (!once) {
+			once = 1;
+			volatile uint32_t *w = (volatile uint32_t *)utrd;
+			printf("PEARL UFS: our utrd %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+			printf("PEARL UFS: our ucd cmd 0x%02x len %u cdb 0x%02x resp 0x%02x\n",
+			    ucd->cmd[0], len, cdb[0], ucd->resp[0]);
 		}
 	}
 	__builtin_arm_dsb(0xf);
@@ -1391,6 +1411,11 @@ pearl_ufs_init(void)
 	}
 	su.dma_pa = ptoa_64(pn);
 	printf("PEARL UFS: dma 0x%llx\n", (unsigned long long)su.dma_pa);
+	/* KMA_ZERO dirtied the cacheable owner mapping. Write those lines back
+	 * once before any alias write; otherwise a later dma_clean() of the
+	 * owner can overwrite the UTRD/UCD with stale zeroes. */
+	clean_dcache64((addr64_t)su.dma_pa, DMA_SIZE, TRUE);
+	__builtin_arm_dsb(0xf);
 	/* dma_alloc_coherent() in the OSS driver returns uncached memory. The
 	 * cacheable kmem_alloc buffer plus flush_dcache64() is not reaching the
 	 * controller here: it raises a completion interrupt (IS=UTRCS) but the
@@ -1409,6 +1434,7 @@ pearl_ufs_init(void)
 		printf("PEARL UFS: dma uncached 0x%llx owner 0x%llx\n",
 		    (unsigned long long)uncached, (unsigned long long)owner);
 		su.dma = uncached;
+		su.uncached = true;
 	}
 	su.secsize = DEV_BSIZE;
 	su.block = UFS_BLOCK;
