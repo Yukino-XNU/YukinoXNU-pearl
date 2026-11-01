@@ -3,6 +3,8 @@ SOC := MT6895
 DEVICE_ALIASES := pearl
 # Shown in bring-up log lines; generic code must not hardcode a model name.
 DEVICE_CODENAME := pearl
+# 1080x2460 ~6.6-inch panel: the iOS display node needs a non-zero DPI.
+DISPLAY_DPI := 407
 # ramoops console zone on pearl (live DT mblock-10-pstore + kernel cmdline):
 #   mem_address=0x48090000 mem_size=0xe0000 console_size=0x40000
 # dmesg zone occupies the first 0x90000, so the console record starts here.
