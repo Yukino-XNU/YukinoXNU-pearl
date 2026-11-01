@@ -248,15 +248,16 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 	ucd->cmd[15] = (uint8_t)len;
 	memcpy(&ucd->cmd[16], cdb, cdb_len);
 
-	/* DD: 1 = memory to device, 2 = device to memory. The command type is
-	 * SCSI (0), so bit 28 must stay clear; setting it selects a native UFS
-	 * command and makes the controller reject this command UPIU with
-	 * OCS_INVALID_COMMAND_STATUS (0xf). */
-	utrd->dw0 = ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
+	/* The UTRD command type is UFS storage (bit 28), not legacy SCSI.
+	 * Linux ufshcd uses UTP_CMD_TYPE_UFS_STORAGE for normal queuecommands;
+	 * leaving it zero makes the controller complete with OCS_FATAL_ERROR. */
+	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
 	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
 	utrd->ucdba = (uint32_t)ucd_pa;
 	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
 	utrd->resp = (512u / 4u) << 16 | (512u / 4u);
+	/* Program the PRDT offset even when there are no entries. */
+	utrd->prdt = (1024u / 4u) << 16;
 	if (len) {
 		uint32_t n = 0;
 		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
@@ -265,7 +266,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
 			ucd->prdt[n].dbc = chunk - 1;
 		}
-		utrd->prdt = (1024u / 4u) << 16 | n;
+		utrd->prdt |= n;
 	}
 
 	if (su.cache) {
