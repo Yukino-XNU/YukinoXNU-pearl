@@ -1,0 +1,21 @@
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2531,11 +2531,17 @@
+ 
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
+ 			extern bool yukino_ios_pinned_shared_cache(vnode_t);
++			extern boolean_t PE_parse_boot_argn(const char *, void *, int);
+ 			bool pinned_bootstrap = yukino_ios_pinned_shared_cache(srfmp->vp);
++			int unsealed_root = 0;
++			(void)PE_parse_boot_argn("yukino-unsealed-root", &unsealed_root,
++			    sizeof(unsealed_root));
+ #else
+ 			bool pinned_bootstrap = false;
++			int unsealed_root = 0;
+ #endif
+-			if (!(va.va_flags & SF_RESTRICTED) && !pinned_bootstrap) {
++			if (!(va.va_flags & SF_RESTRICTED) && !pinned_bootstrap &&
++			    unsealed_root != 1) {
+ 				/*
+ 				 * CSR is not configured in CSR_ALLOW_UNRESTRICTED_FS mode, and
+ 				 * the shared cache file is NOT SIP-protected, so reject the
