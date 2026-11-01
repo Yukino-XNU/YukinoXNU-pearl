@@ -47,6 +47,7 @@
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 /* osfmk/arm/cpu_data.h, not exported to the BSD layer */
 extern int get_preemption_level(void);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -1395,10 +1396,12 @@ pearl_ufs_init(void)
 	 * controller here: it raises a completion interrupt (IS=UTRCS) but the
 	 * UTRD/OCS it writes back is never visible, which is exactly what a
 	 * stale/zeroed UTRD fetch looks like. Map the same pages a second time
-	 * as device memory and use that alias for every DMA structure. */
+	 * as normal non-cacheable (write-combining) memory and use that alias for
+	 * every DMA structure. Device-nGnRnE is wrong here: bzero() emits dc zva,
+	 * which faults on Device memory (Unaligned kernel data abort). */
 	{
 		vm_offset_t owner = su.dma;
-		vm_offset_t uncached = ml_io_map(su.dma_pa, DMA_SIZE);
+		vm_offset_t uncached = ml_io_map_wcomb(su.dma_pa, DMA_SIZE);
 		if (!uncached) {
 			printf("PEARL UFS: uncached DMA alias failed\n");
 			return ENOMEM;

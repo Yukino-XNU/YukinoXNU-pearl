@@ -28,7 +28,7 @@ bool YukinoPlatformExpert::start(IOService *provider)
     /* Explicit QEMU RAM-canvas fixture only. Never arm a physical-phone
      * restart from a test argument, and never install a pretend reset hook. */
     int test=0;DTEntry node;const void *value;unsigned length;
-    if(PE_parse_boot_argn("yukino-restart-selftest",&test,sizeof(test)) && (test==1 || test==2) &&
+    if(PE_parse_boot_argn("yukino-restart-selftest",&test,sizeof(test)) && (test>=1 && test<=3) &&
        SecureDTLookupEntry(NULL,"/yukino-framebuffer",&node)==kSuccess &&
        SecureDTGetProperty(node,"compatible",&value,&length)==kSuccess &&
        length==sizeof("yukino,ram-framebuffer") && !memcmp(value,"yukino,ram-framebuffer",length)){
@@ -43,6 +43,7 @@ bool YukinoPlatformExpert::start(IOService *provider)
 void YukinoPlatformExpert::restartTest(void *arg,wait_result_t)
 {
     IOSleep(5000);
+    if((uintptr_t)arg==3)panic("YukinoXNU: deliberate panic-halt selftest (QEMU only)");
     unsigned type=(uintptr_t)arg==2 ? kPEHaltCPU:kPERestartCPU;
     IOLog("YukinoXNU: native PEHaltRestart selftest request type=%u\n",type);
     int error=PEHaltRestart(type);
@@ -51,6 +52,17 @@ void YukinoPlatformExpert::restartTest(void *arg,wait_result_t)
 
 int YukinoPlatformExpert::haltRestart(unsigned int type)
 {
+    if(type==kPEPanicRestartCPU || type==kPEPanicRestartCPUNoCallouts){
+        int hold=0;
+        if(PE_parse_boot_argn("yukino-panic-halt",&hold,sizeof(hold)) && hold==1){
+            /* Diagnostic stop after XNU collected its panic log. Never return
+             * into a damaged kernel or invoke the firmware reset operation. */
+            kprintf("YukinoXNU: PANIC HALTED; automatic panic reset blocked\n");
+            printf("YukinoXNU: PANIC HALTED; automatic panic reset blocked\n");
+            __asm__ volatile("msr daifset, #0xf" ::: "memory");
+            for(;;)__asm__ volatile("wfe" ::: "memory");
+        }
+    }
     switch(type){
     case kPEHaltCPU:case kPEUPSDelayHaltCPU:
     case kPERestartCPU:case kPEPanicRestartCPU:case kPEPanicRestartCPUNoCallouts:{
