@@ -1,0 +1,23 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -970,6 +970,20 @@
+ 	va_list panic_str_args;
+ 
+ 	va_start(panic_str_args, str);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	{
++		extern int vsnprintf(char *, size_t, const char *, va_list);
++		extern void pearl_pstore_puts(const char *);
++		char pstore_panic[256];
++		va_list pstore_args;
++		va_copy(pstore_args, panic_str_args);
++		vsnprintf(pstore_panic, sizeof(pstore_panic), str, pstore_args);
++		va_end(pstore_args);
++		pearl_pstore_puts("PANIC: ");
++		pearl_pstore_puts(pstore_panic);
++		pearl_pstore_puts("\n");
++	}
++#endif
+ 	panic_trap_to_debugger(str, &panic_str_args, 0, NULL, 0, NULL, (unsigned long)(char *)__builtin_return_address(0));
+ 	va_end(panic_str_args);
+ }

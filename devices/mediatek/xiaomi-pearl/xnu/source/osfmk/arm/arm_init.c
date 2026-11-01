@@ -43,6 +43,50 @@
 #include <kern/ecc.h>
 #include <machine/machine_routines.h>
 #include <machine/commpage.h>
+
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
+/*
+ * The ramoops console zone survives a reset. Keep a standard
+ * ramoops-console header (sig/start/size, text at +12) so both Android's
+ * pstore and LK can read the last panic without a working debugger.
+ */
+static volatile unsigned char *pearl_pstore_base;
+
+void
+pearl_pstore_init(void)
+{
+	extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+	if (pearl_pstore_base) return;
+	pearl_pstore_base = (volatile unsigned char *)ml_io_map(0x48120000, 0x40000);
+	if (!pearl_pstore_base) return;
+	volatile unsigned int *header = (volatile unsigned int *)pearl_pstore_base;
+	unsigned int size = header[2];
+	if (header[0] != 0x43474244U || size > 0x40000U - 12U) {
+		header[0] = 0x43474244U;
+		header[1] = 0;
+		header[2] = 0;
+	} else {
+		header[1] = 0;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+void
+pearl_pstore_puts(const char *text)
+{
+	if (!pearl_pstore_base || !text) return;
+	volatile unsigned int *header = (volatile unsigned int *)pearl_pstore_base;
+	volatile unsigned char *data = pearl_pstore_base + 12;
+	unsigned int size = header[2];
+	if (size > 0x40000U - 12U) size = 0;
+	while (*text && size < 0x40000U - 13U) data[size++] = (unsigned char)*text++;
+	__asm__ volatile("dsb sy" ::: "memory");
+	header[1] = 0;
+	header[2] = size;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
+
 #include <machine/config.h>
 #if HIBERNATION
 #include <machine/pal_hibernate.h>
@@ -613,20 +657,9 @@ arm_init(
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	yukino_trace_stage(0xe0);
 	{
-		/* Android reads this region back as /sys/fs/pstore/console-ramoops-0,
-		 * so a record written here survives a reboot without any LK help.
-		 * pstore is "no-map" in the boot DT, hence the explicit io map. */
-		extern vm_offset_t ml_io_map(vm_offset_t phys, vm_size_t size);
-		volatile unsigned char *rec =
-		    (volatile unsigned char *)(uintptr_t)ml_io_map(0x48120000, 0x40000);
-		if (rec) {
-			static const char msg[] = "XNU-HELLO-FROM-PEARL\n";
-			*(volatile unsigned int *)(rec + 0) = 0x43474244U; /* 'DBGC' */
-			*(volatile unsigned int *)(rec + 4) = 0;            /* start */
-			*(volatile unsigned long *)(rec + 8) = sizeof(msg) - 1;
-			for (unsigned i = 0; i < sizeof(msg) - 1; ++i) rec[16 + i] = msg[i];
-			yukino_trace_stage(0xe3);
-		}
+		pearl_pstore_init();
+		pearl_pstore_puts("XNU-HELLO-FROM-PEARL\n");
+		yukino_trace_stage(0xe3);
 	}
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
@@ -694,6 +727,23 @@ arm_init(
 	}
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	yukino_trace_stage(0xe1);
+	{
+		/* LK stops TOPRGU before handoff, but if that stop was not
+		 * confirmed the AP watchdog resets the device as soon as the
+		 * kernel takes longer than its timeout. Retry it once from the
+		 * kernel before any slow bring-up work; the kernel has no
+		 * watchdog feed driver yet. */
+		extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+		volatile unsigned int *wdt =
+		    (volatile unsigned int *)ml_io_map(0x1c007000, 0x1000);
+		if (wdt) {
+			unsigned int mode = wdt[0];
+			if (mode & 1u) {
+				wdt[0] = (mode & ~1u) | 0x22000000u;
+				__asm__ volatile("dsb sy" ::: "memory");
+			}
+		}
+	}
 #endif
 	PE_create_console();
 #if defined(YUKINO_EXPERIMENTAL_CLANG)

@@ -32,6 +32,32 @@ extern char __core_end[] __attribute__((visibility("hidden")));
 
 volatile struct lk_boot_status lk_boot_status;
 
+#ifdef LK_DIAGNOSTIC_RAMOOPS
+/* Read the previous boot's ramoops console tail before LK reinitialises it. */
+static void report_last_pstore(void)
+{
+    volatile const unsigned char *base = (volatile const unsigned char *)0x48120000ULL;
+    volatile const lk_u32 *header = (volatile const lk_u32 *)base;
+    lk_u32 size = header[2];
+    if (header[0] != 0x43474244U || !size || size > 0x40000U - 12U) return;
+    lk_u32 begin = size > 4096U ? size - 4096U : 0;
+    lk_puts("YukinoXNU: last pstore tail:\n");
+    char line[129]; lk_u32 n = 0;
+    for (lk_u32 i = begin; i < size; ++i) {
+        char c = (char)base[12 + i];
+        line[n++] = c;
+        if (c == '\n' || n == sizeof(line) - 1) {
+            line[n] = 0;
+            lk_puts(line);
+            n = 0;
+        }
+    }
+    if (n) { line[n] = 0; lk_puts(line); }
+}
+#else
+static void report_last_pstore(void) {}
+#endif
+
 #ifdef LK_DIAGNOSTIC_PROBE
 /* Stage breadcrumbs for the ramoops console zone. The last value published
  * before a hang survives the watchdog reset and shows up in pstore, which is
@@ -536,6 +562,7 @@ static _Noreturn void main_continue(void)
     lk_puts((runtime_sctlr & 1) ? " MMU=on\n" : " MMU=off\n");
     lk_debug_event("cpu.runtime_sctlr", runtime_sctlr);
     report_hardware();
+    report_last_pstore();
     if (smp_result.requested) lk_smp_report(&smp_result);
 #ifdef LK_PLATFORM_SECURE_RNG
     struct lk_secure_rng_config firmware_rng;
