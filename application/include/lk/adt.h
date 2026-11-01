@@ -2,7 +2,7 @@
 #include <lk/types.h>
 
 /* Apple's little-endian flattened tree, NOT an Android/Linux FDT. */
-#define LK_ADT_MAX_SIZE 32768U
+#define LK_ADT_MAX_SIZE 45056U
 #define LK_ADT_MAX_DEPTH 16U
 #define LK_ADT_MAX_PROPERTIES 128U
 struct lk_adt_writer {
