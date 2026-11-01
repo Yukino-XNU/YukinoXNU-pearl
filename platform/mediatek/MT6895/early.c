@@ -228,7 +228,7 @@ void lk_platform_xnu_profile(struct lk_xnu_profile *profile)
         .unavailable = 0,
         .resources = mt6895_xnu_resources,
         .trace_io = mt6895_xnu_trace_io,
-        .single_cpu = 0,
+        .single_cpu = 1,
         .psci_method = LK_PSCI_SMC,
         /* Sparse export: the 31 reserved windows fragment the contiguous
          * span, and a contiguous window shrinks to 64 MiB, which cannot hold
