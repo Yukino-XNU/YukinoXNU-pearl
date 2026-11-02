@@ -422,7 +422,7 @@ Lyukino_secondary_el1:
 	 * The MMU is off here, so x20 must be the physical BootArgs copy. */
 	msr		SPSel, #1
 	mov		x21, x0
-	ldr		x20, [x21, #(CPU_RESET_HANDLER+8)]
+	ldr		x20, [x21, #(CPU_RESET_HANDLER-32)]
 	YSTAGE 4
 	b		start_cpu
 #endif /* YUKINO_EXPERIMENTAL_CLANG */
@@ -890,8 +890,7 @@ common_start:
 	 */
 
 	cbz		x21, 1f
-	adrp	x0, EXT(cpu_ttep)@page
-	add		x0, x0, EXT(cpu_ttep)@pageoff
+	ldr		x0, [x21, #(CPU_RESET_HANDLER+8)]
 	ldr		x0, [x0]
 	MSR_TTBR1_EL1_X0
 1:
