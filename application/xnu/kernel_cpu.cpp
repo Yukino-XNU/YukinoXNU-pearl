@@ -120,19 +120,26 @@ void YukinoCPU::startAll(void *,wait_result_t)
      * only runs its machine init. It does not need a startup SGI; waiting for
      * one leaves initialized set but yukino_cpu_signal_ready false and turns
      * every boot into a cpu%u startup/SGI timeout. */
-    unsigned boot=topology->boot_cpu->cpu_id;
+    /* Use the CPU that is actually executing this thread, not the ADT's
+     * running child: a wrong boot_cpu makes startAll wait for its own CPU's
+     * startup SGI and turns every boot into a cpu%u timeout. */
+    unsigned boot=(unsigned)cpu_number();
+    if(boot>=topology->num_cpus)boot=topology->boot_cpu->cpu_id;
+    IOLog("YukinoXNU: XNU startAll current=%u adt_boot=%u\n",boot,topology->boot_cpu->cpu_id);
     for(unsigned pass=0;pass<topology->num_cpus;++pass){
         unsigned i=pass==0 ? boot:(pass<=boot ? pass-1:pass);
         YukinoCPU *cpu=__atomic_load_n(&cpus[i],__ATOMIC_ACQUIRE);
         kern_return_t status=processor_start(cpu->machProcessor);
         if(status!=KERN_SUCCESS)panic("YukinoXNU: cpu%u processor_start failed: %d",i,status);
-        if(pass==0){
-            IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online (boot)\n",i,topology->cpus[i].phys_id);
+        if(i==boot || i==(unsigned)cpu_number()){
+            IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online (current/boot)\n",i,topology->cpus[i].phys_id);
             continue;
         }
         nanoseconds_to_deadline(5*NSEC_PER_SEC,&deadline);
         while(!__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE) || !yukino_cpu_signal_ready(i)){
-            if(mach_absolute_time()>deadline)panic("YukinoXNU: cpu%u startup/SGI timeout",i);
+            if(mach_absolute_time()>deadline)
+                panic("YukinoXNU: cpu%u startup/SGI timeout pass=%u i=%u boot=%u current=%d num=%u",
+                    i,pass,i,boot,cpu_number(),topology->num_cpus);
             IOSleep(1);
         }
         IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online, SGI delivered\n",i,topology->cpus[i].phys_id);
