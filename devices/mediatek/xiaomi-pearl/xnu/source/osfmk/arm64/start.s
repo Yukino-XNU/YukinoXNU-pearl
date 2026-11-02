@@ -444,7 +444,7 @@ start_cpu:
 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
 	ldr		x23, [x20, BA_PHYS_BASE]			// Get the kernel phys base
 	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
-	adrp	x25, EXT(bootstrap_pagetables)@page	// Get the start of the page tables
+	ldr		x25, [x21, #CPU_RESET_HANDLER]	// physical bootstrap page tables
 	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
 
 

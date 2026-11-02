@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 extern "C" {
 extern char const_boot_args[];
+extern char bootstrap_pagetables[];
 #include <lk/xnu_irq.h>
 void yukino_secondary_entry(void);
 void *processor_to_cpu_datap(processor_t);
@@ -206,6 +207,10 @@ kern_return_t YukinoCPU::startCPU(vm_offset_t entry,vm_offset_t context)
     /* The secondary enters start_cpu with the MMU off. x20 must be the
      * physical BootArgs copy, not its kernel virtual address. cpu_reset_assist
      * follows cpu_reset_handler in cpu_data (offset 184 on arm64). */
+    /* cpu_reset_handler=176, cpu_reset_assist=184 on arm64. The secondary
+     * start_cpu builds boot page tables before the MMU, so both the BootArgs
+     * and bootstrap_pagetables addresses must be physical. */
+    ((uintptr_t *)cdp)[22]=(uintptr_t)ml_static_vtop((vm_offset_t)bootstrap_pagetables);
     ((uintptr_t *)cdp)[23]=(uintptr_t)ml_static_vtop((vm_offset_t)const_boot_args);
     int32_t status=cpu_on(cpu->phys_id,ml_static_vtop((vm_offset_t)&yukino_secondary_entry),
                           ml_static_vtop((vm_offset_t)cdp));
