@@ -47,6 +47,16 @@
 
 
 
+/* Debug-only physical stage word for the secondary entry. It survives
+ * with the MMU off and is read by the boot CPU on timeout. */
+.macro YSTAGE n
+	mov	w2, #\n
+	movz	x3, #0x1000
+	movk	x3, #0x4809, lsl #16
+	str	w2, [x3]
+	dsb	sy
+.endm
+
 .macro MSR_VBAR_EL1_X0
 #if defined(KERNEL_INTEGRITY_KTRR)
 	mov	x1, lr
@@ -367,6 +377,7 @@ LEXT(bootstrap_instructions)
 	.globl EXT(yukino_secondary_entry)
 LEXT(yukino_secondary_entry)
 	msr		DAIFSet, #0xf
+	YSTAGE 1
 	mrs		x1, CurrentEL
 	cmp		x1, #0x4
 	b.eq	Lyukino_secondary_el1
@@ -399,10 +410,12 @@ LEXT(yukino_secondary_entry)
 	msr		ELR_EL2, x1
 	mov		x1, #0x3c5			// DAIF masked, AArch64 EL1h
 	msr		SPSR_EL2, x1
+	YSTAGE 2
 	eret
 Lyukino_secondary_bad_el:
 	b		.
 Lyukino_secondary_el1:
+	YSTAGE 3
 	/* x0 is the PSCI context: this CPU's cpu_data physical address.
 	 * Skip the reset-vector MPIDR lookup (it can select BootCpuData on this
 	 * port) and enter start_cpu directly with x20/x21 as it expects.
@@ -410,6 +423,7 @@ Lyukino_secondary_el1:
 	msr		SPSel, #1
 	mov		x21, x0
 	ldr		x20, [x21, #(CPU_RESET_HANDLER+8)]
+	YSTAGE 4
 	b		start_cpu
 #endif /* YUKINO_EXPERIMENTAL_CLANG */
 
@@ -429,6 +443,7 @@ LEXT(start_cpu)
 
 	.align 2
 start_cpu:
+	YSTAGE 5
 #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
 	// This is done right away in reset vector for pre-KTRR devices
 	// Set low reset vector now that we are in the KTRR-free zone
@@ -778,6 +793,7 @@ Lkernelcache_base_found:
  *	TPIDRRO_EL0 - CPU number
  */
 common_start:
+	YSTAGE 6
 
 #if HAS_NEX_PG
 	mov x19, lr
@@ -910,6 +926,7 @@ common_start:
 	isb sy
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	yukino_trace_mark 0xbe		/* MMU is on */
+	YSTAGE 7
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	cbnz x21, 8f
@@ -962,6 +979,7 @@ common_start:
 #endif
 
 	// If x21 != 0, we're doing a warm reset, so we need to trampoline to the kernel pmap.
+	YSTAGE 8
 	cbnz	x21, Ltrampoline
 
 	// Set KVA of boot args as first arg
@@ -985,6 +1003,7 @@ common_start:
 	ret
 
 Ltrampoline:
+	YSTAGE 9
 	// Load VA of the trampoline
 	adrp	x0, arm_init_tramp@page
 	add		x0, x0, arm_init_tramp@pageoff
@@ -1001,6 +1020,7 @@ Ltrampoline:
 	.text
 	.align 2
 arm_init_tramp:
+	YSTAGE 10
 	/* On a warm boot, the full kernel translation table is initialized in
 	 * addition to the bootstrap tables. The layout is as follows:
 	 *

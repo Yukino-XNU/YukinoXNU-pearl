@@ -14,6 +14,7 @@ extern "C" {
 extern char const_boot_args[];
 extern char bootstrap_pagetables[];
 extern char sysreg_restore[];
+extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 #include <lk/xnu_irq.h>
 void yukino_secondary_entry(void);
 void *processor_to_cpu_datap(processor_t);
@@ -41,6 +42,7 @@ OSDefineMetaClassAndStructors(YukinoCPU, IOCPU);
 static YukinoCPU *cpus[MAX_CPUS];
 static uint32_t registered;
 static uint32_t start_all_claimed;
+volatile uint32_t yukino_secondary_stage;
 
 static int32_t psci(uint32_t function,uint64_t affinity,uint64_t entry,uint64_t context)
 {
@@ -148,11 +150,14 @@ void YukinoCPU::startAll(void *,wait_result_t)
         }
         nanoseconds_to_deadline(5*NSEC_PER_SEC,&deadline);
         while(!__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE) || !yukino_cpu_signal_ready(i)){
-            if(mach_absolute_time()>deadline)
-                panic("YukinoXNU: cpu%u startup/SGI timeout pass=%u i=%u boot=%u current=%d num=%u init=%u sig=%u",
+            if(mach_absolute_time()>deadline){
+                volatile unsigned *sp=(volatile unsigned *)ml_io_map(0x48091000,0x1000);
+                panic("YukinoXNU: cpu%u startup/SGI timeout pass=%u i=%u boot=%u current=%d num=%u init=%u sig=%u pstage=%u cstage=%u",
                     i,pass,i,boot,cpu_number(),topology->num_cpus,
                     (unsigned)__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE),
-                    (unsigned)yukino_cpu_signal_ready(i));
+                    (unsigned)yukino_cpu_signal_ready(i),
+                    sp ? *sp : 0, yukino_secondary_stage);
+            }
             IOSleep(1);
         }
         IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online, SGI delivered\n",i,topology->cpus[i].phys_id);
@@ -178,6 +183,7 @@ void YukinoCPU::startAll(void *,wait_result_t)
 void YukinoCPU::free(void) { OSSafeReleaseNULL(cpuName); IOCPU::free(); }
 void YukinoCPU::initCPU(bool boot)
 {
+    yukino_secondary_stage = 11;
     if (!boot) panic("YukinoXNU: CPU resume unavailable");
     assert(cpu_number() == (int)getCPUNumber());
     ml_broadcast_cpu_event(CPU_BOOTED,getCPUNumber());
