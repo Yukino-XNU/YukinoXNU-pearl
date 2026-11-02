@@ -170,7 +170,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
                 lk_adt_property(&w, "cluster-type", &cluster_type, 4) ||
                 lk_adt_property(&w,"cluster-core-id",&core,4) || lk_adt_property(&w,"die-cluster-id",&die,4) ||
                 lk_adt_property(&w, "timebase-frequency", &env->counter_frequency, 4) ||
-                lk_adt_string(&w, "state", lk_smp_cpus[i].target == env->boot_affinity ? "running" : "halted") ||
+                lk_adt_string(&w, "state", lk_smp_cpus[i].target == env->boot_affinity ? "running" : "disabled") ||
                 lk_adt_end(&w)) return -1;
         }
         if (lk_adt_end(&w)) return -1;
@@ -179,6 +179,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         struct lk_xnu_io io = {0};
         if (profile->resources(env->tree, &io))return -1;
         io.timebase_frequency=env->counter_frequency;
+        io.boot_affinity=env->boot_affinity;
         if(ios_mode(command)){io.framebuffer=env->framebuffer;io.display_dpi=env->display_dpi;}
         if(lk_xnu_write_io(&w,&io))return -1;
     }

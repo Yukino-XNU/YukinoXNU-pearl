@@ -38,33 +38,10 @@ int lk_xnu_write_io(struct lk_adt_writer *w, const struct lk_xnu_io *io)
     if (lk_adt_begin(w, "timer") || lk_adt_string(w, "device_type", "timer") ||
         lk_adt_string(w, "compatible", "arm,armv8-timer") ||
         lk_adt_property(w, "reg", gic, 16) || lk_adt_end(w)) return -1;
-    /* PE reads timebase-frequency from a /cpus child with state="running";
-     * without it the kernel assumes 24 MHz and every lock timeout is wrong. */
-    if (io->timebase_frequency) {
-        /* XNU sizes the boot CPU mask from the /cpus children, so every core
-         * LK brought up must be described here or cpus=N is clamped. */
-        if (lk_adt_begin(w, "cpus")) return -1;
-        for (unsigned i = 0; i < 8; ++i) {
-            /* Build the name at run time: a pointer table would emit absolute
-             * relocations the position-independent LK image cannot carry. */
-            char cpu_name[5] = {'c', 'p', 'u', (char)('0' + i), 0};
-            lk_u32 cpu_reg = i;
-            /* XNU uses state=="running" only to identify the boot CPU: every
-             * running child is treated as another boot CPU and trips
-             * assert(topology_info.boot_cpu == NULL) in ml_parse_cpu_topology().
-             * Mark exactly cpu0 running; the other cores are still enumerated
-             * (and enabled) through reg + cpumask. */
-            const char *state = (i == 0) ? "running" : "disabled";
-            if (lk_adt_begin(w, cpu_name) ||
-                /* XNU derives the hardware CPU id from reg, not from the node
-                 * name, so this property is what actually enables SMP. */
-                lk_adt_property(w, "reg", &cpu_reg, 4) ||
-                lk_adt_string(w, "state", state) ||
-                lk_adt_property(w, "timebase-frequency", &io->timebase_frequency, 4) ||
-                lk_adt_end(w)) return -1;
-        }
-        if (lk_adt_end(w)) return -1;
-    }
+    /* CPU topology is published by prepare.c at the root /cpus node with
+     * the real MPIDR affinities and a single running boot CPU. Do not add a
+     * second cpus node under arm-io: it duplicates every CPU and breaks the
+     * boot-CPU selection/SGI wait. */
     /* The UFS driver maps its controller from this node (bootloader leaves the
      * link up, the kernel only takes over the transfer lists). */
     if (io->ufs.size) {

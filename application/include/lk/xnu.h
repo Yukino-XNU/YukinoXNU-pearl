@@ -50,6 +50,7 @@ struct lk_xnu_io {
     struct lk_memory_range ufs_ao_clk;   /* UFS AO clock-gate controller */
     struct lk_memory_range ufs_pdn_clk;  /* UFS PDN clock-gate controller */
     lk_u32 timebase_frequency; /* CNTFRQ_EL0; the kernel defaults to 24 MHz otherwise */
+    lk_u64 boot_affinity; /* MPIDR of the CPU LK hands off on */
     const struct lk_framebuffer *framebuffer;
     lk_u32 display_dpi;
 };
