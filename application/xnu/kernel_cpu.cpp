@@ -11,6 +11,7 @@
 #include <pexpert/device_tree.h>
 #include <mach/mach_time.h>
 extern "C" {
+extern char const_boot_args[];
 #include <lk/xnu_irq.h>
 void yukino_secondary_entry(void);
 void *processor_to_cpu_datap(processor_t);
@@ -202,6 +203,10 @@ kern_return_t YukinoCPU::startCPU(vm_offset_t entry,vm_offset_t context)
      * MPIDR lookup is not reliable on this port and can select BootCpuData,
      * which makes the "secondary" re-run the boot-only init path. */
     void *cdp=processor_to_cpu_datap(getMachProcessor());
+    /* The secondary enters start_cpu with the MMU off. x20 must be the
+     * physical BootArgs copy, not its kernel virtual address. cpu_reset_assist
+     * follows cpu_reset_handler in cpu_data (offset 184 on arm64). */
+    ((uintptr_t *)cdp)[23]=(uintptr_t)ml_static_vtop((vm_offset_t)const_boot_args);
     int32_t status=cpu_on(cpu->phys_id,ml_static_vtop((vm_offset_t)&yukino_secondary_entry),
                           ml_static_vtop((vm_offset_t)cdp));
     if(status)panic("YukinoXNU: cpu%u PSCI CPU_ON failed: %d",getCPUNumber(),status);

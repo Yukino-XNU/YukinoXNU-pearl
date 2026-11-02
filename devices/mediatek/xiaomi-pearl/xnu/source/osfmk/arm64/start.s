@@ -404,11 +404,11 @@ Lyukino_secondary_bad_el:
 Lyukino_secondary_el1:
 	/* x0 is the PSCI context: this CPU's cpu_data physical address.
 	 * Skip the reset-vector MPIDR lookup (it can select BootCpuData on this
-	 * port) and enter start_cpu directly with x20/x21 as it expects. */
+	 * port) and enter start_cpu directly with x20/x21 as it expects.
+	 * The MMU is off here, so x20 must be the physical BootArgs copy. */
 	msr		SPSel, #1
 	mov		x21, x0
-	adrp	x20, EXT(const_boot_args)@page
-	add		x20, x20, EXT(const_boot_args)@pageoff
+	ldr		x20, [x21, #(CPU_RESET_HANDLER+8)]
 	b		start_cpu
 #endif /* YUKINO_EXPERIMENTAL_CLANG */
 
