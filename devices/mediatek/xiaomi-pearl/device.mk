@@ -36,6 +36,7 @@ DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/memory_map.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/framebuffer.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/input.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/power.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/touch.c
 
 # Captured on pearl 2026-10-27:
 #   fastboot getvar partition-size:boot_a -> 0x4000000 (64 MiB)

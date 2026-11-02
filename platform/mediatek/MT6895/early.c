@@ -13,6 +13,14 @@
 
 /* Device-specific ADT fragments are optional so the platform can still build
  * for probes that do not link the board power adapter. */
+__attribute__((weak)) int lk_device_xnu_touch(struct lk_adt_writer *w,
+                                               const struct lk_xnu_environment *env)
+{
+    (void)w;
+    (void)env;
+    return 0;
+}
+
 __attribute__((weak)) int lk_device_xnu_power(struct lk_adt_writer *w,
                                                const struct lk_xnu_environment *env)
 {
@@ -191,7 +199,7 @@ static int mt6895_xnu_describe(struct lk_adt_writer *w, const struct lk_xnu_envi
         (env->root_partition && lk_adt_string(w, "root-partition", env->root_partition)) ||
         lk_adt_property(w, "read-only", &read_only, sizeof(read_only)) ||
         lk_adt_end(w)) return -1;
-    return lk_device_xnu_power(w, env);
+    return lk_device_xnu_touch(w, env) || lk_device_xnu_power(w, env);
 }
 
 static int mt6895_xnu_resources(const struct lk_fdt *tree, struct lk_xnu_io *io)
