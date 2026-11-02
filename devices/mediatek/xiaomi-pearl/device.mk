@@ -22,7 +22,7 @@ XNU_NATIVE_SUPPORTED := 1
 XNU_BOOTSTRAP_DIAGNOSTIC := ramoops-watchdog
 XNU_CPU_COUNT := 1
 # Native root partition selected by the UFS driver overlay.
-XNU_UFS_ROOT_PARTITION := rootfs
+XNU_UFS_ROOT_PARTITION := userdata
 # Native XNU device layer. The pearl kernel overlay under xnu/source carries the
 # UFS root driver, framebuffer/surface drivers and the remaining bring-up.
 XNU_DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/xnu_touch.c
