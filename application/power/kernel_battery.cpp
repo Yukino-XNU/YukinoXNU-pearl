@@ -112,7 +112,27 @@ public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         if(!initialized()){IOLog("YukinoXNU: refusing uninitialized battery service\n");return false;}
         if(testRequested()){testInitialization();return false;}
-        if(yukino_power_open()!=0 || !IOPMPowerSource::start(provider))return false;
+        if(yukino_power_open()!=0){
+            int fallback=0;
+            if(!PE_parse_boot_argn("yukino-battery-fallback",&fallback,sizeof(fallback)) ||
+               fallback!=1)return false;
+            if(!IOPMPowerSource::start(provider))return false;
+            /* Keep iOS clients alive when this port cannot yet read the gauge.
+             * This is explicitly not a measured source: it is never marked
+             * charging and all capacity/voltage values are conservative. */
+            setBatteryInstalled(true);setExternalConnected(false);
+            setExternalChargeCapable(false);setIsCharging(false);
+            setAtWarnLevel(false);setAtCriticalLevel(false);
+            setCurrentCapacity(50);setMaxCapacity(100);setTimeRemaining(-1);
+            setAmperage(0);setVoltage(3800);setCycleCount(0);
+            setName("AppleSmartBattery");
+            setProperty("YukinoBatteryBackend","fallback: no I2C power sample");
+            setProperty("YukinoDataValid",kOSBooleanFalse);
+            updateStatus();registerService();
+            IOLog("YukinoXNU: battery hardware unavailable; fallback power source registered\n");
+            return true;
+        }
+        if(!IOPMPowerSource::start(provider))return false;
         loop=IOWorkLoop::workLoop();if(!loop)return false;
         timer=IOTimerEventSource::timerEventSource(this,&AppleSmartBattery::fired);
         if(!timer || loop->addEventSource(timer)!=kIOReturnSuccess || !refresh())return false;

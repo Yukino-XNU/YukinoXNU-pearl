@@ -11,6 +11,16 @@
 #include <platform/watchdog.h>
 #endif
 
+/* Device-specific ADT fragments are optional so the platform can still build
+ * for probes that do not link the board power adapter. */
+__attribute__((weak)) int lk_device_xnu_power(struct lk_adt_writer *w,
+                                               const struct lk_xnu_environment *env)
+{
+    (void)w;
+    (void)env;
+    return 0;
+}
+
 /* pearl's bootloader leaves apuart0 initialized (the live FDT names
  * serial@11001000 and the stock cmdline keeps 8250.nr_uarts=4). This is the
  * only log channel claimed before display handoff is verified. */
@@ -181,7 +191,7 @@ static int mt6895_xnu_describe(struct lk_adt_writer *w, const struct lk_xnu_envi
         (env->root_partition && lk_adt_string(w, "root-partition", env->root_partition)) ||
         lk_adt_property(w, "read-only", &read_only, sizeof(read_only)) ||
         lk_adt_end(w)) return -1;
-    return 0;
+    return lk_device_xnu_power(w, env);
 }
 
 static int mt6895_xnu_resources(const struct lk_fdt *tree, struct lk_xnu_io *io)

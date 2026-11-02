@@ -26,11 +26,16 @@ XNU_UFS_ROOT_PARTITION := userdata
 # Native XNU device layer. The pearl kernel overlay under xnu/source carries the
 # UFS root driver, framebuffer/surface drivers and the remaining bring-up.
 XNU_DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/xnu_touch.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_power.c
+XNU_DEVICE_SOURCES += application/power/bq28z610.c
+XNU_DEVICE_SOURCES += application/power/mt6375.c
+XNU_DEVICE_SOURCES += application/power/kernel_battery.cpp
 APPLICATION_MODULES := runtime fdt memory entropy pstore log cpu font simplefb memu spmi xnu
 
 DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/memory_map.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/framebuffer.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/input.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/power.c
 
 # Captured on pearl 2026-10-27:
 #   fastboot getvar partition-size:boot_a -> 0x4000000 (64 MiB)

@@ -17,6 +17,13 @@ libkern/yukino/kernel_keystore.cpp optional iokitcpp
 
 libkern/yukino/kernel_watchdog.cpp optional iokitcpp
 
+libkern/yukino/kernel_battery.cpp optional iokitcpp
+libkern/yukino/bq28z610.c optional iokitcpp
+libkern/yukino/mt6375.c optional iokitcpp
+libkern/yukino/i2c_mediatek.c optional iokitcpp
+libkern/yukino/kernel_i2c.c optional iokitcpp
+libkern/yukino/xnu_power.c optional iokitcpp
+
 libkern/yukino/kernel_surface.cpp optional iokitcpp
 libkern/yukino/kernel_framebuffer.cpp optional iokitcpp
 
