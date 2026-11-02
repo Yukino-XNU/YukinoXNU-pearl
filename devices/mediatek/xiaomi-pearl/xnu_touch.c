@@ -20,9 +20,11 @@
 
 extern unsigned long ml_io_map(unsigned long, unsigned long);
 
-#define NVT_EVENT_BUF        0x21c00U
+#define NVT_EVENT_BUF_A      0x21c00U
+#define NVT_EVENT_BUF_B      0x22d00U
 #define NVT_EVENT_FWINFO     0x78U
 #define NVT_EVENT_RESET      0x60U
+#define NVT_ENG_RESET_ADDR   0x7fff80U
 #define NVT_SW_RESET_ADDR    0x3f0feU
 #define NVT_RD_FAST_ADDR     0x3f310U
 #define NVT_REPORT_LEN       66U
@@ -34,6 +36,7 @@ static struct {
     lk_uptr mux;
     lk_u32 pins[5];
     lk_u32 bounds[2];
+    lk_u32 event_base;
     lk_u16 max_x;
     lk_u16 max_y;
     struct lk_spi controller;
@@ -180,7 +183,7 @@ static int nvt_wait_reset(void)
 {
     unsigned char status[8];
     for (unsigned i = 0; i < 50; ++i) {
-        if (!nvt_read_addr(NVT_EVENT_BUF | NVT_EVENT_RESET, status,
+        if (!nvt_read_addr(touch.event_base | NVT_EVENT_RESET, status,
                            sizeof(status)) &&
             status[1] >= 0xa0 && status[1] <= 0xaf)
             return 0;
@@ -193,6 +196,15 @@ static int nvt_wait_reset(void)
     return -1;
 }
 
+static int nvt_eng_reset(void)
+{
+    if (nvt_write_addr(NVT_ENG_RESET_ADDR, 0x5a))
+        return -1;
+    if (touch.delay_ms)
+        touch.delay_ms(1);
+    return 0;
+}
+
 static int nvt_bootloader_reset(void)
 {
     if (nvt_write_addr(NVT_SW_RESET_ADDR, 0x69))
@@ -200,8 +212,7 @@ static int nvt_bootloader_reset(void)
     if (touch.delay_ms)
         touch.delay_ms(5);
     /* Disable the fast-read path before the controller reboots its firmware. */
-    (void)nvt_write_addr(NVT_RD_FAST_ADDR, 0);
-    return nvt_wait_reset();
+    return nvt_write_addr(NVT_RD_FAST_ADDR, 0x00);
 }
 
 static int nvt_parse_bounds(const unsigned char *info, unsigned length)
@@ -217,23 +228,58 @@ static int nvt_parse_bounds(const unsigned char *info, unsigned length)
     return 0;
 }
 
+static int nvt_read_info(unsigned char *info)
+{
+    if (!info ||
+        nvt_read_addr(touch.event_base | NVT_EVENT_FWINFO, info, 17))
+        return -1;
+    return nvt_parse_bounds(info, 17);
+}
+
+static int nvt_select_event_page(unsigned char *info)
+{
+    touch.event_base = NVT_EVENT_BUF_A;
+    if (!nvt_read_info(info))
+        return 0;
+    touch.event_base = NVT_EVENT_BUF_B;
+    if (!nvt_read_info(info))
+        return 0;
+    return -1;
+}
+
 static int nvt_open(void)
 {
     unsigned char info[24] = {0};
     int valid = 0;
 
-    if (!nvt_read_addr(NVT_EVENT_BUF | NVT_EVENT_FWINFO, info, 17) &&
-        !nvt_parse_bounds(info, 17))
+    /* Match the stock NT36xxx probe: engineering reset first, then the
+     * bootloader reset.  Some panels leave the controller in its boot ROM
+     * after the bootloader handoff, where the event page does not exist until
+     * this sequence runs. */
+    touch.stage = 5;
+    (void)nvt_eng_reset();
+    if (nvt_bootloader_reset()) {
+        printf("YukinoXNU: NVT bootloader reset failed\n");
+    } else {
+        if (touch.delay_ms)
+            touch.delay_ms(10);
+        touch.event_base = NVT_EVENT_BUF_A;
+        (void)nvt_wait_reset();
+    }
+
+    if (!nvt_select_event_page(info))
         valid = 1;
     if (!valid) {
         touch.stage = 6;
-        printf("YukinoXNU: NVT firmware info invalid; resetting controller\n");
-        if (!nvt_bootloader_reset()) {
-            memset(info, 0, sizeof(info));
-            if (!nvt_read_addr(NVT_EVENT_BUF | NVT_EVENT_FWINFO, info, 17) &&
-                !nvt_parse_bounds(info, 17))
-                valid = 1;
-        }
+        printf("YukinoXNU: NVT firmware info invalid; retrying reset\n");
+        (void)nvt_eng_reset();
+        (void)nvt_bootloader_reset();
+        if (touch.delay_ms)
+            touch.delay_ms(10);
+        if (touch.event_base)
+            (void)nvt_wait_reset();
+        if (!nvt_select_event_page(info))
+            valid = 1;
     }
     if (!valid) {
         /* Keep the panel usable even when a generated firmware image does not
@@ -245,14 +291,14 @@ static int nvt_open(void)
         printf("YukinoXNU: NVT info unavailable; using panel bounds %ux%u\n",
                touch.max_x, touch.max_y);
     } else {
-        printf("YukinoXNU: NVT touch fw=%u info=%02x %02x %02x %02x %02x %02x %02x %02x\n",
-               info[1], info[1], info[2], info[3], info[4], info[5], info[6],
-               info[7], info[8]);
+        printf("YukinoXNU: NVT touch fw=%u page=0x%x info=%02x %02x %02x %02x %02x %02x %02x %02x\n",
+               info[1], touch.event_base, info[1], info[2], info[3], info[4],
+               info[5], info[6], info[7], info[8]);
     }
     if (!touch.max_x || !touch.max_y || touch.max_x > 0xffff ||
         touch.max_y > 0xffff)
         return -1;
-    if (nvt_set_page(NVT_EVENT_BUF))
+    if (nvt_set_page(touch.event_base))
         return -1;
     return 0;
 }
@@ -262,7 +308,7 @@ static int nvt_poll(struct lk_touch_frame *out)
     unsigned char report[NVT_REPORT_LEN + 1] = {0};
     if (!out || !touch.ready)
         return 0;
-    if (nvt_read_addr(NVT_EVENT_BUF, report, NVT_REPORT_LEN)) {
+    if (nvt_read_addr(touch.event_base, report, NVT_REPORT_LEN)) {
         ++touch.errors;
         return touch.controller.failed ? -3 : -1;
     }
