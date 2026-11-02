@@ -14,5 +14,7 @@ PLATFORM_INCLUDES := platform/mediatek/MT6895/include
 # must land here before a pearl kernel can do more than start.
 XNU_PLATFORM_SOURCES := platform/mediatek/MT6895/xnu_console.c
 XNU_PLATFORM_SOURCES += platform/mediatek/MT6895/ufs.c
+XNU_PLATFORM_SOURCES += platform/mediatek/MT6895/xnu_storage.c
 XNU_SOURCE_MAP += platform/mediatek/MT6895/xnu_console.c=osfmk/arm64/yukino_display.c \
-    platform/mediatek/MT6895/ufs.c=libkern/yukino/platform_ufs.c
+    platform/mediatek/MT6895/ufs.c=libkern/yukino/platform_ufs.c \
+    platform/mediatek/MT6895/xnu_storage.c=libkern/yukino/platform_xnu_storage.c

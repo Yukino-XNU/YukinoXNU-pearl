@@ -172,7 +172,15 @@ static int mt6895_xnu_describe(struct lk_adt_writer *w, const struct lk_xnu_envi
         lk_adt_property(w, "width", &fb->width, 4) ||
         lk_adt_property(w, "height", &fb->height, 4) ||
         lk_adt_property(w, "stride", &fb->stride, 4) ||
-        lk_adt_property(w, "format", &fb->format, 4)) return -1;
+        lk_adt_property(w, "format", &fb->format, 4) ||
+        lk_adt_end(w)) return -1;
+    lk_u32 read_only = env->root_partition ? 0 : 1;
+    if (lk_adt_begin(w, "yukino-storage") ||
+        lk_adt_string(w, "compatible", "mediatek,mt6895-ufshci") ||
+        lk_adt_u64_pair(w, "reg", 0x112b0000ULL, 0x2300ULL) ||
+        (env->root_partition && lk_adt_string(w, "root-partition", env->root_partition)) ||
+        lk_adt_property(w, "read-only", &read_only, sizeof(read_only)) ||
+        lk_adt_end(w)) return -1;
     return lk_adt_end(w);
 }
 

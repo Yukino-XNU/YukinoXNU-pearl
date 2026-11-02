@@ -26,4 +26,5 @@ iokit/Kernel/arm/yukino_hid/IOHIDEventServiceQueue.cpp optional iokitcpp
 iokit/Kernel/arm/yukino_hid/IOHIDEventServiceUserClient.cpp optional iokitcpp
 libkern/yukino/read.c optional iokitcpp
 libkern/yukino/platform_ufs.c optional iokitcpp
+libkern/yukino/platform_xnu_storage.c optional iokitcpp
 libkern/yukino/xnu_touch.c optional iokitcpp
