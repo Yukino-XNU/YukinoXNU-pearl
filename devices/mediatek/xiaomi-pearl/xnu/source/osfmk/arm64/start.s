@@ -393,8 +393,9 @@ LEXT(yukino_secondary_entry)
 	MOV64	x1, 0x30d00800
 	msr		SCTLR_EL1, x1
 	isb
-	adrp	x1, Lyukino_secondary_el1@page
-	add		x1, x1, Lyukino_secondary_el1@pageoff
+	/* ERET runs with the secondary MMU off. Use the PC-relative physical
+	 * address, not the linked kernel virtual address. */
+	adr		x1, Lyukino_secondary_el1
 	msr		ELR_EL2, x1
 	mov		x1, #0x3c5			// DAIF masked, AArch64 EL1h
 	msr		SPSR_EL2, x1
