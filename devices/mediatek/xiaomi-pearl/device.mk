@@ -20,7 +20,7 @@ XNU_NATIVE_SUPPORTED := 1
 # Enables the LK-XNU early stage trace: the kernel calls back into LK, which
 # paints "XNU early stage=XX" plus ESR/ELR/FAR on the inherited framebuffer.
 XNU_BOOTSTRAP_DIAGNOSTIC := ramoops-watchdog
-XNU_CPU_COUNT := 1
+XNU_CPU_COUNT := 8
 # Native root partition selected by the UFS driver overlay.
 XNU_UFS_ROOT_PARTITION := userdata
 # Native XNU device layer. The pearl kernel overlay under xnu/source carries the

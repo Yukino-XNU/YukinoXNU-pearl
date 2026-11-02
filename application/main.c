@@ -678,6 +678,7 @@ static _Noreturn void main_continue(void)
         lk_puts(" vbase="); lk_puthex(xnu_boot.virtual_base);
         lk_puts(" size="); lk_puthex(xnu_boot.size);
         lk_puts(" alloc="); lk_puthex(xnu_boot.allocation_size);
+        lk_puts(" mem="); lk_puthex(xnu_boot.memory_size);
         lk_puts(" ram="); lk_puthex(env.actual_ram);
         lk_puts(" fb="); lk_puthex(env.framebuffer ? env.framebuffer->base : 0);
         lk_puts(" fmt="); lk_putdec(env.framebuffer ? env.framebuffer->format : 0);
