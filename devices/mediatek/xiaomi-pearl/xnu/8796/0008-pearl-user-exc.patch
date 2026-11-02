@@ -1,14 +1,12 @@
 --- a/osfmk/arm64/sleh.c
 +++ b/osfmk/arm64/sleh.c
-@@ -638,6 +638,11 @@
+@@ -638,6 +638,9 @@
  		KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
  		    MACHDBG_CODE(DBG_MACH_EXCP_SYNC_ARM, thread->machine.exception_trace_code) | DBG_FUNC_START,
  		    esr, far, get_saved_state_pc(state), 0, 0);
-+		uint32_t user_instr = 0;
-+		(void)copyin((user_addr_t)get_saved_state_pc(state), &user_instr, sizeof(user_instr));
-+		printf("YUKINO USER EXC class=0x%x esr=0x%x far=0x%llx pc=0x%llx instr=0x%08x\n",
++		printf("YUKINO USER EXC class=0x%x esr=0x%x far=0x%llx pc=0x%llx\n",
 +		    (unsigned)class, esr, (unsigned long long)far,
-+		    (unsigned long long)get_saved_state_pc(state), user_instr);
++		    (unsigned long long)get_saved_state_pc(state));
  	} else {
  		KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
  		    MACHDBG_CODE(DBG_MACH_EXCP_SYNC_ARM, ARM64_KDBG_CODE_KERNEL | class) | DBG_FUNC_START,
