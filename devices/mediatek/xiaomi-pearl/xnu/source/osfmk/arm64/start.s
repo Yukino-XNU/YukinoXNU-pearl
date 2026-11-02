@@ -853,7 +853,9 @@ common_start:
 	tlbi	vmalle1
 	dsb		ish
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
+	cbnz x21, 9f
 	yukino_trace_mark 0xbc		/* identity: MMU attributes installed */
+9:
 #endif
 
 
@@ -917,14 +919,18 @@ common_start:
 #endif /* HAS_APPLE_PAC */
 
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
+	cbnz x21, 9f
 	yukino_trace_mark 0xbd		/* about to enable the MMU */
+9:
 #endif
 	// Enable caches, MMU, ROP and JOP
 	MOV64   x0, SCTLR_EL1_DEFAULT
 	MSR_SCTLR_EL1_X0
 	isb sy
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
+	cbnz x21, 9f
 	yukino_trace_mark 0xbe		/* MMU is on */
+9:
 	YSTAGE 7
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
