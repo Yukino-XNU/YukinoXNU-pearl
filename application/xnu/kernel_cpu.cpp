@@ -13,6 +13,7 @@
 extern "C" {
 extern char const_boot_args[];
 extern char bootstrap_pagetables[];
+extern char sysreg_restore[];
 #include <lk/xnu_irq.h>
 void yukino_secondary_entry(void);
 void *processor_to_cpu_datap(processor_t);
@@ -212,6 +213,9 @@ kern_return_t YukinoCPU::startCPU(vm_offset_t entry,vm_offset_t context)
      * and bootstrap_pagetables addresses must be physical. */
     ((uintptr_t *)cdp)[22]=(uintptr_t)ml_static_vtop((vm_offset_t)bootstrap_pagetables);
     ((uintptr_t *)cdp)[23]=(uintptr_t)ml_static_vtop((vm_offset_t)const_boot_args);
+    /* cpu_reset_type is a 32-bit slot at offset 192; common_start uses it
+     * before the MMU, so it must hold the physical sysreg_restore address. */
+    ((uint32_t *)cdp)[48]=(uint32_t)ml_static_vtop((vm_offset_t)sysreg_restore);
     int32_t status=cpu_on(cpu->phys_id,ml_static_vtop((vm_offset_t)&yukino_secondary_entry),
                           ml_static_vtop((vm_offset_t)cdp));
     if(status)panic("YukinoXNU: cpu%u PSCI CPU_ON failed: %d",getCPUNumber(),status);

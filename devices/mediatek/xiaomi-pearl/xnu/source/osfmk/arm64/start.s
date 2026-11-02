@@ -779,8 +779,9 @@ common_start:
 #endif
 
 	// Set the translation control register.
-	adrp	x0,     EXT(sysreg_restore)@page		// Load TCR value from the system register restore structure
-	add		x0, x0, EXT(sysreg_restore)@pageoff
+	/* MMU is still off: use the physical sysreg_restore address that
+	 * startCPU stored in cpu_reset_type (offset 192). */
+	ldr		w0, [x21, #(CPU_RESET_HANDLER+16)]
 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
 	MSR_TCR_EL1_X1
 
