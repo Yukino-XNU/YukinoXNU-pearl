@@ -812,6 +812,7 @@ common_start:
 2:
 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
 	MSR_TCR_EL1_X1
+	YSTAGE 60
 
 	/* Set up translation table base registers.
 	 *	TTBR0 - V=P table @ top of kernel
@@ -852,6 +853,7 @@ common_start:
 	isb
 	tlbi	vmalle1
 	dsb		ish
+	YSTAGE 62
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	cbnz x21, 9f
 	yukino_trace_mark 0xbc		/* identity: MMU attributes installed */
@@ -896,6 +898,7 @@ common_start:
 	ldr		x0, [x0]
 	MSR_TTBR1_EL1_X0
 1:
+	YSTAGE 61
 
 	// Set up the exception vectors
 #if __ARM_KERNEL_PROTECT__
@@ -913,6 +916,7 @@ common_start:
 	sub		x0, x0, x23
 1:
 	MSR_VBAR_EL1_X0
+	YSTAGE 63
 
 #if HAS_APPLE_PAC
 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
@@ -924,6 +928,7 @@ common_start:
 9:
 #endif
 	// Enable caches, MMU, ROP and JOP
+	YSTAGE 64
 	MOV64   x0, SCTLR_EL1_DEFAULT
 	MSR_SCTLR_EL1_X0
 	isb sy
