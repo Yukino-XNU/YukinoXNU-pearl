@@ -47,9 +47,12 @@ void yukino_send_ipi(unsigned long long affinity)
 {
     unsigned aff0 = affinity & 255;
     if (aff0 >= 16) panic("YukinoXNU: SGI range selector unsupported");
+    /* IRM=0: target the affinity group's listed PEs. IRM=1 excludes the
+     * requesting PE, so the self-SGI from initCPU never arrived and every
+     * secondary looked like an SGI timeout. */
     uint64_t target = (((affinity >> 32) & 255) << 48) |
         (((affinity >> 16) & 255) << 32) | (((affinity >> 8) & 255) << 16) |
-        (1ULL << 24) | (1ULL << aff0);
+        (1ULL << aff0);
     __builtin_arm_dsb(DSB_ISHST);
     __builtin_arm_wsr64("ICC_SGI1R_EL1", target);
     __builtin_arm_isb(ISB_SY);
