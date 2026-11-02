@@ -38,6 +38,10 @@
 #include "PearlSurface.h"
 
 extern "C" int pearl_console_muted;     /* osfmk/console/serial_console.c */
+extern "C" unsigned char iso_font[256 * 16];
+extern "C" {
+#include <lk/xnu_touch.h>
+}
 
 #if defined(NABU)
 #include <IOKit/IOService.h>
@@ -130,6 +134,7 @@ public:
 	bool          fFallbackLogged;
 	uint32_t      fFallbackTicks;
 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+	bool          fTouchDebug;    /* yukino-touch-debug=1 */
 
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
 	void addClient(IOMobileFramebufferUserClient *client);
@@ -137,6 +142,7 @@ public:
 	void swap(const uint8_t *rec);
 	void present(const uint8_t *rec);
 	void present_fallback(void);
+	void touchOverlay(void);
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
@@ -269,6 +275,9 @@ AppleCLCD::start(IOService *provider)
 	fCrop = crop != 0;
 	fFallbackLogged = false;
 	fFallbackTicks = 0;
+	int touch_debug = 0;
+	PE_parse_boot_argn("yukino-touch-debug", &touch_debug, sizeof(touch_debug));
+	fTouchDebug = touch_debug == 1;
 	int console_off = 0;
 	PE_parse_boot_argn("pearlfb_console_off", &console_off, sizeof(console_off));
 	int console_quiet = 0;
@@ -368,6 +377,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		fb->present(rec);
 		IOFreeData(rec, PEARL_FB_SWAP_REC_SIZE);
 	}
+	/* Keep the opt-in hardware probe above the rendered frame.  Drawing it
+	 * from the vsync path means it does not depend on backboardd calling a
+	 * particular present selector. */
+	if (fb->fTouchDebug)
+		fb->touchOverlay();
 	sender->setTimeoutUS(PEARL_FB_VSYNC_US);
 }
 
@@ -552,6 +566,49 @@ AppleCLCD::present(const uint8_t *rec)
 			}
 		}
 		s->release();
+	}
+}
+
+/*
+ * Opt-in touch hardware probe.  The normal UI must never pay for this;
+ * yukino-touch-debug=1 is only present in bring-up images.
+ */
+void
+AppleCLCD::touchOverlay(void)
+{
+	struct lk_touch_diagnostics d;
+	lk_u32 clients = 0, events = 0;
+	char text[2][128];
+	if (!fTouchDebug || fPixels == 0 || fWidth < 64 || fHeight < 96)
+		return;
+	yukino_touch_diagnostics(&d);
+	yukino_hid_touch_diagnostics(&clients, &events);
+	snprintf(text[0], sizeof(text[0]),
+	    "TOUCH ready=%d st=%d poll=%u rx=%u ok=%u err=%u HID=%u/%u",
+	    d.ready, d.status, d.polls, d.packets, d.frames, d.rejected,
+	    clients, events);
+	snprintf(text[1], sizeof(text[1]),
+	    "f=%02x p=%02x xy=%u,%u req=%u irq=%u",
+	    d.flags, d.point, d.x, d.y, d.request, d.irq);
+	unsigned columns = (fWidth - 32) / 16;
+	unsigned firstLine = fHeight > 2 * 32 + 48 ? fHeight - 2 * 32 - 40 : 0;
+	for (unsigned line = 0; line < 2; ++line) {
+		size_t length = strlen(text[line]);
+		for (unsigned gy = 0; gy < 32; ++gy) {
+			volatile uint32_t *row = (volatile uint32_t *)(fPixels +
+			    (uint64_t)(firstLine + line * 32 + gy) * fRowBytes);
+			/* Half-black, not opaque: the UI and its layout remain visible
+			 * while the touch state stays readable over the lock screen. */
+			for (unsigned x = 0; x < fWidth; ++x)
+				row[x] = (row[x] >> 1) & 0x7f7f7f7f;
+			for (unsigned col = 0; col < columns; ++col) {
+				unsigned ch = col < length ? (unsigned char)text[line][col] : ' ';
+				unsigned bits = iso_font[ch * 16 + gy / 2];
+				for (unsigned gx = 0; gx < 16; ++gx)
+					if (bits & (1U << (gx / 2)))
+						row[16 + col * 16 + gx] = 0x00ffffff;
+			}
+		}
 	}
 }
 

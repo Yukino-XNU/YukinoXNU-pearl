@@ -27,7 +27,10 @@ extern unsigned long ml_io_map(unsigned long, unsigned long);
 #define NVT_ENG_RESET_ADDR   0x7fff80U
 #define NVT_SW_RESET_ADDR    0x3f0feU
 #define NVT_RD_FAST_ADDR     0x3f310U
-#define NVT_REPORT_LEN       66U
+/* One FIFO-sized read is enough for five contacts and avoids deasserting CS
+ * in the middle of a Novatek reply. */
+#define NVT_REPORT_LEN       31U
+#define NVT_REPORT_POINTS    ((NVT_REPORT_LEN - 1U) / 6U)
 
 static struct {
     lk_uptr spi;
@@ -316,7 +319,7 @@ static int nvt_poll(struct lk_touch_frame *out)
     ++touch.packets;
 
     struct lk_touch_frame frame = {0};
-    for (unsigned i = 0; i < LK_TOUCH_CONTACTS; ++i) {
+    for (unsigned i = 0; i < NVT_REPORT_POINTS; ++i) {
         const unsigned char *point = report + 1 + i * 6;
         unsigned id = point[0] >> 3;
         unsigned state = point[0] & 0x07;
