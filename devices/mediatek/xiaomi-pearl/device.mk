@@ -26,6 +26,7 @@ XNU_UFS_ROOT_PARTITION := userdata
 # Native XNU device layer. The pearl kernel overlay under xnu/source carries the
 # UFS root driver, framebuffer/surface drivers and the remaining bring-up.
 XNU_DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/xnu_touch.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_buttons.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_power.c
 XNU_DEVICE_SOURCES += application/power/bq28z610.c
 XNU_DEVICE_SOURCES += application/power/mt6375.c

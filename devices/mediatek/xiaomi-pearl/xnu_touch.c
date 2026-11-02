@@ -392,17 +392,4 @@ void yukino_touch_diagnostics(struct lk_touch_diagnostics *out)
     out->irq = 0;
 }
 
-/* Hardware keys are a separate KPD/PMIF path and are not part of this
- * touch transport yet.  Keep the HID button service inactive rather than
- * inventing key events. */
-int yukino_buttons_open(void)
-{
-    return -1;
-}
 
-int yukino_buttons_sample(unsigned *pressed)
-{
-    if (pressed)
-        *pressed = 0;
-    return -1;
-}

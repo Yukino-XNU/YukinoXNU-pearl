@@ -18,6 +18,13 @@ int lk_device_xnu_touch(struct lk_adt_writer *w,
     if (!w || !env || !env->tree)
         return 0;
 
+    if (lk_adt_begin(w, "yukino-buttons") ||
+        lk_adt_string(w, "compatible", "xiaomi,pearl-keys") ||
+        lk_adt_u64_pair(w, "keypad-reg", 0x1c00e000, 0x1000) ||
+        lk_adt_u64_pair(w, "pmif-reg", 0x1c804000, 0x1000) ||
+        lk_adt_end(w))
+        return -1;
+
     struct lk_memory_range reg;
     struct lk_fdt_resource_request request = {
         .compatible = "mediatek,mt6983-spi",

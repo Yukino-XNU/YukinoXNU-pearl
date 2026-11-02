@@ -25,6 +25,9 @@ libkern/yukino/kernel_i2c.c optional iokitcpp
 libkern/yukino/xnu_power.c optional iokitcpp
 
 libkern/yukino/mediatek.c optional iokitcpp
+libkern/yukino/pmif.c optional iokitcpp
+libkern/yukino/kernel_pmif.c optional iokitcpp
+libkern/yukino/xnu_buttons.c optional iokitcpp
 
 libkern/yukino/kernel_surface.cpp optional iokitcpp
 libkern/yukino/kernel_framebuffer.cpp optional iokitcpp
