@@ -1,0 +1,18 @@
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -2636,6 +2636,15 @@
+ #endif /* !CODE_SIGNING_MONITOR */
+ 
+ 	int             cs_enforcement_enabled;
++	int             unsealed_root = 0;
++	/* An explicitly unsealed development root is not covered by a trust
++	 * cache or APFS SIP flags. Its loader path already ignores signature
++	 * errors; bypass the per-page taint check for the same volume so launchd
++	 * and dyld can execute. Keep this opt-in via the existing boot argument. */
++	if (PE_parse_boot_argn("yukino-unsealed-root", &unsealed_root,
++	    sizeof(unsealed_root)) && unsealed_root == 1) {
++		cs_bypass = TRUE;
++	}
+ 	if (!cs_bypass &&
+ 	    vm_fault_cs_need_validation(pmap, m, object,
+ 	    fault_page_size, fault_phys_offset)) {
