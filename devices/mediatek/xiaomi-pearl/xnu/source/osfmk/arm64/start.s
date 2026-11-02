@@ -444,7 +444,14 @@ start_cpu:
 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
 	ldr		x23, [x20, BA_PHYS_BASE]			// Get the kernel phys base
 	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
-	ldr		x25, [x21, #CPU_RESET_HANDLER]	// physical bootstrap page tables
+	/* Cold boot has x21=0 and keeps the original linked VA path; a
+	 * secondary has a cpu_data phys pointer and needs the physical table. */
+	cbnz	x21, 1f
+	adrp	x25, EXT(bootstrap_pagetables)@page
+	add		x25, x25, EXT(bootstrap_pagetables)@pageoff
+	b		2f
+1:	ldr		x25, [x21, #CPU_RESET_HANDLER]
+2:
 	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
 
 
@@ -779,9 +786,14 @@ common_start:
 #endif
 
 	// Set the translation control register.
-	/* MMU is still off: use the physical sysreg_restore address that
-	 * startCPU stored in cpu_reset_type (offset 192). */
-	ldr		w0, [x21, #(CPU_RESET_HANDLER+16)]
+	/* Cold boot keeps the linked VA; secondaries need the physical address
+	 * that startCPU stored in cpu_reset_type (offset 192). */
+	cbnz	x21, 1f
+	adrp	x0, EXT(sysreg_restore)@page
+	add		x0, x0, EXT(sysreg_restore)@pageoff
+	b		2f
+1:	ldr		w0, [x21, #(CPU_RESET_HANDLER+16)]
+2:
 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
 	MSR_TCR_EL1_X1
 
