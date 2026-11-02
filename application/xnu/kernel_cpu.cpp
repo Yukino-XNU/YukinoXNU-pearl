@@ -37,6 +37,7 @@ public:
 OSDefineMetaClassAndStructors(YukinoCPU, IOCPU);
 static YukinoCPU *cpus[MAX_CPUS];
 static uint32_t registered;
+static uint32_t start_all_claimed;
 
 static int32_t psci(uint32_t function,uint64_t affinity,uint64_t entry,uint64_t context)
 {
@@ -95,6 +96,9 @@ bool YukinoCPU::start(IOService *provider)
     __atomic_store_n(&cpus[cpu->cpu_id],this,__ATOMIC_RELEASE);
     __atomic_add_fetch(&registered,1,__ATOMIC_ACQ_REL);
     if(cpu==topology->boot_cpu){
+        uint32_t expected=0;
+        if (!__atomic_compare_exchange_n(&start_all_claimed,&expected,1,false,
+                __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) return true;
         thread_t thread;
         status=kernel_thread_start(startAll,NULL,&thread);
         if(status!=KERN_SUCCESS)panic("YukinoXNU: CPU startup thread failed: %d",status);
