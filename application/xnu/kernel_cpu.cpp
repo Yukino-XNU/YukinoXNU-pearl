@@ -120,12 +120,11 @@ void YukinoCPU::startAll(void *,wait_result_t)
      * only runs its machine init. It does not need a startup SGI; waiting for
      * one leaves initialized set but yukino_cpu_signal_ready false and turns
      * every boot into a cpu%u startup/SGI timeout. */
-    /* Use the CPU that is actually executing this thread, not the ADT's
-     * running child: a wrong boot_cpu makes startAll wait for its own CPU's
-     * startup SGI and turns every boot into a cpu%u timeout. */
-    unsigned boot=(unsigned)cpu_number();
-    if(boot>=topology->num_cpus)boot=topology->boot_cpu->cpu_id;
-    IOLog("YukinoXNU: XNU startAll current=%u adt_boot=%u\n",boot,topology->boot_cpu->cpu_id);
+    /* Keep the startup thread on the ADT boot CPU. The thread can otherwise
+     * migrate onto a secondary and then wait for its own startup SGI. */
+    unsigned boot=topology->boot_cpu->cpu_id;
+    IOLog("YukinoXNU: XNU startAll current=%d adt_boot=%u\n",cpu_number(),boot);
+    thread_bind(__atomic_load_n(&cpus[boot],__ATOMIC_ACQUIRE)->machProcessor);
     for(unsigned pass=0;pass<topology->num_cpus;++pass){
         unsigned i=pass==0 ? boot:(pass<=boot ? pass-1:pass);
         YukinoCPU *cpu=__atomic_load_n(&cpus[i],__ATOMIC_ACQUIRE);
