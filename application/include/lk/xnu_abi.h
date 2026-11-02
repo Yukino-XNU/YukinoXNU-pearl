@@ -3,9 +3,9 @@
 #include <lk/simplefb.h>
 
 #define LK_XNU_COMMAND_LINE_SIZE 608U
-#define LK_XNU_METADATA_SIZE 65536ULL
+#define LK_XNU_METADATA_SIZE 73728ULL
 #define LK_XNU_ADT_OFFSET 4096ULL
-#define LK_XNU_STACK_OFFSET 49152ULL
+#define LK_XNU_STACK_OFFSET 57344ULL
 
 /* ABI for the pinned xnu-8796.141.3 pexpert/arm64/boot.h, revision/version 2.
  * Fixed-width physical/virtual values, independent of the build host ABI.
