@@ -146,8 +146,10 @@ void YukinoCPU::startAll(void *,wait_result_t)
         nanoseconds_to_deadline(5*NSEC_PER_SEC,&deadline);
         while(!__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE) || !yukino_cpu_signal_ready(i)){
             if(mach_absolute_time()>deadline)
-                panic("YukinoXNU: cpu%u startup/SGI timeout pass=%u i=%u boot=%u current=%d num=%u",
-                    i,pass,i,boot,cpu_number(),topology->num_cpus);
+                panic("YukinoXNU: cpu%u startup/SGI timeout pass=%u i=%u boot=%u current=%d num=%u init=%u sig=%u",
+                    i,pass,i,boot,cpu_number(),topology->num_cpus,
+                    (unsigned)__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE),
+                    (unsigned)yukino_cpu_signal_ready(i));
             IOSleep(1);
         }
         IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online, SGI delivered\n",i,topology->cpus[i].phys_id);
