@@ -125,8 +125,17 @@ void YukinoCPU::startAll(void *,wait_result_t)
     unsigned boot=topology->boot_cpu->cpu_id;
     IOLog("YukinoXNU: XNU startAll current=%d adt_boot=%u\n",cpu_number(),boot);
     thread_bind(__atomic_load_n(&cpus[boot],__ATOMIC_ACQUIRE)->machProcessor);
-    for(unsigned pass=0;pass<topology->num_cpus;++pass){
-        unsigned i=pass==0 ? boot:(pass<=boot ? pass-1:pass);
+    /* Bring the A78 cluster online before the A55s: the first A55 secondary
+     * currently stalls before initCPU, and this ordering makes that cluster
+     * specific instead of hiding the A78 result behind the A55 timeout. */
+    unsigned order[MAX_CPUS], order_count=0;
+    order[order_count++]=boot;
+    for(unsigned i=0;i<topology->num_cpus;++i)
+        if(i!=boot && i>=4) order[order_count++]=i;
+    for(unsigned i=0;i<topology->num_cpus;++i)
+        if(i!=boot && i<4) order[order_count++]=i;
+    for(unsigned pass=0;pass<order_count;++pass){
+        unsigned i=order[pass];
         YukinoCPU *cpu=__atomic_load_n(&cpus[i],__ATOMIC_ACQUIRE);
         kern_return_t status=processor_start(cpu->machProcessor);
         if(status!=KERN_SUCCESS)panic("YukinoXNU: cpu%u processor_start failed: %d",i,status);
