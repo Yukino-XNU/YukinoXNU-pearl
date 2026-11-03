@@ -43,6 +43,7 @@ SOFTWARE.
  */
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/debug.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <libkern/c++/OSArray.h>

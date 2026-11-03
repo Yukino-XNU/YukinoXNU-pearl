@@ -8,6 +8,8 @@ void yukino_touch_bounds(lk_u32 *,lk_u32 *);
 struct lk_touch_diagnostics {
     int ready,status;
     lk_u32 irq,polls,packets,frames,rejected,flags,point,x,y,request;
+    lk_u32 page;
+    lk_u32 raw[8];
 };
 void yukino_touch_diagnostics(struct lk_touch_diagnostics *);
 void yukino_hid_touch_diagnostics(lk_u32 *clients,lk_u32 *events);

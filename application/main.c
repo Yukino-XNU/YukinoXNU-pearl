@@ -563,6 +563,14 @@ static _Noreturn void main_continue(void)
     lk_debug_event("cpu.runtime_sctlr", runtime_sctlr);
     report_hardware();
     report_last_pstore();
+#ifdef LK_DIAGNOSTIC_PSTORE_HALT
+    lk_puts("YukinoXNU: pstore diagnostic halt; reset the device\n");
+    for (;;) {
+#if defined(__aarch64__)
+        __asm__ volatile("wfe");
+#endif
+    }
+#endif
     if (smp_result.requested) lk_smp_report(&smp_result);
 #ifdef LK_PLATFORM_SECURE_RNG
     struct lk_secure_rng_config firmware_rng;

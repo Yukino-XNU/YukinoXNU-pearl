@@ -52,3 +52,19 @@ int lk_device_framebuffer(const struct lk_fdt *tree, struct lk_framebuffer *fram
     if (!pearl_framebuffer(PEARL_FB_WINDOW_BASE, PEARL_FB_WINDOW_SIZE, framebuffer)) return 0;
     return low_status == -2 || high_status == -2 || size_status == -2 ? -2 : -1;
 }
+
+#ifdef LK_DIAGNOSTIC_DISPLAY
+/* Pearl inherits the bootloader's linear scanout; there is no OVL/DSI capture
+ * or per-frame command submission to perform.  Present is a no-op because the
+ * panel keeps scanning the same memory. */
+int lk_device_framebuffer_handoff(const struct lk_fdt *tree,
+                                  struct lk_framebuffer *framebuffer)
+{
+    return lk_device_framebuffer(tree, framebuffer);
+}
+
+int lk_device_framebuffer_present(void)
+{
+    return 0;
+}
+#endif

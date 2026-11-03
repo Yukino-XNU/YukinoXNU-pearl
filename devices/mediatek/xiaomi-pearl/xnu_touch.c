@@ -14,6 +14,7 @@
  * and waits for the controller's reset-complete state.
  */
 #include <lk/xnu_touch.h>
+#include <lk/xnu_power.h>
 #include <lk/spi.h>
 #include <libkern/libkern.h>
 #include <pexpert/device_tree.h>
@@ -65,7 +66,9 @@ static void touch_log(void)
     snprintf(b, sizeof(b),
              "SPI2 f=%02x p=%02x xy=%u,%u req=%u irq=%u",
              d.flags, d.point, d.x, d.y, d.request, d.irq);
-    yukino_ui_touch(a, b);
+    /* Same corot HUD sink used by POWER/WIFI.  Do not use the synthetic
+     * touchText path: corot's proven path is yukino_ui_power() -> powerText. */
+    yukino_ui_power(a, b);
 }
 
 static lk_u32 rd(lk_uptr base, lk_u32 offset)
@@ -359,14 +362,12 @@ int yukino_touch_open(void (*delay_ms)(unsigned))
     DTEntry node;
     const void *kind;
     unsigned length;
-    if (!delay_ms)
+    if (!delay_ms || SecureDTLookupEntry(NULL, "/yukino-touch", &node) != kSuccess)
         return 0;
-    if (SecureDTLookupEntry(NULL, "/yukino-touch", &node) != kSuccess)
-        panic("PEARL TOUCH: /yukino-touch ADT node missing");
     if (SecureDTGetProperty(node, "compatible", &kind, &length) != kSuccess ||
         length != sizeof("mediatek,mt6895-novatek-spi") ||
         memcmp(kind, "mediatek,mt6895-novatek-spi", length))
-        panic("PEARL TOUCH: incompatible ADT node");
+        return 0;
 
     touch.delay_ms = delay_ms;
     touch.stage = 1;
@@ -418,9 +419,6 @@ failed:
     printf("YukinoXNU: touch unavailable stage=%u SPI2=0x%x\n",
            touch.stage, touch.stage >= 2 ? rd(touch.spi, 0x20) : 0);
     touch_log();
-    panic("PEARL TOUCH OPEN FAILED stage=%u spi2=0x%x page=0x%x",
-          touch.stage, touch.stage >= 2 ? rd(touch.spi, 0x20) : 0,
-          touch.event_base);
     return -1;
 }
 
@@ -430,7 +428,8 @@ int yukino_touch_poll(struct lk_touch_frame *frame)
         return 0;
     int status = nvt_poll(frame);
     if (status == 1) {
-        __atomic_add_fetch(&diagnostic.frames, 1, __ATOMIC_RELAXED);
+        if (frame->mask)
+            __atomic_add_fetch(&diagnostic.frames, 1, __ATOMIC_RELAXED);
         diagnostic.flags = touch.last_report[0];
         diagnostic.point = touch.last_report[0];
         diagnostic.x = (lk_u32)touch.last_report[1] << 4 |
@@ -464,6 +463,9 @@ void yukino_touch_diagnostics(struct lk_touch_diagnostics *out)
     out->ready = touch.ready ? 1 : -1;
     out->status = touch.ready ? 0 : -(int)touch.stage;
     out->irq = 0;
+    out->page = touch.event_base;
+    for (unsigned i = 0; i < 8; ++i)
+        out->raw[i] = touch.last_report[i];
 }
 
 

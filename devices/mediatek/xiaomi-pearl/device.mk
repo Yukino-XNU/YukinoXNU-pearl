@@ -14,7 +14,7 @@ include $(PLATFORM_CONFIG)
 
 # Bring-up profile: LK entry, UART log, memory plan and an optional framebuffer
 # candidate. Diagnostics are opt-in.
-DEVICE_DIAGNOSTICS := ramoops ramoops-watchdog probe
+DEVICE_DIAGNOSTICS := ramoops ramoops-watchdog ramoops-display probe
 # XNU must be told all eight PEs: 4x Cortex-A78 + 4x Cortex-A55.
 XNU_NATIVE_SUPPORTED := 1
 # Enables the LK-XNU early stage trace: the kernel calls back into LK, which
