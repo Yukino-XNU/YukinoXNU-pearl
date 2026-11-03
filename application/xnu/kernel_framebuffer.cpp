@@ -240,7 +240,10 @@ AppleCLCD::start(IOService *provider)
 
 	int touchDebug=0;
 	PE_parse_boot_argn("yukino-touch-debug",&touchDebug,sizeof(touchDebug));
-	fTouchDebug=touchDebug==1;
+	/* Bring-up image: the touch HUD is mandatory.  This also proves whether
+	 * the HID service ever reached the transport when the controller is dead. */
+	fTouchDebug=true;
+	(void)touchDebug;
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
     fScanout=yukino_surface_create_physical(fPhys,fWidth,fHeight,fRowBytes,YUKINO_FB_FORMAT_BGRA);
@@ -347,6 +350,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
             else fb->complete(get32(rec,0x50));
         }
         else if(fb->fConsolePaused && (count%fb->fFlushTicks)==0 && fb->touchOverlay())
+            (void)yukino_console_present();
+        if(fb->fTouchDebug && (count%6)==0 && fb->touchOverlay())
             (void)yukino_console_present();
 
 	sender->setTimeoutUS(YUKINO_FB_VSYNC_US);
