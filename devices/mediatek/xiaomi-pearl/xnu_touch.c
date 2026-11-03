@@ -17,6 +17,7 @@
 #include <lk/spi.h>
 #include <libkern/libkern.h>
 #include <pexpert/device_tree.h>
+#include <kern/debug.h>
 
 extern unsigned long ml_io_map(unsigned long, unsigned long);
 
@@ -358,12 +359,14 @@ int yukino_touch_open(void (*delay_ms)(unsigned))
     DTEntry node;
     const void *kind;
     unsigned length;
-    if (!delay_ms || SecureDTLookupEntry(NULL, "/yukino-touch", &node) != kSuccess)
+    if (!delay_ms)
         return 0;
+    if (SecureDTLookupEntry(NULL, "/yukino-touch", &node) != kSuccess)
+        panic("PEARL TOUCH: /yukino-touch ADT node missing");
     if (SecureDTGetProperty(node, "compatible", &kind, &length) != kSuccess ||
         length != sizeof("mediatek,mt6895-novatek-spi") ||
         memcmp(kind, "mediatek,mt6895-novatek-spi", length))
-        return 0;
+        panic("PEARL TOUCH: incompatible ADT node");
 
     touch.delay_ms = delay_ms;
     touch.stage = 1;
@@ -415,6 +418,9 @@ failed:
     printf("YukinoXNU: touch unavailable stage=%u SPI2=0x%x\n",
            touch.stage, touch.stage >= 2 ? rd(touch.spi, 0x20) : 0);
     touch_log();
+    panic("PEARL TOUCH OPEN FAILED stage=%u spi2=0x%x page=0x%x",
+          touch.stage, touch.stage >= 2 ? rd(touch.spi, 0x20) : 0,
+          touch.event_base);
     return -1;
 }
 
