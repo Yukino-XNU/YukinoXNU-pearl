@@ -11,3 +11,5 @@ struct lk_touch_diagnostics {
 };
 void yukino_touch_diagnostics(struct lk_touch_diagnostics *);
 void yukino_hid_touch_diagnostics(lk_u32 *clients,lk_u32 *events);
+/* Optional two-line framebuffer HUD (implemented by PearlFramebuffer). */
+void yukino_ui_touch(const char *,const char *);

@@ -89,6 +89,15 @@ static IOLock *uiCrashLock;
 static char uiCrashText[4][112];
 static unsigned uiCrashCount;
 static char powerText[3][112];
+static char touchText[2][112];
+extern "C" void yukino_ui_touch(const char *a,const char *b)
+{
+    if(!uiCrashLock)return;
+    IOLockLock(uiCrashLock);
+    strlcpy(touchText[0],a ? a:"",sizeof(touchText[0]));
+    strlcpy(touchText[1],b ? b:"",sizeof(touchText[1]));
+    IOLockUnlock(uiCrashLock);
+}
 extern "C" void yukino_ui_wifi(const char *line)
 {
     if(!uiCrashLock)return;
@@ -484,16 +493,21 @@ bool AppleCLCD::touchOverlay(void)
     }
     if(overlay || fWidth<64 || fHeight<96)return overlay;
     char text[3][128]={{0}};
-    bool power=false;unsigned lineCount=2;
+    bool power=false,touch=false;unsigned lineCount=2;
     if(uiCrashLock){
-        IOLockLock(uiCrashLock);power=powerText[0][0]!=0 || powerText[2][0]!=0;
-        if(power){
+        IOLockLock(uiCrashLock);
+        power=powerText[0][0]!=0 || powerText[2][0]!=0;
+        touch=touchText[0][0]!=0;
+        if(touch){
+            lineCount=touchText[1][0] ? 2:1;
+            for(unsigned i=0;i<lineCount;++i)strlcpy(text[i],touchText[i],sizeof(text[i]));
+        }else if(power){
             lineCount=powerText[2][0] && fHeight>=128 ? 3:2;
             for(unsigned i=0;i<lineCount;++i)strlcpy(text[i],powerText[i],sizeof(text[i]));
         }
         IOLockUnlock(uiCrashLock);
     }
-    if(!power){
+    if(!power && !touch){
         if(!fTouchDebug)return false;
         struct lk_touch_diagnostics d;yukino_touch_diagnostics(&d);
         lk_u32 clients,events;yukino_hid_touch_diagnostics(&clients,&events);
@@ -501,21 +515,19 @@ bool AppleCLCD::touchOverlay(void)
         snprintf(text[1],sizeof(text[1]),"f=%02x p=%02x xy=%u,%u req=%u st=%d HID=%u/%u",d.flags,d.point,d.x,d.y,d.request,d.status,clients,events);
     }
     unsigned columns=(fWidth-32)/16;
-    /* The touch diagnostic is deliberately at the top: bottom UI (home
-     * indicator, flashlight/camera controls) hid the previous two-line
-     * probe on the lock screen.  Only the explicit debug boot argument
-     * reaches this branch. */
-    unsigned firstLine=(!power && fTouchDebug) ? 1 : fHeight-32*(lineCount+1);
+    /* Bottom HUD above the home indicator, like corot's power line.  The
+     * half-black backing keeps the UI visible while the text remains legible. */
+    unsigned firstLine=fHeight > 32*lineCount+48 ? fHeight-32*lineCount-40 : 0;
     for(unsigned line=0;line<lineCount;++line){
         size_t length=strlen(text[line]);
         for(unsigned gy=0;gy<32;++gy){
             volatile uint32_t *row=(volatile uint32_t *)(fPixels+(uint64_t)(firstLine+line*32+gy)*fRowBytes);
-            if(firstLine==1)
-                for(unsigned gx=0;gx<fWidth;++gx)row[gx]=0;
+            for(unsigned gx=0;gx<fWidth;++gx)row[gx]=(row[gx]>>1)&0x7f7f7f7f;
             for(unsigned col=0;col<columns;++col){
                 unsigned ch=col<length ? (unsigned char)text[line][col]:' ';
                 unsigned bits=iso_font[ch*16+gy/2];
-                for(unsigned gx=0;gx<16;++gx)row[16+col*16+gx]=(bits&(1U<<(gx/2))) ? 0x00ffffff:0;
+                for(unsigned gx=0;gx<16;++gx)
+                    if(bits&(1U<<(gx/2)))row[16+col*16+gx]=0x00ffffff;
             }
         }
     }

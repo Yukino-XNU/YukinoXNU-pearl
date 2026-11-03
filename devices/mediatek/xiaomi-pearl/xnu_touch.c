@@ -53,6 +53,20 @@ static struct {
 
 static struct lk_touch_diagnostics diagnostic;
 
+static void touch_log(void)
+{
+    struct lk_touch_diagnostics d;
+    char a[112], b[112];
+    yukino_touch_diagnostics(&d);
+    snprintf(a, sizeof(a),
+             "TOUCH ready=%d st=%d poll=%u rx=%u ok=%u err=%u",
+             d.ready, d.status, d.polls, d.packets, d.frames, d.rejected);
+    snprintf(b, sizeof(b),
+             "SPI2 f=%02x p=%02x xy=%u,%u req=%u irq=%u",
+             d.flags, d.point, d.x, d.y, d.request, d.irq);
+    yukino_ui_touch(a, b);
+}
+
 static lk_u32 rd(lk_uptr base, lk_u32 offset)
 {
     return *(volatile lk_u32 *)(base + offset);
@@ -394,11 +408,13 @@ int yukino_touch_open(void (*delay_ms)(unsigned))
     touch.ready = 1;
     printf("YukinoXNU: Novatek NT36672E touch ready SPI2 %ux%u\n",
            touch.max_x, touch.max_y);
+    touch_log();
     return 1;
 
 failed:
     printf("YukinoXNU: touch unavailable stage=%u SPI2=0x%x\n",
            touch.stage, touch.stage >= 2 ? rd(touch.spi, 0x20) : 0);
+    touch_log();
     return -1;
 }
 
@@ -420,6 +436,9 @@ int yukino_touch_poll(struct lk_touch_frame *frame)
     }
     __atomic_add_fetch(&diagnostic.polls, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&diagnostic.packets, touch.packets, __ATOMIC_RELAXED);
+    static unsigned log_divider;
+    if ((++log_divider & 31U) == 0)
+        touch_log();
     return status;
 }
 
