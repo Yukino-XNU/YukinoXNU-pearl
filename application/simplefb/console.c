@@ -34,6 +34,8 @@ static lk_u64 clock_now(struct lk_fb_console *console)
     return console->ticks ? console->ticks() : 0;
 }
 
+static void pending_flush(struct lk_fb_console *console);
+
 void lk_simplefb_set_clock(struct lk_fb_console *console, lk_u64 (*ticks)(void))
 {
     if (console) console->ticks = ticks;
@@ -62,6 +64,13 @@ int lk_simplefb_bind(struct lk_fb_console *console, const struct lk_framebuffer 
     console->scale = scale;
     console->columns = fb->width / (LK_FONT_WIDTH * scale);
     console->rows = fb->height / (LK_FONT_HEIGHT * scale);
+    console->scroll_interval = 0;
+    console->scroll_batch = console->rows >= 3 && console->columns <= LK_FB_SCROLL_COLUMNS
+        ? (console->rows - 1 < LK_FB_SCROLL_BATCH_MAX ? console->rows - 1 : LK_FB_SCROLL_BATCH_MAX)
+        : 0;
+    console->pending_scroll = 0;
+    console->pending_since = console->last_line = 0;
+    console->preview_clear = console->line_length = 0;
     for (lk_u32 i = 0; i < 256; ++i) console->palette[i] = pack_color(fb->format, glyph_color(i));
     return 0;
 }
@@ -206,7 +215,14 @@ void lk_simplefb_set_present(struct lk_fb_console *console,
 
 void lk_simplefb_flush(struct lk_fb_console *console)
 {
-    if (!console || !console->pixels || !console->dirty) return;
+    if (!console || !console->pixels) return;
+    /* Publish a deferred burst once its window expires. Only at a line
+     * boundary: flushing mid-line would clear the partial row. With nothing
+     * pending this adds no clock read to the immediate path. */
+    if (console->pending_scroll && !console->column &&
+        clock_now(console) - console->pending_since >= console->scroll_interval)
+        pending_flush(console);
+    if (!console->dirty) return;
     console->dirty = 0;
     if (console->present) {
         lk_u64 begin = clock_now(console);
@@ -227,6 +243,9 @@ void lk_simplefb_clear(struct lk_fb_console *console)
     console->clear_from = 0;
     clear_rows(console, 0, console->framebuffer.height);
     console->column = console->row = 0;
+    console->pending_scroll = 0;
+    console->pending_since = console->last_line = 0;
+    console->preview_clear = console->line_length = 0;
 }
 
 void lk_simplefb_begin(struct lk_fb_console *console)
@@ -234,30 +253,153 @@ void lk_simplefb_begin(struct lk_fb_console *console)
     if (!console || !console->pixels) return;
     lk_u32 line = LK_FONT_HEIGHT * console->scale;
     console->column = console->row = 0;
+    console->pending_scroll = 0;
+    console->pending_since = console->last_line = 0;
+    console->preview_clear = console->line_length = 0;
     clear_rows(console, 0, line);
     console->clear_from = line < console->framebuffer.height ? line : 0;
 }
 
-static void newline(struct lk_fb_console *console)
+/* Move `count` pixel rows from `source` to `dest`. A row never overlaps its
+ * destination, and dest is always above source. No memcpy: the framebuffer is
+ * uncached here (Device without the MMU, Normal-NC with it), so only wide
+ * volatile stores with no read-modify-write are used.
+ */
+static void move_rows(struct lk_fb_console *console, lk_u32 dest, lk_u32 source, lk_u32 count)
 {
-    console->column = 0;
-    if (++console->row < console->rows) { lk_simplefb_flush(console); return; }
-    lk_u64 begin = clock_now(console);
-    lk_u32 line = LK_FONT_HEIGHT * console->scale, end = console->rows * line;
     lk_u32 width_bytes = console->framebuffer.width * pixel_bytes(console->framebuffer.format);
-    for (lk_u32 y = 0; y < end - line; ++y) {
-        volatile unsigned char *to = console->pixels + (lk_u64)y * console->framebuffer.stride;
-        volatile unsigned char *from = to + (lk_u64)line * console->framebuffer.stride;
+    for (lk_u32 y = 0; y < count; ++y) {
+        volatile unsigned char *to = console->pixels + (lk_u64)(dest + y) * console->framebuffer.stride;
+        volatile unsigned char *from = console->pixels + (lk_u64)(source + y) * console->framebuffer.stride;
         lk_u32 x = 0;
-        /* Forward copy is safe for upward scrolling. Never copy row padding. */
+        if (!(((lk_uptr)to | (lk_uptr)from) & 15)) {
+            for (; x + 16 <= width_bytes; x += 16) {
+                *(volatile lk_u64 *)(to + x) = *(volatile lk_u64 *)(from + x);
+                *(volatile lk_u64 *)(to + x + 8) = *(volatile lk_u64 *)(from + x + 8);
+            }
+        }
         if (!(((lk_uptr)to | (lk_uptr)from) & 7))
             for (; x + 8 <= width_bytes; x += 8)
                 *(volatile lk_u64 *)(to + x) = *(volatile lk_u64 *)(from + x);
         for (; x < width_bytes; ++x) to[x] = from[x];
     }
+}
+
+static void draw_glyph(struct lk_fb_console *console, unsigned char ch,
+                       lk_u32 row, lk_u32 column)
+{
+    lk_u32 bytes = pixel_bytes(console->framebuffer.format);
+    lk_u32 width = LK_FONT_WIDTH * console->scale, height = LK_FONT_HEIGHT * console->scale;
+    volatile unsigned char *origin = console->pixels +
+        (lk_u64)row * height * console->framebuffer.stride + column * width * bytes;
+    if (console->glyph_cache) cached_glyph(console, ch, origin, bytes);
+    else if (console->scale == 1) {
+        /* Native glyphs: no per-pixel division, blending, format switch or
+         * repeated address multiplication in the common boot-console path.
+         */
+        for (lk_u32 y = 0; y < LK_FONT_HEIGHT; ++y) {
+            volatile unsigned char *p = origin + (lk_u64)y * console->framebuffer.stride;
+            for (lk_u32 x = 0; x < LK_FONT_WIDTH; ++x, p += bytes)
+                store_pixel(p, bytes, console->palette[lk_font_alpha[ch - 32][y][x]]);
+        }
+    } else {
+        for (lk_u32 y = 0; y < height; ++y) {
+            volatile unsigned char *p = origin + (lk_u64)y * console->framebuffer.stride;
+            for (lk_u32 x = 0; x < width; ++x, p += bytes)
+                store_pixel(p, bytes, console->palette[lk_font_alpha[ch - 32][y / console->scale][x / console->scale]]);
+        }
+    }
+    console->dirty = 1;
+}
+
+static void redraw_line(struct lk_fb_console *console, lk_u32 row,
+                        const char *text, lk_u32 length)
+{
+    for (lk_u32 x = 0; x < length && x < console->columns; ++x)
+        draw_glyph(console, (unsigned char)text[x], row, x);
+}
+
+/* Deferred lines preview in the last text row; the shift starts one row above
+ * it so a preview can never corrupt the retained history. */
+static void pending_flush(struct lk_fb_console *console)
+{
+    lk_u32 n = console->pending_scroll, line = LK_FONT_HEIGHT * console->scale;
+    if (!n) return;
+    lk_u64 begin = clock_now(console);
+    if (console->rows > n + 1)
+        move_rows(console, 0, n * line, (console->rows - 1 - n) * line);
+    console->stats.scroll_ticks += clock_now(console) - begin;
+    clear_rows(console, (console->rows - 1 - n) * line, console->rows * line);
+    for (lk_u32 i = 0; i < n; ++i)
+        redraw_line(console, console->rows - 1 - n + i,
+                    console->pending[i], console->pending_length[i]);
+    console->pending_scroll = 0;
+    console->pending_since = 0;
+    console->preview_clear = 0;
+    console->row = console->rows - 1;
+    console->dirty = 1;
+}
+
+void lk_simplefb_set_scroll_batch(struct lk_fb_console *console, lk_u64 interval_ticks)
+{
+    if (!console) return;
+    if (console->pending_scroll) pending_flush(console);
+    console->scroll_interval = interval_ticks;
+    console->last_line = 0;
+}
+
+/* Coalesce only while lines arrive faster than the window. A lone line still
+ * scrolls immediately so ordinary terminal output keeps its feel. Returns 1
+ * when this line was taken over by the pending batch.
+ */
+static int defer_scroll(struct lk_fb_console *console, lk_u64 now)
+{
+    if (!console->pending_scroll) {
+        if (!console->last_line || now - console->last_line >= console->scroll_interval)
+            return 0;
+        console->pending_since = now;
+    } else if (console->pending_scroll >= console->scroll_batch) {
+        /* Never overwrite a batch that filled before this line arrived. */
+        pending_flush(console);
+        console->pending_since = now;
+    }
+    lk_u32 slot = console->pending_scroll;
+    lk_u32 length = console->line_length;
+    if (length > LK_FB_SCROLL_COLUMNS) length = LK_FB_SCROLL_COLUMNS;
+    for (lk_u32 i = 0; i < length; ++i) console->pending[slot][i] = console->line[i];
+    console->pending[slot][length] = 0;
+    console->pending_length[slot] = (unsigned char)length;
+    ++console->pending_scroll;
+    console->row = console->rows - 1;
+    console->preview_clear = 1;
+    console->last_line = now;
+    if (console->pending_scroll >= console->scroll_batch ||
+        now - console->pending_since >= console->scroll_interval)
+        pending_flush(console);
+    return 1;
+}
+
+static void newline(struct lk_fb_console *console)
+{
+    console->column = 0;
+    if (++console->row < console->rows) {
+        console->line_length = 0;
+        lk_simplefb_flush(console);
+        return;
+    }
+    if (console->scroll_interval && console->scroll_batch &&
+        defer_scroll(console, clock_now(console))) {
+        console->line_length = 0;
+        return;
+    }
+    lk_u64 begin = clock_now(console);
+    lk_u32 line = LK_FONT_HEIGHT * console->scale, end = console->rows * line;
+    move_rows(console, 0, line, end - line);
     console->stats.scroll_ticks += clock_now(console) - begin;
     clear_rows(console, end - line, end);
     console->row = console->rows - 1;
+    console->line_length = 0;
+    if (console->scroll_interval) console->last_line = clock_now(console);
     lk_simplefb_flush(console);
 }
 
@@ -274,28 +416,18 @@ static void render_text(const char *text, struct lk_fb_console *console)
         }
         if (ch < 32 || ch > 126) ch = '?';
         if (console->column == console->columns) newline(console);
-        lk_u32 bytes = pixel_bytes(console->framebuffer.format);
-        lk_u32 width = LK_FONT_WIDTH * console->scale, height = LK_FONT_HEIGHT * console->scale;
-        volatile unsigned char *origin = console->pixels +
-            (lk_u64)console->row * height * console->framebuffer.stride + console->column * width * bytes;
-        if (console->glyph_cache) cached_glyph(console, ch, origin, bytes);
-        else if (console->scale == 1) {
-            /* Native glyphs: no per-pixel division, blending, format switch or
-             * repeated address multiplication in the common boot-console path.
-             */
-            for (lk_u32 y = 0; y < LK_FONT_HEIGHT; ++y) {
-                volatile unsigned char *p = origin + (lk_u64)y * console->framebuffer.stride;
-                for (lk_u32 x = 0; x < LK_FONT_WIDTH; ++x, p += bytes)
-                    store_pixel(p, bytes, console->palette[lk_font_alpha[ch - 32][y][x]]);
-            }
-        } else {
-            for (lk_u32 y = 0; y < height; ++y) {
-                volatile unsigned char *p = origin + (lk_u64)y * console->framebuffer.stride;
-                for (lk_u32 x = 0; x < width; ++x, p += bytes)
-                    store_pixel(p, bytes, console->palette[lk_font_alpha[ch - 32][y / console->scale][x / console->scale]]);
-            }
+        if (console->scroll_batch && !console->column && console->preview_clear) {
+            /* A new burst line replaces the previous preview: start clean. */
+            lk_u32 line = LK_FONT_HEIGHT * console->scale;
+            clear_rows(console, (console->rows - 1) * line, console->rows * line);
+            console->preview_clear = 0;
         }
-        console->dirty = 1;
+        draw_glyph(console, ch, console->row, console->column);
+        if (console->scroll_batch && console->column < LK_FB_SCROLL_COLUMNS) {
+            console->line[console->column] = (char)ch;
+            if (console->column + 1 > console->line_length)
+                console->line_length = console->column + 1;
+        }
         ++console->column;
     }
 }

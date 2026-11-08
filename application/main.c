@@ -201,12 +201,14 @@ static lk_u64 trace_phase(const char *name, lk_u64 start)
 #endif
 }
 
+#ifdef LK_DIAGNOSTIC_RAMOOPS
 static int in_ram(struct lk_memory_range range)
 {
     for (lk_u32 i = 0; i < memory_map.bank_count; ++i)
         if (lk_memory_range_contains(&memory_map.banks[i], &range)) return 1;
     return 0;
 }
+#endif
 
 static int overlaps_boot_data(struct lk_memory_range range,
                               const struct lk_memory_range *extra, lk_u32 count)
@@ -251,6 +253,12 @@ static _Noreturn void lk_halt(void)
     for (;;) {
         __asm__ volatile("wfe");
     }
+}
+
+/* Menu idle: publish a coalesced console scroll once its window expires. */
+static void menu_idle(void *context)
+{
+    lk_simplefb_flush(context);
 }
 
 static void inspect_fdt(lk_u64 address)
@@ -313,6 +321,17 @@ static void inspect_fdt(lk_u64 address)
                 lk_simplefb_set_present(&framebuffer_console, present_console, 0);
 #endif
             if (counter_frequency) lk_simplefb_set_clock(&framebuffer_console, lk_cpu_ticks);
+            /* Bursts shift the panel at most once per 100ms (or 16 lines). */
+            lk_simplefb_set_scroll_batch(&framebuffer_console,
+                                         counter_frequency >= 10 ? counter_frequency / 10 : 0);
+            /* The console is the dominant MMIO writer. Map it normal
+             * non-cacheable so stores can combine; the D-cache stays off so
+             * the XNU handoff needs no cache maintenance. */
+            if (lk_cpu_mmu_enable(lk_boot_status.exception_level,
+                                  framebuffer.base, framebuffer.size))
+                lk_debug_event("console.mmu.unavailable", 0);
+            else
+                lk_debug_event("console.mmu.identity", framebuffer.base);
             lk_debug_event("framebuffer.first_row.begin", framebuffer.base);
             lk_simplefb_begin(&framebuffer_console);
             framebuffer_status = lk_log_attach(lk_simplefb_puts, &framebuffer_console);
@@ -476,7 +495,9 @@ _Noreturn void lk_main(lk_u64 x0, lk_u64 x1, lk_u64 x2, lk_u64 x3,
     lk_puts("YukinoXNU: experiment=" YUKINO_EXPERIMENT "\n");
     /* Replay the kernel's RAM radar from the previous run: it records stages
      * without depending on the trace capsule, which the kernel clobbers once
-     * it starts writing near boot_args. Survives a forced reset. */
+     * it starts writing near boot_args. Survives a forced reset. The two
+     * regions are fixed Pearl addresses and may be unmapped on other boards. */
+#if DEVICE_XIAOMI_PEARL
     {
         /* Read-only dump of the ramoops console zone: proves whether the
          * kernel's record reached DRAM and survived the warm reset. */
@@ -516,6 +537,7 @@ _Noreturn void lk_main(lk_u64 x0, lk_u64 x1, lk_u64 x2, lk_u64 x3,
             }
         }
     }
+#endif
     probe_mark(3);
     lk_cpu_enable_icache(exception_level);
     counter_frequency = lk_cpu_counter_frequency();
@@ -626,6 +648,8 @@ static _Noreturn void main_continue(void)
         lk_entropy_clear(irq_seed);
     }
 #endif
+    /* lk_xnu_arch_check() and the handoff protocol require SCTLR.M=C=0. */
+    lk_cpu_mmu_disable(lk_boot_status.exception_level);
     lk_boot_status.stage = LK_STAGE_PREPARING_XNU;
     if (lk_boot_status.memory_status) {
         xnu_boot = (struct lk_xnu_boot){.status = LK_XNU_NO_MEMORY,
@@ -733,6 +757,8 @@ static _Noreturn void main_continue(void)
         .unavailable = xnu_boot.unavailable,
                                        .boot = lk_xnu_enter, .context = &xnu_boot};
     if (lk_memu_open(&boot_menu, &boot_entry, 1)) lk_halt();
+    boot_menu.idle = menu_idle;
+    boot_menu.idle_context = &framebuffer_console;
     lk_boot_status.stage = LK_STAGE_MENU;
     lk_debug_event("menu.stage", lk_boot_status.stage);
     lk_memu_run(&boot_menu);

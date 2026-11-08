@@ -312,6 +312,56 @@ static void profiling(void)
     assert(!console.ticks && !console.stats.render_ticks && !console.stats.present_calls);
 }
 
+static lk_u64 batch_now;
+static lk_u64 batch_clock(void) { return batch_now; }
+
+/* Coalesced scrolling must be pixel-identical to the immediate path once the
+ * batch window closes, keep at most scroll_batch lines pending, and let a line
+ * separated by more than the interval scroll immediately. */
+static void batched_scroll(void)
+{
+    struct lk_framebuffer fb={.base=0x1000,.width=2*LK_FONT_WIDTH,.height=4*LK_FONT_HEIGHT,
+        .stride=2*LK_FONT_WIDTH*4,.size=2*LK_FONT_WIDTH*4*4*LK_FONT_HEIGHT,.format=LK_PIXEL_ARGB8888};
+    static unsigned char immediate[2*LK_FONT_WIDTH*4*4*LK_FONT_HEIGHT];
+    static unsigned char batched[sizeof(immediate)];
+    struct lk_fb_console a, b;
+    assert(!lk_simplefb_bind(&a,&fb,immediate,sizeof(immediate),1));
+    assert(!lk_simplefb_bind(&b,&fb,batched,sizeof(batched),1));
+    assert(a.rows==4 && b.rows==4 && b.scroll_batch==3 && !b.scroll_interval);
+    lk_simplefb_clear(&a); lk_simplefb_clear(&b);
+    batch_now=0;
+    lk_simplefb_set_clock(&b,batch_clock);
+    lk_simplefb_set_scroll_batch(&b,100);
+    const char *lines[]={"A\n","B\n","C\n","D\n","E\n","F\n","G\n","H\n","I\n","J\n","K\n"};
+    for (unsigned int i=0;i<sizeof(lines)/sizeof(lines[0]);++i) {
+        batch_now+=10; /* burst: far below the 100-tick window */
+        lk_simplefb_puts(lines[i],&a);
+        lk_simplefb_puts(lines[i],&b);
+        assert(b.pending_scroll<=b.scroll_batch);
+    }
+    assert(b.pending_scroll==1); /* K is still waiting for its window */
+    batch_now+=200;
+    lk_simplefb_flush(&b);
+    assert(!b.pending_scroll);
+    assert(!memcmp(immediate,batched,sizeof(immediate)));
+    /* A lone line several windows later must scroll in place. */
+    batch_now+=200;
+    lk_simplefb_puts("L\n",&a); lk_simplefb_puts("L\n",&b);
+    assert(!b.pending_scroll);
+    assert(!memcmp(immediate,batched,sizeof(immediate)));
+    /* Full-screen text: every panel row is usable (Pearl is 2460/30 = 82). */
+    const lk_u32 tall_rows=82;
+    struct lk_framebuffer tall={.base=0x1000,.width=LK_FONT_WIDTH,
+        .height=tall_rows*LK_FONT_HEIGHT,.stride=LK_FONT_WIDTH*4,
+        .size=LK_FONT_WIDTH*4*tall_rows*LK_FONT_HEIGHT,.format=LK_PIXEL_ARGB8888};
+    unsigned char *pixels=malloc(tall.size); assert(pixels);
+    struct lk_fb_console tall_console;
+    assert(!lk_simplefb_bind(&tall_console,&tall,pixels,tall.size,1));
+    assert(tall_console.rows==tall_rows && tall_console.scroll_batch==LK_FB_SCROLL_BATCH_MAX);
+    lk_simplefb_clear(&tall_console);
+    free(pixels);
+}
+
 static void horizontal_canvas(void)
 {
     struct lk_framebuffer left={.base=0x1000,.width=629,.height=32,.stride=4896,
@@ -403,7 +453,7 @@ int main(int argc, char **argv)
     }
     if (argc==3 && !strcmp(argv[1],"--preview")) { preview(argv[2]); return 0; }
     assert(!bulk_fill_cases());
-    metadata(); renderer(); glyph_cache_equivalence(); streaming(); first_paint(); fragmented_log_line(); profiling(); horizontal_canvas();
+    metadata(); renderer(); glyph_cache_equivalence(); streaming(); first_paint(); fragmented_log_line(); profiling(); batched_scroll(); horizontal_canvas();
     puts("simplefb: cells, bounds, formats, stride guards, scaling, scroll and corot window passed");
     return 0;
 }

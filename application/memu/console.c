@@ -40,8 +40,11 @@ _Noreturn void lk_memu_run(struct lk_memu *menu)
             lk_puts("YukinoXNU: kernel handoff unexpectedly returned\n");
             for (;;) __asm__ volatile("wfe");
         }
+        /* Optional: publish a coalesced console scroll that is still pending.
+         * It only submits when the console's batch window has expired. */
+        if (menu->idle) menu->idle(menu->idle_context);
         /* DAIF is masked: WFE could sleep forever with polled keys/UART.
-         * No output, framebuffer submissions or allocation while idle. */
+         * No output or allocation while idle. */
         __asm__ volatile("yield" ::: "memory");
     }
 }

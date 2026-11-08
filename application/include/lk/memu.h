@@ -26,6 +26,10 @@ struct lk_memu {
     const struct lk_memu_entry *entries;
     lk_u32 count, selected;
     int committed;
+    /* Optional idle poll while waiting for input. It may publish a deferred
+     * console scroll but must not print, allocate or block. */
+    void (*idle)(void *context);
+    void *idle_context;
 };
 int lk_memu_open(struct lk_memu *menu, const struct lk_memu_entry *entries, lk_u32 count);
 enum lk_memu_action lk_memu_step(struct lk_memu *menu, enum lk_memu_key key);
