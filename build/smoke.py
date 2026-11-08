@@ -150,8 +150,8 @@ def main():
                     raise ValueError("boot banner is not the first log line")
                 expected = ("YukinoXNU Booted", f"YukinoXNU: entered at EL{level}", "YukinoXNU: bootloader FDT validated",
                             "YukinoXNU: platform=qemu name=virt",
-                            "YukinoXNU: entry CPU Cortex-A57 affinity=",
-                            "YukinoXNU: main CPU Cortex-A57 affinity=",
+                            "YukinoXNU: entry CPU Cortex-A57 part=0x0000000000000d07 affinity=",
+                            "YukinoXNU: main CPU Cortex-A57 part=0x0000000000000d07 affinity=",
                             "YukinoXNU boot menu", "XNU [unavailable]",
                             "YukinoXNU: physical RAM (hardware)=unknown",
                             "YukinoXNU: cache I=on D=off MMU=off")
@@ -178,8 +178,8 @@ def main():
                     expected += ("XNU kernel payload missing",)
                 if args.handoff:
                     expected += ("YukinoXNU: bulk fill bounds passed",
-                                 "YukinoXNU: entry CPU Cortex-A57 affinity=0x0000000000000000",
-                                 "YukinoXNU: main CPU Cortex-A57 affinity=0x0000000000000001",
+                                 "YukinoXNU: entry CPU Cortex-A57 part=0x0000000000000d07 affinity=0x0000000000000000",
+                                 "YukinoXNU: main CPU Cortex-A57 part=0x0000000000000d07 affinity=0x0000000000000001",
                                  "YukinoXNU: CPU cores (DSU)=8 PEs=8", "YukinoXNU: SMP online=8/8 selftest=8/8")
                 else:
                     expected += ("YukinoXNU: CPU cores (hardware)=unknown",)
