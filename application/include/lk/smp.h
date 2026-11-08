@@ -19,6 +19,8 @@ struct lk_smp_config {
     lk_u64 affinity[LK_SMP_MAX_CPUS];
     /* Optional ARM MIDR part preferences, strongest first; zero disables. */
     lk_u32 main_parts[2];
+    /* Optional exact mailbox index override (0..count-1); 0xffffffff disables. */
+    lk_u32 main_index;
 };
 struct lk_smp_cpu {
     lk_u64 target, mpidr, midr, exception_level, sctlr, stack_pointer;

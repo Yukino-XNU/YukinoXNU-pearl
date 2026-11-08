@@ -9,9 +9,14 @@ static int reader(const volatile lk_u32 *p, lk_u32 *v) { *v = *p; return 0; }
 static int wait_clear(lk_uptr base, lk_u32 offset, lk_u32 mask, lk_u64 timeout)
 {
     lk_u64 start = READ("cntpct_el0");
-    while (read32(base, offset) & mask)
+    /* Secondary CNTPCT access can be trapped or frozen until EL2 enables
+     * EL1PCTEN. Keep a loop bound so a bad/stuck counter cannot make this
+     * unbounded; RD/WR ack bits clear in a few microseconds on real GIC. */
+    for (lk_u64 spins = 0; spins < 1000000; spins++) {
+        if (!(read32(base, offset) & mask)) return 0;
         if (READ("cntpct_el0") - start >= timeout) return -1;
-    return 0;
+    }
+    return -1;
 }
 
 int lk_gic_group1_init(struct lk_memory_range d, struct lk_memory_range r, lk_u32 irq, lk_u32 sgi)

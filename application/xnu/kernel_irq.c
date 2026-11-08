@@ -21,8 +21,13 @@ static void selftest_timer(timer_call_param_t unused0, timer_call_param_t unused
     ++selftest_callbacks;
 }
 
+extern volatile uint32_t yukino_cpu_stage[];
+
 void yukino_gic_init(void)
 {
+    int this_cpu = cpu_number();
+    if (this_cpu >= 0 && this_cpu < MAX_CPUS)
+        __atomic_store_n(&yukino_cpu_stage[this_cpu], 21, __ATOMIC_RELEASE);
     if (!distributor.base) {
         DTEntry node;
         const void *value;
@@ -40,6 +45,8 @@ void yukino_gic_init(void)
         redistributors = (struct lk_memory_range){ml_io_map(soc + reg[2], reg[3]), reg[3]};
     }
     int stage = lk_gic_group1_init(distributor, redistributors, 27, 1);
+    if (this_cpu >= 0 && this_cpu < MAX_CPUS)
+        __atomic_store_n(&yukino_cpu_stage[this_cpu], 30 + stage, __ATOMIC_RELEASE);
     if (stage) panic("YukinoXNU: Group1 timer setup failed stage=%d", stage);
 }
 
@@ -50,9 +57,12 @@ void yukino_send_ipi(unsigned long long affinity)
     /* IRM=0: target the affinity group's listed PEs. IRM=1 excludes the
      * requesting PE, so the self-SGI from initCPU never arrived and every
      * secondary looked like an SGI timeout. */
+    /* SGI number is ICC_SGI1R_EL1 bits [27:24].  The GIC setup enables
+     * SGI1 (the Pearl shim's PEARL_IPI_SGI), so leaving this field zero
+     * sends SGI0 and the secondary never clears SIGPdisabled. */
     uint64_t target = (((affinity >> 32) & 255) << 48) |
         (((affinity >> 16) & 255) << 32) | (((affinity >> 8) & 255) << 16) |
-        (1ULL << aff0);
+        (1ULL << 24) | (1ULL << aff0);
     __builtin_arm_dsb(DSB_ISHST);
     __builtin_arm_wsr64("ICC_SGI1R_EL1", target);
     __builtin_arm_isb(ISB_SY);

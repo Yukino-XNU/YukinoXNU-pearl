@@ -1,0 +1,12 @@
+--- a/osfmk/arm64/cpu.c	2026-11-04 17:46:17.852751267 +0800
++++ b/osfmk/arm64/cpu.c	2026-11-04 17:46:17.861687214 +0800
+@@ -707,7 +707,8 @@
+ 			 * We initialize non-boot CPUs here; the boot CPU is
+ 			 * dealt with as part of pmap_bootstrap.
+ 			 */
+-			pmap_cpu_data_init();
++			extern void pmap_cpu_data_init_internal(unsigned int);
++			pmap_cpu_data_init_internal(cpu_number());
+ 		}
+ 
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)

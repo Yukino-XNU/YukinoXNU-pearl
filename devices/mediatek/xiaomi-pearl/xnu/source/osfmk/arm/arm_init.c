@@ -836,10 +836,15 @@ arm_init(
  *    Runs on S2R resume (all CPUs) and SMP boot (non-boot CPUs only).
  */
 
+extern volatile uint32_t yukino_cpu_stage[];
+extern void pmap_clear_user_ttb_internal(void);
+extern void ExceptionVectorsBase(void);
+
 void
 arm_init_cpu(
 	cpu_data_t      *cpu_data_ptr)
 {
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 1, __ATOMIC_RELEASE);
 #if __ARM_PAN_AVAILABLE__
 	__builtin_arm_wsr("pan", 1);
 #endif
@@ -853,17 +858,7 @@ arm_init_cpu(
 
 
 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
-
-#if defined(YUKINO_EXPERIMENTAL_CLANG)
-	/* Each PE has its own GICv3 redistributor and CPU interface. The boot
-	 * CPU initializes its own in pe_arm_init_interrupts(); without this a
-	 * secondary starts with its redistributor asleep, so the SMP startup
-	 * SGI is never delivered and startAll times out. */
-	{
-		extern void yukino_gic_init(void);
-		yukino_gic_init();
-	}
-#endif
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 2, __ATOMIC_RELEASE);
 
 #if APPLE_ARM64_ARCH_FAMILY
 	configure_late_apple_regs();
@@ -895,13 +890,23 @@ arm_init_cpu(
 
 #if __arm64__
 	wfe_timeout_init();
-	pmap_clear_user_ttb();
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 3, __ATOMIC_RELEASE);
+	/* Keep the identity-mapped low vector alive through cpu_init() so a
+	 * fault in cache identification is recorded rather than lost. */
 	flush_mmu_tlb();
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 6, __ATOMIC_RELEASE);
 #endif
 
 	cpu_machine_idle_init(FALSE);
-
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 7, __ATOMIC_RELEASE);
 	cpu_init();
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 8, __ATOMIC_RELEASE);
+
+#ifdef __arm64__
+	pmap_clear_user_ttb_internal();
+	flush_mmu_tlb();
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 4, __ATOMIC_RELEASE);
+#endif
 
 #ifdef  APPLETYPHOON
 	if ((cpus_defeatures & (0xF << 4 * cpu_data_ptr->cpu_number)) != 0) {
@@ -930,7 +935,9 @@ arm_init_cpu(
 		PE_init_platform(TRUE, NULL);
 		commpage_update_timebase();
 	}
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 11, __ATOMIC_RELEASE);
 	PE_init_cpu();
+	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 12, __ATOMIC_RELEASE);
 
 	fiq_context_init(TRUE);
 	cpu_data_ptr->rtcPop = EndOfAllTime;

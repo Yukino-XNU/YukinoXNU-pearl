@@ -227,6 +227,9 @@ int lk_smp_start(const struct lk_smp_config *config, struct lk_smp_result *resul
         }
     }
 selected:
+    if (config->main_index < config->count &&
+        (result->passed_mask & (1U << config->main_index)))
+        result->main = config->main_index;
     return result->passed == config->count ? 0 : -1;
 }
 

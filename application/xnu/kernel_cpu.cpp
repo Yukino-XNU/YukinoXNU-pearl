@@ -11,16 +11,67 @@
 #include <pexpert/device_tree.h>
 #include <mach/mach_time.h>
 extern "C" {
-extern char const_boot_args[];
-extern char bootstrap_pagetables[];
-extern char sysreg_restore[];
-extern uint64_t cpu_ttep;
-extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 #include <lk/xnu_irq.h>
 void yukino_secondary_entry(void);
-void *processor_to_cpu_datap(processor_t);
 boolean_t yukino_cpu_signal_ready(unsigned int);
-processor_t thread_bind(processor_t);
+void *processor_to_cpu_datap(processor_t);
+void CleanPoC_DcacheRegion_Force(vm_offset_t, size_t);
+vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+}
+
+/* SMP failure diagnostics: the console may wedge while a secondary starts,
+ * so a panic never reaches it. Append the latest state to LK's ramoops record
+ * (0x48120000); the next LK boot prints it through report_last_pstore without
+ * depending on the kernel console. */
+static volatile unsigned char *smp_pstore_base;
+
+static void smp_pstore(const char *text, unsigned length)
+{
+    if (!smp_pstore_base) {
+        smp_pstore_base = (volatile unsigned char *)ml_io_map_wcomb(0x48120000, 0x40000);
+        if (!smp_pstore_base) return;
+    }
+    volatile unsigned int *header = (volatile unsigned int *)smp_pstore_base;
+    if (header[0] != 0x43474244U) {
+        header[0] = 0;
+        header[1] = 0;
+        header[2] = 0;
+        __asm__ volatile("dsb sy" ::: "memory");
+        header[0] = 0x43474244U;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    unsigned used = header[2];
+    if (used > 0x40000U - 13U) return;
+    if (length > 0x40000U - 13U - used) length = 0x40000U - 13U - used;
+    /* Append after the trace stage breadcrumbs instead of resetting them. */
+    for (unsigned i = 0; i < length; ++i) smp_pstore_base[12 + used + i] = (unsigned char)text[i];
+    smp_pstore_base[12 + used + length] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    header[2] = used + length;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void smp_pstore_line(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void smp_pstore_line(const char *format, ...)
+{
+    char text[160];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    if (n > 0) smp_pstore(text, (unsigned)(n < (int)sizeof(text) ? n : (int)sizeof(text) - 1));
+}
+
+extern "C" {
+struct YukinoSecondaryFault {
+    volatile uint64_t magic;
+    volatile uint64_t esr, elr, far, spsr, sp;
+    volatile uint64_t x0, x1, x2, x3, x5, x21, x29, x30;
+    volatile uint64_t currentel, sctlr, ttbr0, ttbr1, tcr;
+};
+volatile struct YukinoSecondaryFault yukino_secondary_fault;
+volatile uint32_t yukino_cpu_stage[MAX_CPUS];
+volatile int yukino_secondary_stage_target;
 }
 
 class YukinoCPU : public IOCPU {
@@ -37,14 +88,15 @@ public:
     void haltCPU(void) APPLE_KEXT_OVERRIDE;
     void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
     const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
+    uint32_t is_initialized(void) const {
+        return __atomic_load_n(&initialized,__ATOMIC_ACQUIRE);
+    }
 };
 
 OSDefineMetaClassAndStructors(YukinoCPU, IOCPU);
 static YukinoCPU *cpus[MAX_CPUS];
 static uint32_t registered;
 static uint32_t start_all_claimed;
-volatile uint32_t yukino_secondary_stage;
-
 static int32_t psci(uint32_t function,uint64_t affinity,uint64_t entry,uint64_t context)
 {
     DTEntry chosen;const void *value;unsigned size;uint32_t method=0;
@@ -116,79 +168,102 @@ bool YukinoCPU::start(IOService *provider)
 void YukinoCPU::startAll(void *,wait_result_t)
 {
     const ml_topology_info_t *topology=ml_get_topology_info();
-    uint64_t deadline;nanoseconds_to_deadline(10*NSEC_PER_SEC,&deadline);
+    uint64_t deadline;
+    nanoseconds_to_deadline(10*NSEC_PER_SEC,&deadline);
     while(__atomic_load_n(&registered,__ATOMIC_ACQUIRE)!=topology->num_cpus){
         if(mach_absolute_time()>deadline)panic("YukinoXNU: CPU nub registration timeout");
         IOSleep(1);
     }
-    /* Initialize the actual boot CPU first; it need not have logical ID zero.
-     * The boot CPU is already executing this thread, so processor_start()
-     * only runs its machine init. It does not need a startup SGI; waiting for
-     * one leaves initialized set but yukino_cpu_signal_ready false and turns
-     * every boot into a cpu%u startup/SGI timeout. */
-    /* Keep the startup thread on the ADT boot CPU. The thread can otherwise
-     * migrate onto a secondary and then wait for its own startup SGI. */
+    IOLog("YukinoXNU: SMP start boot=%u num=%u\n",
+        topology->boot_cpu->cpu_id,topology->num_cpus);
     unsigned boot=topology->boot_cpu->cpu_id;
-    IOLog("YukinoXNU: XNU startAll current=%d adt_boot=%u\n",cpu_number(),boot);
-    thread_bind(__atomic_load_n(&cpus[boot],__ATOMIC_ACQUIRE)->machProcessor);
-    /* Bring the A78 cluster online before the A55s: the first A55 secondary
-     * currently stalls before initCPU, and this ordering makes that cluster
-     * specific instead of hiding the A78 result behind the A55 timeout. */
-    unsigned order[MAX_CPUS], order_count=0;
-    order[order_count++]=boot;
-    for(unsigned i=0;i<topology->num_cpus;++i)
-        if(i!=boot && i>=4) order[order_count++]=i;
-    for(unsigned i=0;i<topology->num_cpus;++i)
-        if(i!=boot && i<4) order[order_count++]=i;
-    for(unsigned pass=0;pass<order_count;++pass){
-        unsigned i=order[pass];
-        YukinoCPU *cpu=__atomic_load_n(&cpus[i],__ATOMIC_ACQUIRE);
-        kern_return_t status=processor_start(cpu->machProcessor);
-        if(status!=KERN_SUCCESS)panic("YukinoXNU: cpu%u processor_start failed: %d",i,status);
-        if(i==boot || i==(unsigned)cpu_number()){
-            IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online (current/boot)\n",i,topology->cpus[i].phys_id);
-            continue;
-        }
-        nanoseconds_to_deadline(5*NSEC_PER_SEC,&deadline);
-        while(!__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE) || !yukino_cpu_signal_ready(i)){
-            if(mach_absolute_time()>deadline){
-                volatile unsigned *sp=(volatile unsigned *)ml_io_map(0x48091000,0x1000);
-                panic("YukinoXNU: cpu%u startup/SGI timeout pass=%u i=%u boot=%u current=%d num=%u init=%u sig=%u pstage=%u cstage=%u",
-                    i,pass,i,boot,cpu_number(),topology->num_cpus,
-                    (unsigned)__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE),
-                    (unsigned)yukino_cpu_signal_ready(i),
-                    sp ? *sp : 0, yukino_secondary_stage);
+    for(unsigned pass=0;pass<topology->num_cpus;pass++){
+        unsigned i;
+        if(pass==0){
+            i=boot;
+        }else{
+            /* Bring up the performance cluster first; A55 secondary startup
+             * is the current blocker.  Logical IDs are affinity-sorted. */
+            i=topology->num_cpus;
+            for(unsigned n=topology->num_cpus;n-- >0;){
+                if(n==boot)continue;
+                bool seen=false;
+                for(unsigned p=0;p<pass;p++){
+                    unsigned prev=p==0?boot:(topology->num_cpus-1-p);
+                    if(prev==n){seen=true;break;}
+                }
+                if(!seen){i=n;break;}
             }
-            IOSleep(1);
+            if(i>=topology->num_cpus)panic("YukinoXNU: no unstarted CPU for pass %u",pass);
         }
-        IOLog("YukinoXNU: XNU cpu%u affinity=0x%x online, SGI delivered\n",i,topology->cpus[i].phys_id);
-    }
-    int verify=0;
-    if(PE_parse_boot_argn("yukino-irq-test",&verify,sizeof(verify)) && verify){
-        for(unsigned i=0;i<topology->num_cpus;++i){
-            thread_bind(__atomic_load_n(&cpus[i],__ATOMIC_ACQUIRE)->machProcessor);
-            thread_block(THREAD_CONTINUE_NULL);
-            if(cpu_number()!=(int)i)panic("YukinoXNU: scheduler migration to cpu%u failed",i);
+        YukinoCPU *cpu=__atomic_load_n(&cpus[i],__ATOMIC_ACQUIRE);
+        kern_return_t kr=processor_start(cpu->machProcessor);
+        if(kr!=KERN_SUCCESS)panic("YukinoXNU: cpu%u processor_start failed: %d",i,kr);
+        IOLog("YukinoXNU: cpu%u processor_start returned, waiting init\n",i);
+        uint64_t timer_freq, timer_start, timer_now;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(timer_freq));
+        __asm__ volatile("mrs %0, cntpct_el0" : "=r"(timer_start));
+        while(!__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE) ||
+              !yukino_cpu_signal_ready(i)){
+            __asm__ volatile("dc ivac, %0" :: "r"((void *)&yukino_secondary_fault) : "memory");
+            __asm__ volatile("dc ivac, %0" :: "r"((void *)&yukino_cpu_stage[i]) : "memory");
+            __asm__ volatile("dsb sy" ::: "memory");
+            if(yukino_secondary_fault.magic==0x5946584e5546414cULL){
+                smp_pstore_line("YukinoXNU: smp fault cpu=%u esr=%llx elr=%llx far=%llx spsr=%llx el=%llx sctlr=%llx ttbr0=%llx stage=%u\n",
+                    i,(unsigned long long)yukino_secondary_fault.esr,
+                    (unsigned long long)yukino_secondary_fault.elr,
+                    (unsigned long long)yukino_secondary_fault.far,
+                    (unsigned long long)yukino_secondary_fault.spsr,
+                    (unsigned long long)yukino_secondary_fault.currentel,
+                    (unsigned long long)yukino_secondary_fault.sctlr,
+                    (unsigned long long)yukino_secondary_fault.ttbr0,
+                    (unsigned)yukino_cpu_stage[i]);
+                panic("YukinoXNU: cpu%u secondary fault esr=%llx elr=%llx far=%llx spsr=%llx sp=%llx x0=%llx x1=%llx x2=%llx x3=%llx x21=%llx el=%llx sctlr=%llx ttbr0=%llx ttbr1=%llx tcr=%llx",
+                    i,(unsigned long long)yukino_secondary_fault.esr,
+                    (unsigned long long)yukino_secondary_fault.elr,
+                    (unsigned long long)yukino_secondary_fault.far,
+                    (unsigned long long)yukino_secondary_fault.spsr,
+                    (unsigned long long)yukino_secondary_fault.sp,
+                    (unsigned long long)yukino_secondary_fault.x0,
+                    (unsigned long long)yukino_secondary_fault.x1,
+                    (unsigned long long)yukino_secondary_fault.x2,
+                    (unsigned long long)yukino_secondary_fault.x3,
+                    (unsigned long long)yukino_secondary_fault.x21,
+                    (unsigned long long)yukino_secondary_fault.currentel,
+                    (unsigned long long)yukino_secondary_fault.sctlr,
+                    (unsigned long long)yukino_secondary_fault.ttbr0,
+                    (unsigned long long)yukino_secondary_fault.ttbr1,
+                    (unsigned long long)yukino_secondary_fault.tcr);
+            }
+            __asm__ volatile("mrs %0, cntpct_el0" : "=r"(timer_now));
+            if(timer_now - timer_start > timer_freq * 5){
+                smp_pstore_line("YukinoXNU: smp timeout cpu=%u init=%u sig=%u stage=%u fault=%llx\n",
+                    i,(unsigned)__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE),
+                    (unsigned)yukino_cpu_signal_ready(i),(unsigned)yukino_cpu_stage[i],
+                    (unsigned long long)yukino_secondary_fault.magic);
+                panic("YukinoXNU: cpu%u startup/SGI timeout init=%u sig=%u stage=%u",
+                    i,(unsigned)__atomic_load_n(&cpu->initialized,__ATOMIC_ACQUIRE),
+                    (unsigned)yukino_cpu_signal_ready(i),(unsigned)yukino_cpu_stage[i]);
+            }
+            __asm__ volatile("yield" ::: "memory");
         }
-        thread_bind(PROCESSOR_NULL);
-        IOLog("YukinoXNU: XNU scheduler visited=%u/%u\n",topology->num_cpus,topology->num_cpus);
+        IOLog("YukinoXNU: cpu%u affinity=0x%x online\n",i,topology->cpus[i].phys_id);
     }
     ml_cpu_init_completed();
-    __atomic_load_n(&cpus[boot],__ATOMIC_ACQUIRE)->cpusRunning();
+    __atomic_load_n(&cpus[topology->boot_cpu->cpu_id],__ATOMIC_ACQUIRE)->cpusRunning();
     IOService::publishResource(gIOAllCPUInitializedKey,kOSBooleanTrue);
     ml_set_max_cpus(topology->max_cpu_id+1);
-    IOLog("YukinoXNU: XNU SMP online=%u/%u\n",topology->num_cpus,topology->num_cpus);
+    IOLog("YukinoXNU: SMP online=%u/%u\n",topology->num_cpus,topology->num_cpus);
     thread_terminate(current_thread());
 }
 
 void YukinoCPU::free(void) { OSSafeReleaseNULL(cpuName); IOCPU::free(); }
 void YukinoCPU::initCPU(bool boot)
 {
-    yukino_secondary_stage = 11;
-    if (!boot) panic("YukinoXNU: CPU resume unavailable");
-    assert(cpu_number() == (int)getCPUNumber());
+    if(!boot)panic("YukinoXNU: CPU resume unavailable");
+    assert(cpu_number()==(int)getCPUNumber());
+    __atomic_store_n(&yukino_cpu_stage[getCPUNumber()],15,__ATOMIC_RELEASE);
     ml_broadcast_cpu_event(CPU_BOOTED,getCPUNumber());
-    /* Secondary initCPU runs with IRQs masked; wait for its SGI in startAll. */
     signalCPU(this);
     setCPUState(kIOCPUStateRunning);
     __atomic_store_n(&initialized,1,__ATOMIC_RELEASE);
@@ -201,35 +276,31 @@ void YukinoCPU::signalCPU(IOCPU *target)
     if(i>=topology->num_cpus)panic("YukinoXNU: invalid IPI target");
     yukino_send_ipi(topology->cpus[i].phys_id);
 }
-kern_return_t YukinoCPU::startCPU(vm_offset_t entry,vm_offset_t context)
+kern_return_t YukinoCPU::startCPU(vm_offset_t start_paddr,vm_offset_t arg_paddr)
 {
     const ml_topology_info_t *topology=ml_get_topology_info();
     const ml_topology_cpu_t *cpu=&topology->cpus[getCPUNumber()];
-    if(entry || context || cpu==topology->boot_cpu || __atomic_load_n(&initialized,__ATOMIC_ACQUIRE))
+    if(start_paddr || arg_paddr || cpu==topology->boot_cpu ||
+       __atomic_load_n(&initialized,__ATOMIC_ACQUIRE))
         panic("YukinoXNU: unsupported CPU restart");
+    for(size_t i=0;i<sizeof(yukino_secondary_fault)/sizeof(uint64_t);i++)
+        ((volatile uint64_t *)&yukino_secondary_fault)[i]=0;
+    __atomic_store_n(&yukino_cpu_stage[getCPUNumber()],0,__ATOMIC_RELEASE);
+    __atomic_store_n(&yukino_secondary_stage_target,getCPUNumber(),__ATOMIC_RELEASE);
+    CleanPoC_DcacheRegion_Force((vm_offset_t)&yukino_secondary_fault,sizeof(yukino_secondary_fault));
     __asm__ volatile("dsb sy" ::: "memory");
-    /* Hand the secondary its own cpu_data physical address. The reset-vector
-     * MPIDR lookup is not reliable on this port and can select BootCpuData,
-     * which makes the "secondary" re-run the boot-only init path. */
-    void *cdp=processor_to_cpu_datap(getMachProcessor());
-    /* The secondary enters start_cpu with the MMU off. x20 must be the
-     * physical BootArgs copy, not its kernel virtual address. cpu_reset_assist
-     * follows cpu_reset_handler in cpu_data (offset 184 on arm64). */
-    /* cpu_reset_handler=176, cpu_reset_assist=184 on arm64. The secondary
-     * start_cpu builds boot page tables before the MMU, so both the BootArgs
-     * and bootstrap_pagetables addresses must be physical. */
-    ((uintptr_t *)cdp)[22]=(uintptr_t)ml_static_vtop((vm_offset_t)bootstrap_pagetables);
-    /* cpu_tbd_hardware_addr (offset 144 = CPU_RESET_HANDLER-32) carries the
-     * physical BootArgs; cpu_reset_assist carries the physical address of the
-     * cpu_ttep variable, whose value is the TTBR1 page table. */
-    ((uintptr_t *)cdp)[18]=(uintptr_t)ml_static_vtop((vm_offset_t)const_boot_args);
-    ((uintptr_t *)cdp)[23]=(uintptr_t)ml_static_vtop((vm_offset_t)&cpu_ttep);
-    /* cpu_reset_type is a 32-bit slot at offset 192; common_start uses it
-     * before the MMU, so it must hold the physical sysreg_restore address. */
-    ((uint32_t *)cdp)[48]=(uint32_t)ml_static_vtop((vm_offset_t)sysreg_restore);
-    int32_t status=cpu_on(cpu->phys_id,ml_static_vtop((vm_offset_t)&yukino_secondary_entry),
-                          ml_static_vtop((vm_offset_t)cdp));
-    if(status)panic("YukinoXNU: cpu%u PSCI CPU_ON failed: %d",getCPUNumber(),status);
+    IOLog("YukinoXNU: cpu%u faultrec=0x%llx\n",
+        getCPUNumber(),(unsigned long long)ml_static_vtop((vm_offset_t)&yukino_secondary_fault));
+    vm_offset_t ep=ml_static_vtop((vm_offset_t)&yukino_secondary_entry);
+    smp_pstore_line("YukinoXNU: smp on cpu=%u target=%x entry=%llx ctx=%u\n",
+        getCPUNumber(),cpu->phys_id,(unsigned long long)ep,getCPUNumber());
+    IOLog("YukinoXNU: cpu%u CPU_ON target=0x%x entry=0x%llx context=%u\n",
+        getCPUNumber(),cpu->phys_id,(unsigned long long)ep,getCPUNumber());
+    __asm__ volatile("dsb sy" ::: "memory");
+    int32_t rc=cpu_on(cpu->phys_id,ep,getCPUNumber());
+    smp_pstore_line("YukinoXNU: smp on cpu=%u rc=%d\n",getCPUNumber(),rc);
+    IOLog("YukinoXNU: cpu%u CPU_ON returned %d\n",getCPUNumber(),rc);
+    if(rc)panic("YukinoXNU: cpu%u PSCI CPU_ON failed: %d",getCPUNumber(),rc);
     return KERN_SUCCESS;
 }
 

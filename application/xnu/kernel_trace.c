@@ -99,7 +99,9 @@ static void yukino_pstore_stage(unsigned stage)
     volatile unsigned char *z = (volatile unsigned char *)(lk_uptr)YUKINO_PSTORE_BASE;
     volatile unsigned int  *sig   = (volatile unsigned int *)(z + 0);
     volatile unsigned int  *start = (volatile unsigned int *)(z + 4);
-    volatile unsigned long *size  = (volatile unsigned long *)(z + 8);
+    /* LK report_last_pstore reads a 32-bit size at +8 and text at +12;
+     * keep this layout in sync or the tail readback becomes garbage. */
+    volatile unsigned int  *size  = (volatile unsigned int *)(z + 8);
     static const char digits[] = "0123456789abcdef";
 
     if (*sig != YUKINO_PSTORE_SIG) {
@@ -109,7 +111,7 @@ static void yukino_pstore_stage(unsigned stage)
     }
     unsigned long n = *size;
     if (n + 4 >= YUKINO_PSTORE_LIMIT - 16) return;
-    unsigned char *data = (unsigned char *)(z + 16 + n);
+    unsigned char *data = (unsigned char *)(z + 12 + n);
     /* Independent counters at a fixed offset: they separate "the append ran"
      * from "the size bookkeeping reached DRAM". */
     *(volatile unsigned int *)(z + 0x200) += 1;
@@ -119,12 +121,21 @@ static void yukino_pstore_stage(unsigned stage)
     data[2] = ' ';
     data[3] = '\n';
     __asm__ volatile("dsb sy" ::: "memory");
-    *size = n + 4;
-    yukino_dcache_clean((unsigned long)z, 16 + n + 4);
+    *size = (unsigned int)(n + 4);
+    yukino_dcache_clean((unsigned long)z, 12 + n + 4);
 }
+
+extern volatile uint32_t yukino_cpu_stage[];
+extern volatile int yukino_secondary_stage_target;
 
 void yukino_trace_stage(unsigned stage)
 {
+    int target = __atomic_load_n(&yukino_secondary_stage_target, __ATOMIC_ACQUIRE);
+    if (target > 0 && target < 8 && (stage & 0xf0) == 0x90) {
+        __atomic_store_n(&yukino_cpu_stage[target], stage, __ATOMIC_RELEASE);
+        __asm__ volatile("dc cvac, %0" :: "r"((void *)&yukino_cpu_stage[target]) : "memory");
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
     yukino_pstore_stage(stage);
     if (!trace || trace[0] != LK_XNU_TRACE_MAGIC || trace[3] != 1 || !trace[1]) return;
     void (*callback)(lk_u64, lk_u64, lk_u64, lk_u64) = (void *)(lk_uptr)trace[1];

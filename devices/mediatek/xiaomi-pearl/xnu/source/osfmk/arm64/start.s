@@ -50,12 +50,41 @@
 /* Debug-only physical stage word for the secondary entry. It survives
  * with the MMU off and is read by the boot CPU on timeout. */
 .macro YSTAGE n
+/* Disabled during SMP bring-up: the physical scratch write is not mapped
+ * after the MMU transition and can fault the secondary at stage 64. */
+.endm
+
+/* Post-MMU marker: convert linked symbol to KVA using BootArgs slide. */
+.macro YSTAGE_KVA n
+	adrp	x4, EXT(yukino_secondary_stage)@page
+	add	x4, x4, EXT(yukino_secondary_stage)@pageoff
+	add	x4, x4, x22
+	sub	x4, x4, x23
 	mov	w2, #\n
-	movz	x3, #0x1000
-	movk	x3, #0x4809, lsl #16
-	str	w2, [x3]
+	str	w2, [x4]
 	dsb	sy
 .endm
+
+/* Post-MMU marker using a physical writable address supplied in cdp[19]. */
+.macro YSTAGE_PHYS n
+	mov	w2, #\n
+	str	w2, [x27]
+	dsb	sy
+.endm
+
+/* Snapshot the translation state immediately before enabling the MMU. */
+.macro YSTAGE_REGS
+	mrs	x4, tcr_el1
+	str	x4, [x27, #8]
+	mrs	x4, ttbr0_el1
+	str	x4, [x27, #16]
+	mrs	x4, ttbr1_el1
+	str	x4, [x27, #24]
+	mrs	x4, sctlr_el1
+	str	x4, [x27, #32]
+	dsb	sy
+.endm
+
 
 .macro MSR_VBAR_EL1_X0
 #if defined(KERNEL_INTEGRITY_KTRR)
@@ -349,10 +378,49 @@ LEXT(LowExceptionVectorBase)
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 Lyukino_early_fault:
-	cbnz x21, 9f
+	cbnz	x21, Lyukino_secondary_fault
 	yukino_trace_mark 255
-9:	wfe
-	b 9b
+	wfe
+	b	.
+Lyukino_secondary_fault:
+	/* The low vector runs identity-mapped, so adrp yields the fault
+	 * record's physical address even before or after the MMU switch. */
+	adrp	x4, EXT(yukino_secondary_fault)@page
+	add	x4, x4, EXT(yukino_secondary_fault)@pageoff
+	MOV64	x5, 0x5946584e5546414c
+	str	x5, [x4, #0]
+	mrs	x5, ESR_EL1
+	str	x5, [x4, #8]
+	mrs	x5, ELR_EL1
+	str	x5, [x4, #16]
+	mrs	x5, FAR_EL1
+	str	x5, [x4, #24]
+	mrs	x5, SPSR_EL1
+	str	x5, [x4, #32]
+	mov	x5, sp
+	str	x5, [x4, #40]
+	str	x0, [x4, #48]
+	str	x1, [x4, #56]
+	str	x2, [x4, #64]
+	str	x3, [x4, #72]
+	str	x5, [x4, #80]
+	str	x21, [x4, #88]
+	str	x29, [x4, #96]
+	str	x30, [x4, #104]
+	mrs	x5, CurrentEL
+	str	x5, [x4, #112]
+	mrs	x5, SCTLR_EL1
+	str	x5, [x4, #120]
+	mrs	x5, TTBR0_EL1
+	str	x5, [x4, #128]
+	mrs	x5, TTBR1_EL1
+	str	x5, [x4, #136]
+	mrs	x5, TCR_EL1
+	str	x5, [x4, #144]
+	dc	civac, x4
+	dsb	sy
+	wfe
+	b	.
 #endif
 	.align 12, 0
 
@@ -416,15 +484,9 @@ Lyukino_secondary_bad_el:
 	b		.
 Lyukino_secondary_el1:
 	YSTAGE 3
-	/* x0 is the PSCI context: this CPU's cpu_data physical address.
-	 * Skip the reset-vector MPIDR lookup (it can select BootCpuData on this
-	 * port) and enter start_cpu directly with x20/x21 as it expects.
-	 * The MMU is off here, so x20 must be the physical BootArgs copy. */
+	/* Same as the working Pearl shim: reset vector selects cpu_data by MPIDR. */
 	msr		SPSel, #1
-	mov		x21, x0
-	ldr		x20, [x21, #(CPU_RESET_HANDLER-32)]
-	YSTAGE 4
-	b		start_cpu
+	b		EXT(LowResetVectorBase)
 #endif /* YUKINO_EXPERIMENTAL_CLANG */
 
 	.align 2
@@ -459,14 +521,8 @@ start_cpu:
 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
 	ldr		x23, [x20, BA_PHYS_BASE]			// Get the kernel phys base
 	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
-	/* Cold boot has x21=0 and keeps the original linked VA path; a
-	 * secondary has a cpu_data phys pointer and needs the physical table. */
-	cbnz	x21, 1f
 	adrp	x25, EXT(bootstrap_pagetables)@page
 	add		x25, x25, EXT(bootstrap_pagetables)@pageoff
-	b		2f
-1:	ldr		x25, [x21, #CPU_RESET_HANDLER]
-2:
 	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
 
 
@@ -802,14 +858,8 @@ common_start:
 #endif
 
 	// Set the translation control register.
-	/* Cold boot keeps the linked VA; secondaries need the physical address
-	 * that startCPU stored in cpu_reset_type (offset 192). */
-	cbnz	x21, 1f
 	adrp	x0, EXT(sysreg_restore)@page
 	add		x0, x0, EXT(sysreg_restore)@pageoff
-	b		2f
-1:	ldr		w0, [x21, #(CPU_RESET_HANDLER+16)]
-2:
 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
 	MSR_TCR_EL1_X1
 	YSTAGE 60
@@ -888,19 +938,17 @@ common_start:
 	isb
 #endif
 
-	/* If x21 is not 0, then this is either the start_cpu path or
-	 * the resume_idle_cpu path.  cpu_ttep should already be
-	 * populated, so just switch to the kernel_pmap now.
-	 */
-
+	/* corot SMP path: secondary CPUs switch to the live kernel pmap. */
 	cbz		x21, 1f
-	ldr		x0, [x21, #(CPU_RESET_HANDLER+8)]
+	adrp	x0, EXT(cpu_ttep)@page
+	add		x0, x0, EXT(cpu_ttep)@pageoff
 	ldr		x0, [x0]
 	MSR_TTBR1_EL1_X0
 1:
 	YSTAGE 61
 
-	// Set up the exception vectors
+	// Set up the exception vectors (corot uses the real high vectors for the
+	// secondary as well; the low-vector diagnostic is removed).
 #if __ARM_KERNEL_PROTECT__
 	/* If this is not the first reset of the boot CPU, the alternate mapping
 	 * for the exception vectors will be set up, so use it.  Otherwise, we
@@ -933,10 +981,11 @@ common_start:
 	MSR_SCTLR_EL1_X0
 	isb sy
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
+#endif
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
 	cbnz x21, 9f
 	yukino_trace_mark 0xbe		/* MMU is on */
 9:
-	YSTAGE 7
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	cbnz x21, 8f
@@ -944,11 +993,13 @@ common_start:
 8:
 #endif
 
-#if !VMAPPLE && !defined(PEARL)
+#if 0
+	/* The readback compare is not meaningful for the relocated secondary
+	 * entry path and the successful Pearl shim skips it. */
 	MOV64   x1, SCTLR_EL1_DEFAULT
 	cmp		x0, x1
 	bne		.
-#endif /* !VMAPPLE */
+#endif
 
 #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
 	/* Watchtower
@@ -989,7 +1040,6 @@ common_start:
 #endif
 
 	// If x21 != 0, we're doing a warm reset, so we need to trampoline to the kernel pmap.
-	YSTAGE 8
 	cbnz	x21, Ltrampoline
 
 	// Set KVA of boot args as first arg
@@ -1013,7 +1063,6 @@ common_start:
 	ret
 
 Ltrampoline:
-	YSTAGE 9
 	// Load VA of the trampoline
 	adrp	x0, arm_init_tramp@page
 	add		x0, x0, arm_init_tramp@pageoff
@@ -1030,7 +1079,6 @@ Ltrampoline:
 	.text
 	.align 2
 arm_init_tramp:
-	YSTAGE 10
 	/* On a warm boot, the full kernel translation table is initialized in
 	 * addition to the bootstrap tables. The layout is as follows:
 	 *
