@@ -95,7 +95,7 @@ SOFTWARE.
  CFLAGS+= -include meta_features.h -DLIBKERN_KERNEL_PRIVATE -DOSALLOCDEBUG=1
  SFLAGS+= -include meta_features.h
 +
-+ifeq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++ifeq ($(filter VMAPPLE PEARL,$(CURRENT_MACHINE_CONFIG)),$(CURRENT_MACHINE_CONFIG))
 +YUKINO_AES_ROOT = $(SRCROOT)/libkern/crypto/yukino_bearssl
 +YUKINO_AES_INC = -I$(YUKINO_AES_ROOT)/inc -I$(YUKINO_AES_ROOT)/src
 +yukino_aes.o_INCFLAGS = $(YUKINO_AES_INC)

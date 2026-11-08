@@ -27,7 +27,7 @@
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 +
-+ifeq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++ifeq ($(filter VMAPPLE PEARL,$(CURRENT_MACHINE_CONFIG)),$(CURRENT_MACHINE_CONFIG))
 +block_io.o_CFLAGS_ADD += -mgeneral-regs-only
 +block_gpt.o_CFLAGS_ADD += -mgeneral-regs-only
 +virtio_block.o_CFLAGS_ADD += -mgeneral-regs-only
@@ -41,7 +41,7 @@
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 +
-+ifeq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++ifeq ($(filter VMAPPLE PEARL,$(CURRENT_MACHINE_CONFIG)),$(CURRENT_MACHINE_CONFIG))
 +yukino_storage.o_CFLAGS_ADD += -mgeneral-regs-only
 +endif
 --- a/bsd/kern/bsd_init.c

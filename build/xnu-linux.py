@@ -47,6 +47,14 @@ def selected_device():
     return available[0]
 
 
+def machine_config():
+    return native_configuration(str(selected_device())).get("XNU_MACHINE_CONFIG", "VMAPPLE").upper()
+
+
+def machine_config_lc():
+    return machine_config().lower()
+
+
 def patch_series(device_config=None):
     """Apply shared, SoC and device overlays in that order, without make evaluation."""
     config = Path(device_config or selected_device()).resolve()
@@ -438,7 +446,7 @@ def make_options(source, jobs):
                "CTFINSERT": "", "CTFDUMP": "", "GIT": "git", "SCAN_BUILD": "",
                "MEMORY_SIZE": os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"),
                "SYSCTL_HW_PHYSICALCPU": jobs, "SYSCTL_HW_LOGICALCPU": jobs, "MAKEJOBS": f"-j{jobs}",
-               "TARGET_CONFIGS": "RELEASE ARM64 VMAPPLE", "VERBOSE": "YES", "RC_DARWIN_KERNEL_VERSION": "22.6.0"}
+               "TARGET_CONFIGS": "RELEASE ARM64 " + machine_config(), "VERBOSE": "YES", "RC_DARWIN_KERNEL_VERSION": "22.6.0"}
     # Upstream tracks command-line flags, including for assembly. Changing our
     # wrappers/profile must invalidate objects just like changing the compiler.
     device_cfg = native_configuration(str(selected_device()))
@@ -470,9 +478,12 @@ def make(source, jobs, target):
 
 def core_options(source, jobs, component=None):
     options = make_options(source, jobs)
-    target = OUT / "obj/RELEASE_ARM64_VMAPPLE"
+    machine = machine_config()
+    target = OUT / ("obj/RELEASE_ARM64_" + machine)
     options.update(CURRENT_KERNEL_CONFIG="RELEASE", CURRENT_ARCH_CONFIG="ARM64",
-                   CURRENT_MACHINE_CONFIG="VMAPPLE", CURRENT_BUILD_CONFIG="RELEASE^ARM64^VMAPPLE",
+                   CURRENT_MACHINE_CONFIG=machine,
+                   CURRENT_BUILD_CONFIG="RELEASE^ARM64^" + machine,
+                   CURRENT_MACHINE_CONFIG_LC=machine.lower(),
                    SOURCE=str(source) + "/", TARGET=target, OBJPATH=target, RELATIVE_SOURCE_PATH=".")
     if component:
         options.update(SOURCE=str(source / component) + "/", TARGET=target / component,
@@ -481,7 +492,7 @@ def core_options(source, jobs, component=None):
 
 
 def build_firehose(source, jobs, manifest):
-    target = OUT / "obj/RELEASE_ARM64_VMAPPLE"
+    target = OUT / ("obj/RELEASE_ARM64_" + machine_config())
     configuration = target / "osfmk/conf"
     configuration.mkdir(parents=True, exist_ok=True)
     options = core_options(source, jobs, "osfmk/conf")
@@ -512,14 +523,14 @@ def build_firehose(source, jobs, manifest):
 
 
 def build_kernel(source, jobs):
-    target = OUT / "obj/RELEASE_ARM64_VMAPPLE"
+    target = OUT / ("obj/RELEASE_ARM64_" + machine_config())
     options = core_options(source, jobs)
     # Upstream build_all builds every kernel component and the final Mach-O.
     # config_all additionally packages the complete macOS KDK KPI/dSYM SDK;
     # that is a different product from this source-only core-kernel profile.
     run(["make", "-r", "--output-sync=target", "-C", target, "-f", source / "Makefile", f"-j{jobs}",
          *[key + "=" + str(value) for key, value in options.items()], "build_all"], "xnu-kernel")
-    kernel = target / "kernel.release.vmapple"
+    kernel = target / ("kernel.release." + machine_config_lc())
     undefined = subprocess.check_output([str(TOOLS / "bin/arm64-apple-darwin22-nm"), "-u", str(kernel)], text=True)
     if undefined.strip():
         raise ValueError("linked XNU still has undefined symbols")

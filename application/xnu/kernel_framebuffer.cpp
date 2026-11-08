@@ -88,7 +88,7 @@ extern unsigned char iso_font[256*16];
 static IOLock *uiCrashLock;
 static char uiCrashText[4][112];
 static unsigned uiCrashCount;
-static char powerText[3][112];
+static char powerText[4][112];
 static char touchText[2][112];
 extern "C" void yukino_ui_touch(const char *a,const char *b)
 {
@@ -102,6 +102,12 @@ extern "C" void yukino_ui_wifi(const char *line)
 {
     if(!uiCrashLock)return;
     IOLockLock(uiCrashLock);strlcpy(powerText[2],line,sizeof(powerText[2]));IOLockUnlock(uiCrashLock);
+}
+/* Newest kernel console line, sampled by the touch thread once a second. */
+extern "C" void yukino_ui_log(const char *line)
+{
+    if(!uiCrashLock)return;
+    IOLockLock(uiCrashLock);strlcpy(powerText[3],line ? line:"",sizeof(powerText[3]));IOLockUnlock(uiCrashLock);
 }
 extern "C" void yukino_ui_power(const char *a,const char *b)
 {
@@ -473,6 +479,79 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
 /* Debug-only, native framebuffer workloop owns these writes. No MMIO, HID
  * lock or SPI transaction runs here. Reuse XNU's existing 8x16 vc font.
  * Redraw after compositing so the evidence survives the Hello screen. */
+/* Kernel console panel: the newest log lines under the diagnostic HUD, drawn
+ * with the native 1x 8x16 font so a failing driver is readable straight off
+ * the panel instead of a TWRP/ramoops round trip.  Repainted only when the
+ * text actually changes. */
+extern "C" unsigned pearl_console_tail(char *, unsigned, unsigned);
+
+/* Off by default: the console panel is a debugging aid, and writing many
+ * rows of framebuffer memory from the composition workloop is exactly the
+ * kind of extra traffic that has to be opt-in.  Enable with
+ * yukino-console-hud=1 once the base system is known good. */
+static bool consoleHudEnabled(void)
+{
+    static int enabled=-1;
+    if(enabled<0){
+        int value=0;
+        PE_parse_boot_argn("yukino-console-hud",&value,sizeof(value));
+        enabled=value;
+    }
+    return enabled==1;
+}
+
+static void drawConsolePanel(volatile uint32_t *pixels, uint32_t rowBytes,
+                             uint32_t width, uint32_t height, unsigned y0)
+{
+    static char buf[8192];
+    static uint32_t lastHash;
+    const char *lines[24];
+    unsigned count=0,totalLines=0,i,skip=0,seen=0,n;
+    uint32_t hash=2166136261U;
+
+    if(!consoleHudEnabled())return;
+    if(width<64 || height<320 || y0+16>=height)return;
+    n=pearl_console_tail(buf,sizeof(buf),sizeof(buf)-1);
+    if(!n)return;
+    for(i=0;i<n;++i)hash=(hash^(unsigned char)buf[i])*16777619U;
+    if(hash==lastHash)return;
+    lastHash=hash;
+
+    for(i=0;i<n;++i)if(buf[i]=='\n')totalLines++;
+    if(buf[n-1]!='\n')totalLines++;
+
+    unsigned maxRows=(height-y0-8)/16;
+    if(maxRows>24)maxRows=24;
+    if(maxRows<2)return;
+    if(totalLines>maxRows)skip=totalLines-maxRows;
+
+    for(i=0;i<n && count<maxRows;++i){
+        if(i==0 || buf[i-1]=='\n'){
+            if(seen++>=skip)lines[count++]=&buf[i];
+        }
+    }
+
+    unsigned columns=(width-16)/8;
+    for(unsigned row=0;row<count;++row){
+        const char *s=lines[row];
+        unsigned len=0;
+        while(s[len] && s[len]!='\n' && s[len]!='\r')len++;
+        if(len>columns)len=columns;
+        for(unsigned gy=0;gy<16;++gy){
+            volatile uint32_t *r=(volatile uint32_t *)(pixels+
+                (uint64_t)(y0+row*16+gy)*rowBytes);
+            for(unsigned x=0;x<width;++x)r[x]=0xff000000U;
+            for(unsigned col=0;col<len;++col){
+                unsigned ch=(unsigned char)s[col];
+                if(ch<32 || ch>126)ch=32;
+                unsigned bits=iso_font[ch*16+gy];
+                for(unsigned gx=0;gx<8;++gx)
+                    if(bits&(1U<<gx))r[8+col*8+gx]=0xffffffffU;
+            }
+        }
+    }
+}
+
 bool AppleCLCD::touchOverlay(void)
 {
     bool overlay=false;
@@ -497,7 +576,7 @@ bool AppleCLCD::touchOverlay(void)
         }
     }
     if(overlay || fWidth<64 || fHeight<96)return overlay;
-    char text[3][128]={{0}};
+    char text[4][128]={{0}};
     bool power=false,touch=false;unsigned lineCount=2;
     if(uiCrashLock){
         IOLockLock(uiCrashLock);
@@ -506,14 +585,30 @@ bool AppleCLCD::touchOverlay(void)
         if(touch){
             lineCount=touchText[1][0] ? 2:1;
             for(unsigned i=0;i<lineCount;++i)strlcpy(text[i],touchText[i],sizeof(text[i]));
+            if(powerText[2][0] && lineCount<3){
+                strlcpy(text[2],powerText[2],sizeof(text[2]));
+                lineCount=3;
+            }
+            if(powerText[3][0] && lineCount<4){
+                strlcpy(text[3],powerText[3],sizeof(text[3]));
+                lineCount=4;
+            }
         }else if(power){
-            lineCount=powerText[2][0] && fHeight>=128 ? 3:2;
+            lineCount=powerText[2][0] ? 3:2;
+            /* The console line is the widest and least critical row; only
+             * give it space on tall panels so the first three never clip. */
+            if(powerText[3][0] && fHeight>=160){
+                lineCount=4;
+            }
             for(unsigned i=0;i<lineCount;++i)strlcpy(text[i],powerText[i],sizeof(text[i]));
         }
         IOLockUnlock(uiCrashLock);
     }
     if(!power && !touch){
-        if(!fTouchDebug)return false;
+        if(!fTouchDebug){
+            drawConsolePanel((volatile uint32_t *)fPixels,fRowBytes,fWidth,fHeight,16);
+            return false;
+        }
         struct lk_touch_diagnostics d;yukino_touch_diagnostics(&d);
         lk_u32 clients,events;yukino_hid_touch_diagnostics(&clients,&events);
         snprintf(text[0],sizeof(text[0]),"TOUCH ready=%d irq=%u poll=%u rx=%u ok=%u err=%u",d.ready,d.irq,d.polls,d.packets,d.frames,d.rejected);
@@ -522,20 +617,23 @@ bool AppleCLCD::touchOverlay(void)
     unsigned columns=(fWidth-32)/16;
     /* Bottom HUD above the home indicator, like corot's power line.  The
      * half-black backing keeps the UI visible while the text remains legible. */
-    unsigned firstLine=fHeight > 32*lineCount+48 ? fHeight-32*lineCount-40 : 0;
+    unsigned firstLine=fHeight > 32*lineCount+248 ? 200 : 0;
     for(unsigned line=0;line<lineCount;++line){
         size_t length=strlen(text[line]);
         for(unsigned gy=0;gy<32;++gy){
             volatile uint32_t *row=(volatile uint32_t *)(fPixels+(uint64_t)(firstLine+line*32+gy)*fRowBytes);
-            for(unsigned gx=0;gx<fWidth;++gx)row[gx]=(row[gx]>>1)&0x7f7f7f7f;
+            for(unsigned gx=0;gx<fWidth;++gx)row[gx]=0xff000000U;
             for(unsigned col=0;col<columns;++col){
                 unsigned ch=col<length ? (unsigned char)text[line][col]:' ';
                 unsigned bits=iso_font[ch*16+gy/2];
                 for(unsigned gx=0;gx<16;++gx)
-                    if(bits&(1U<<(gx/2)))row[16+col*16+gx]=0x00ffffff;
+                    if(bits&(1U<<(gx/2)))row[16+col*16+gx]=0xffffffffU;
             }
         }
     }
+    /* Optional console log panel, anchored to the bottom of the panel. */
+    drawConsolePanel((volatile uint32_t *)fPixels,fRowBytes,fWidth,fHeight,
+                     fHeight>24*16+24 ? fHeight-24*16-8 : 16);
     return true;
 }
 
@@ -687,6 +785,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			IOLockUnlock(fFB->fLock);
 			IOLog("YUKINO FB: display %s\n", off ? "off" : "on");
+			if (!off)
+				yukino_touch_display_on();
 		}
 		break;
         case kYukinoFBSwapWait:

@@ -43,7 +43,7 @@ diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
  SFLAGS+= -include meta_features.h
 +
 +# This provider is built into YukinoXNU; other boards use their normal kext.
-+ifeq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++ifeq ($(filter VMAPPLE PEARL,$(CURRENT_MACHINE_CONFIG)),$(CURRENT_MACHINE_CONFIG))
 +YUKINO_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/yukino_provider
 +YUKINO_PTHREAD_INC = -I$(YUKINO_PTHREAD_ROOT) -I$(YUKINO_PTHREAD_ROOT)/private -I$(YUKINO_PTHREAD_ROOT)/include
 +yukino_pthread_init.o_INCFLAGS = $(YUKINO_PTHREAD_INC)
