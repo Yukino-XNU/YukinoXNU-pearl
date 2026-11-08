@@ -1,5 +1,6 @@
 /* Native MT6639 firmware/runtime owner. IO80211 station frontend is separate. */
 #include <IOKit/IOService.h>
+#include <lk/wifi_registry.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread.h>
@@ -13,7 +14,7 @@ extern "C" {
 unsigned long ml_io_map(unsigned long,unsigned long);
 }
 static volatile UInt32 wifiClaimed;
-class YukinoWiFiHardware:public IOService {
+class YukinoWiFiHardware:public IO80211Controller {
     OSDeclareDefaultStructors(YukinoWiFiHardware);
     volatile UInt32 running,workerDone;
     static int cancelled(void *context) {
@@ -130,14 +131,40 @@ class YukinoWiFiHardware:public IOService {
                     yukino_wifi_network_complete(e,enabled);
                     if(e){s.error=e;break;}
                 }
+                if(yukino_wifi_network_scan_request()){
+                    int e=yukino_wifi_runtime_scan(&s);
+                    if(e)yukino_wifi_network_scan_complete(e,0,0);
+                }
+                if(yukino_wifi_network_disconnect_request())yukino_wifi_runtime_disconnect();
+                {
+                    lk_wifi_join join;lk_wifi_bss ap;
+                    if(yukino_wifi_network_join_request(&join,&ap)){
+                        int e=yukino_wifi_runtime_join(&s,&join,&ap);
+                        lk_wifi_secret_clear(&join,sizeof(join));
+                        if(e){lk_wifi_station_status status={};status.phase=LK_WIFI_STA_FAILED;status.error=e;status.result=2;
+                            yukino_wifi_network_station(&status);}
+                    }
+                }
+                {
+                    unsigned char frame[LK_WIFI_STATION_FRAME];unsigned bytes;
+                    for(unsigned i=0;i<32 && yukino_wifi_network_transmit(frame,sizeof(frame),&bytes);++i){
+                        if(yukino_wifi_runtime_output(frame,bytes))break;
+                    }
+                }
                 int e=yukino_wifi_runtime_poll(&s);
                 if(e){s.error=e;break;}
                 if(++ticks==250){
                     self->setProperty("RuntimeEventsReceived",s.runtime_events,32);ticks=0;
                     lk_wifi_network_status status;yukino_wifi_network_status(&status);
                     if(status.stage==4){
-                        snprintf(line,sizeof(line),"WIFI iOS N=%u M=%u GET=%u SET=%u last=%u/%d; station pending",
-                            status.stage,status.media,status.gets,status.sets,status.last_type,status.last_error);yukino_ui_wifi(line);
+                        char detail[224];
+                        unsigned tx=0,rx=0;yukino_wifi_runtime_data_counts(&tx,&rx);
+                        snprintf(detail,sizeof(detail),"WIFI scan=%u/%u BSS=%u err=%d join=%u/%d fail=%u cmd=%u data=%u/%u\nCNM=%u/%u fw=%x air=%u/%u RX=%u auth=%u bad=%u/%u addr=%u",
+                            status.scans,status.scan_done,status.results,status.scan_error,
+                            status.station_phase,status.station_error,status.failed_phase,status.failed_command,tx,rx,
+                            status.channel_ack,status.channel_grant,status.channel_firmware_status,status.tx_done,status.tx_status,
+                            status.rx_packets,status.rx_auth,status.rx_rejected,status.rx_reject_code,status.rx_address_mismatch);
+                        yukino_ui_wifi(detail);
                     }
                 }
                 IOSleep(20);
@@ -171,4 +198,4 @@ public:
         quiesce();IOService::systemWillShutdown(specifier);
     }
 };
-OSDefineMetaClassAndStructors(YukinoWiFiHardware,IOService);
+OSDefineMetaClassAndStructors(YukinoWiFiHardware,IO80211Controller);

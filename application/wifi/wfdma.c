@@ -4,11 +4,16 @@
  * mt6639WpdmaConfig/mt6639WfdmaManualPrefetch. Polled firmware queues only.
  */
 #include <lk/wifi_dma.h>
+#include <lk/wifi_scan.h>
+#include <lk/wifi_station.h>
 #define BASE 0x7c024000U
 #define TX_TABLE(q) ((q)*0x1000U)
 #define RX_TABLE 0x2000U
 #define TX_BUFFER(q,n) (0x4000U+(q)*0x10000U+(n)*0x1000U)
 #define RX_BUFFER(n) (0x24000U+(n)*0x1000U)
+#define MG_TABLE(q) (0x3000U+(q)*0x200U)
+#define MG_BUFFER(q,n) (0xa4000U+(q)*0x20000U+(n)*0x1000U)
+#define MG_COUNT 32U
 static lk_u32 le(const unsigned char *p){return p[0]|(lk_u32)p[1]<<8|(lk_u32)p[2]<<16|(lk_u32)p[3]<<24;}
 static void put(unsigned char *p,lk_u32 v){for(unsigned i=0;i<4;++i)p[i]=(unsigned char)(v>>(8*i));}
 static int rd(struct lk_wifi_dma *d,unsigned off,lk_u32 *v)
@@ -99,7 +104,7 @@ static int receive(struct lk_wifi_dma *d,void *event,unsigned capacity,unsigned 
      * never use that untrusted length as a copy or cache-maintenance size. */
     for(unsigned i=0;i<16;++i)d->rx_words[i]=le(mem(d,buffer+i*4));
     const unsigned char *p=mem(d,buffer+32);
-    unsigned declared=0;int match=0;d->rx_declared=0;
+    unsigned declared=0;int match=0,frame=0;d->rx_declared=0;
     if(!(flags&0x40000000U)){d->rx_error=1;return -5;}
     /* Runtime first classifies the outer RXD; ROM has its own wire layout. */
     if(kind){
@@ -108,6 +113,14 @@ static int receive(struct lk_wifi_dma *d,void *event,unsigned capacity,unsigned 
         if(total<4 || total>bytes || bytes-total>3){d->rx_error=5;return -5;}
         /* Event ring also carries other RX packet classes. Classify the RXD
          * before reading an event header, as the production receive path does. */
+        /* The same MCU RX queue carries SW_FRAME management packets. They
+         * have a complete RXD, not a12-byte event header. Preserve them for
+         * the scan owner instead of counting/discarding every beacon. */
+        if(kind==2 && ((rxd>>16&0x380fU)==0x3801U || (rxd>>27)==2)){
+            if(total>capacity)return -6;
+            for(unsigned i=0;i<total;++i)((unsigned char *)event)[i]=mem(d,buffer)[i];
+            *size=total;match=1;frame=1;goto consumed;
+        }
         if(!lk_wifi_runtime_event_type(rxd>>16))goto consumed;
     }
     /* Runtime event header12 versus ROM header8 plus one status byte. */
@@ -145,7 +158,7 @@ consumed:
         sync(d,RX_TABLE+first*16,128,0);
         if(wr(d,0x568,n))return -2;
     }
-    return match ? 0:(kind ? 2:1);
+    return frame ? 3:match ? 0:(kind ? 2:1);
 }
 static int exchange(void *context,const void *packet,unsigned bytes,void *event,unsigned capacity,unsigned *received,unsigned kind)
 {
@@ -207,8 +220,26 @@ int lk_wifi_dma_nvram_send(struct lk_wifi_dma *d,const void *packet,unsigned byt
 }
 int lk_wifi_dma_control_exchange(struct lk_wifi_dma *d,const void *packet,unsigned bytes,void *event,unsigned capacity,unsigned *received)
 {
-    if(!d || !d->runtime || !packet || bytes!=64 || !event || capacity<20)return -1;
+    if(!d || !d->runtime || !packet || !event || capacity<20)return -1;
     const unsigned char *p=packet;
+    if(bytes==152 || bytes==100 || bytes==60){
+        unsigned char expected[152];unsigned used=0;int e;
+        if(bytes==152)e=lk_wifi_domain_packet(expected,sizeof(expected),p[39],p+48,&used);
+        else if(bytes==100)e=lk_wifi_bss_packet(expected,sizeof(expected),p[39],p+90,p[56],&used);
+        else e=lk_wifi_rx_filter_packet(expected,sizeof(expected),p[39],&used);
+        if(e || used!=bytes)return -1;
+        for(unsigned i=0;i<used;++i)if(p[i]!=expected[i])return -1;
+        return exchange(d,packet,bytes,event,capacity,received,4);
+    }
+    if(bytes==LK_WIFI_CALIBRATION_BYTES){
+        unsigned char expected[LK_WIFI_CALIBRATION_BYTES];unsigned used;
+        if(lk_wifi_calibration_packet(expected,sizeof(expected),p[39],&used))return -1;
+        /* Whitelist only selecting existing factory eFuse contents. Never
+         * pass arbitrary ACCESS tags, replacement calibration or fuse data. */
+        for(unsigned i=0;i<used;++i)if(p[i]!=expected[i])return -1;
+        return exchange(d,packet,bytes,event,capacity,received,4);
+    }
+    if(bytes!=64)return -1;
     if(le(p)!=(64U|(2U<<23)) || le(p+4)!=(1U<<14) || p[32]!=32 || p[33] || p[35] ||
        p[37]!=0xa0 || p[43]!=7 || p[54]!=12 || p[55])return -1;
     if(p[34]==0x0b){if(le(p+48) || le(p+52)!=0x000c0003 || le(p+56) || le(p+60))return -1;}
@@ -223,5 +254,85 @@ int lk_wifi_dma_runtime_poll(struct lk_wifi_dma *d,void *event,unsigned capacity
     if(!d || !d->runtime || !d->active || d->failed || !event || !received || capacity<12)return -1;
     *received=0;int e=receive(d,event,capacity,received,256,2,0);
     if(e<0)d->failed=1;
+    return e;
+}
+int lk_wifi_dma_management_begin(struct lk_wifi_dma *d)
+{
+    if(!d || !d->active || !d->runtime || d->failed)return -1;
+    if(d->management)return 0;
+    /* Program only previously disabled rings. Buffer ranges are inside the
+     * same permanent DMA arena and disjoint from command/event buffers. */
+    for(unsigned q=0;q<2;++q){
+        lk_u32 count,index;unsigned off=0x540+q*16;
+        if(rd(d,off+4,&count) || count || rd(d,off+12,&index) || index)return -4;
+    }
+    for(unsigned q=0;q<2;++q){
+        unsigned off=0x540+q*16;
+        for(unsigned i=0;i<MG_COUNT;++i){unsigned char *p=mem(d,MG_TABLE(q)+16*i);
+            put(p,(lk_u32)(d->io.physical+MG_BUFFER(q,i)));put(p+4,4096U<<16);put(p+8,0);put(p+12,0);}
+        sync(d,MG_BUFFER(q,0),MG_COUNT*4096,0);sync(d,MG_TABLE(q),MG_COUNT*16,0);
+        if(wr(d,off,(lk_u32)(d->io.physical+MG_TABLE(q))) || wr(d,off+8,MG_COUNT-1) || wr(d,off+4,MG_COUNT)){
+            d->failed=1;return -2;
+        }
+    }
+    d->management=1;return 0;
+}
+int lk_wifi_dma_management_poll(struct lk_wifi_dma *d,void *bytes,unsigned capacity,unsigned *received)
+{
+    if(!d || !d->management || !d->active || d->failed || !bytes || !received || capacity<4096)return -1;
+    *received=0;
+    for(unsigned q=0;q<2;++q){
+        unsigned n=d->management_head[q],desc=MG_TABLE(q)+16*n;
+        sync(d,desc,16,1);lk_u32 flags=le(mem(d,desc+4));if(!(flags&0x80000000U))continue;
+        unsigned count=flags>>16&0x3fff;
+        if(!(flags&0x40000000U) || count<32 || count>4096){d->failed=1;return -5;}
+        sync(d,MG_BUFFER(q,n),4096,1);
+        for(unsigned i=0;i<count;++i)((unsigned char *)bytes)[i]=mem(d,MG_BUFFER(q,n))[i];
+        d->management_head[q]=(n+1)%MG_COUNT;++d->management_received;
+        /* Eight descriptors form an indivisible cache line ownership group. */
+        if(!(d->management_head[q]&7)){
+            unsigned first=n&~7U;sync(d,MG_TABLE(q)+16*first,128,1);
+            for(unsigned i=first;i<first+8;++i){unsigned char *p=mem(d,MG_TABLE(q)+16*i);
+                put(p+4,4096U<<16);put(p+8,0);put(p+12,0);}
+            sync(d,MG_TABLE(q)+16*first,128,0);
+            if(wr(d,0x548+q*16,n)){d->failed=1;return -2;}
+        }
+        *received=count;return 0;
+    }
+    return 1;
+}
+int lk_wifi_dma_scan_send(struct lk_wifi_dma *d,const void *packet,unsigned bytes)
+{
+    if(!d || !d->management || !d->runtime || !packet || (bytes!=120 && bytes!=60))return -1;
+    unsigned char expected[120];unsigned used;
+    const unsigned char *p=packet;
+    int e=bytes==120 ? lk_wifi_scan_packet(expected,sizeof(expected),p[39],&used):
+        lk_wifi_scan_cancel_packet(expected,sizeof(expected),p[39],p[48],&used);
+    if(e)return -1;
+    for(unsigned i=0;i<used;++i)if(expected[i]!=((const unsigned char *)packet)[i])return -1;
+    unsigned ignored=0;return exchange(d,packet,bytes,0,0,&ignored,3);
+}
+int lk_wifi_dma_station_command(struct lk_wifi_dma *d,const struct lk_wifi_station *s,unsigned cmd,unsigned seq,void *scratch,unsigned capacity)
+{
+    if(!d || !d->management || !d->runtime)return -1;
+    unsigned used=0,ignored=0;int e=lk_wifi_station_command_packet(s,cmd,seq,scratch,capacity,&used);
+    if(!e)e=exchange(d,scratch,used,0,0,&ignored,3);
+    /* The device has consumed the TX buffer before exchange returns. Do not
+     * leave key material in our retained ring or command scratch. */
+    if(cmd==LK_WIFI_STA_PAIRWISE_KEY || cmd==LK_WIFI_STA_GROUP_KEY){
+        lk_wifi_secret_clear(scratch,used);
+        if(!e){unsigned slot=(d->tx_head[0]+LK_WIFI_TX_COUNT-1)%LK_WIFI_TX_COUNT;
+            lk_wifi_secret_clear(mem(d,TX_BUFFER(0,slot)),used);sync(d,TX_BUFFER(0,slot),used,0);}
+    }
+    return e;
+}
+int lk_wifi_dma_station_frame(struct lk_wifi_dma *d,const void *frame,unsigned bytes,int management,int protected,void *scratch,unsigned capacity)
+{
+    if(!d || !d->management || !d->runtime)return -1;
+    unsigned used=0,ignored=0;int e=lk_wifi_station_tx_packet(frame,bytes,management,protected,scratch,capacity,&used);
+    /* nicTxCmdDataFrame assigns a data PID even without a host TX handler.
+     * Rotate in1..31; zero is reserved. No extra packet-global state. */
+    if(!e && !management)put((unsigned char *)scratch+20,1U+d->tx%31U);
+    if(!e)e=exchange(d,scratch,used,0,0,&ignored,3);
     return e;
 }

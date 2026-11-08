@@ -12,6 +12,7 @@ int lk_wifi_ios_get(const struct lk_wifi_ios_state *s,unsigned type,void *output
     case 12:n=13;break; /* Actual iOS16 bind request: version + nine capability bytes. */
     case 13:case 15:n=8;break;
     case 19:n=24;break; /* version, num_radios, four power states */
+    case 27:n=8+11*12;break; /* current listen-only channel profile */
     case 51:n=8;break;
     case 1:case 4:case 8:case 9:case 16:case 17:return 6; /* no associated station */
     default:return 45;
@@ -21,7 +22,8 @@ int lk_wifi_ios_get(const struct lk_wifi_ios_state *s,unsigned type,void *output
     if(type==15)put(p+4,1); /* station only */
     if(type==19){put(p+4,1);put(p+8,s->enabled!=0);}
     if(type==51){p[4]=s->country[0];p[5]=s->country[1];}
-    /* All advertised feature bits stay clear while station TX/RX is absent. */
+    if(type==27){put(p+4,11);for(unsigned i=0;i<11;++i){put(p+8+i*12,1);put(p+12+i*12,i+1);put(p+16+i*12,10);}}
+    if(type==12 && s->station){p[4]|=1U<<3;p[5]|=1U<<6;} /* CCMP and WPA2 only. */
     *used=n;return 0;
 }
 int lk_wifi_ios_power(const void *input,unsigned size,unsigned *enabled)
@@ -32,6 +34,19 @@ int lk_wifi_ios_power(const void *input,unsigned size,unsigned *enabled)
     if(get(p)!=1 || !radios || radios>4 || power>1)return 22;
     for(unsigned i=1;i<4;++i)if(get(p+8+i*4)!=(i<radios ? power:0))return 22;
     *enabled=get(p+8);return 0;
+}
+int lk_wifi_ios_scan(const void *input,unsigned size)
+{
+    if(!input || size!=LK_WIFI_IOS_SCAN_BYTES)return 22;
+    const unsigned char *p=input;
+    /* Original iOS16 __getScanData: common header and 400 channel slots,
+     * followed by extended filters. Listen-only scans cannot probe hidden SSIDs. */
+    if(get(p)!=1 || get(p+16)>32 || get(p+52)>4 || get(p+68)>400)return 22;
+    for(unsigned i=0;i<get(p+68);++i){
+        unsigned channel=get(p+72+i*12+4);
+        if(!channel || channel>233)return 22;
+    }
+    return 0;
 }
 unsigned lk_wifi_ios_media_size(lk_u64 command)
 {

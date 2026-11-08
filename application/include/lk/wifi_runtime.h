@@ -57,5 +57,11 @@ int lk_wifi_capability_packet(void *,unsigned,unsigned,unsigned *);
 int lk_wifi_capability_result(const void *,unsigned,struct lk_wifi_capability *);
 /* SETs use a correlated unified CMD_RESULT, not DMA completion. */
 int lk_wifi_basic_config_packet(void *,unsigned,unsigned,unsigned *);
+#define LK_WIFI_CALIBRATION_BYTES 1084U
+/* Select existing factory eFuse data; no eFuse ACCESS/program command. */
+int lk_wifi_calibration_packet(void *,unsigned,unsigned,unsigned *);
+int lk_wifi_domain_packet(void *,unsigned,unsigned,const unsigned char *,unsigned *);
+int lk_wifi_rx_filter_packet(void *,unsigned,unsigned,unsigned *);
+int lk_wifi_bss_packet(void *,unsigned,unsigned,const unsigned char *,unsigned,unsigned *);
 int lk_wifi_device_packet(void *,unsigned,unsigned,const unsigned char *,unsigned,unsigned *);
 int lk_wifi_command_result(const void *,unsigned,unsigned,unsigned,lk_u32 *);

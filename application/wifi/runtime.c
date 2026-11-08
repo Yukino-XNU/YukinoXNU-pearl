@@ -19,6 +19,18 @@ int lk_wifi_basic_config_packet(void *bytes,unsigned capacity,unsigned seq,unsig
     /* Shipping WSYS tag3: checksum offloads disabled until implemented. */
     int e=command(bytes,capacity,seq,0x0b,used);if(!e)((unsigned char *)bytes)[52]=3;return e;
 }
+int lk_wifi_calibration_packet(void *bytes,unsigned capacity,unsigned seq,unsigned *used)
+{
+    if(!bytes || !used || capacity<LK_WIFI_CALIBRATION_BYTES || seq>255)return -1;
+    unsigned char *p=bytes;for(unsigned i=0;i<LK_WIFI_CALIBRATION_BYTES;++i)p[i]=0;
+    /* nicUniCmdEfuseBufferMode: CID2d, four reserved bytes, tag2 of
+     * sizeof(UNI_CMD_EFUSE_BUFFER_MODE)=8+1024. Source0=eFuse,
+     * whole-content format1, count0. The fixed tail is required even
+     * without an external EEPROM bin. This resumes START_DELAY_CALIBRATION. */
+    put(p,LK_WIFI_CALIBRATION_BYTES|(2U<<23));put(p+4,1U<<14);
+    p[32]=28;p[33]=4;p[34]=0x2d;p[37]=0xa0;p[39]=(unsigned char)seq;p[43]=7;
+    p[52]=2;p[54]=8;p[55]=4;p[57]=1;*used=LK_WIFI_CALIBRATION_BYTES;return 0;
+}
 int lk_wifi_device_packet(void *bytes,unsigned capacity,unsigned seq,const unsigned char *mac,unsigned active,unsigned *used)
 {
     if(!mac || active>1 || (mac[0]&1))return -1;
@@ -27,6 +39,50 @@ int lk_wifi_device_packet(void *bytes,unsigned capacity,unsigned seq,const unsig
     unsigned char *p=bytes;p[49]=0xff;p[56]=(unsigned char)active;
     /* OwnMAC0 / Connac3x BAND_AUTO=ff / MLD link0. */
     for(unsigned i=0;i<6;++i)p[58+i]=mac[i];
+    return 0;
+}
+static int packet(void *bytes,unsigned capacity,unsigned size,unsigned cid,unsigned seq,unsigned *used)
+{
+    if(!bytes || !used || capacity<size || seq>255)return -1;
+    unsigned char *p=bytes;for(unsigned i=0;i<size;++i)p[i]=0;
+    put(p,size|(2U<<23));put(p+4,1U<<14);p[32]=(unsigned char)(size-32);p[33]=(unsigned char)((size-32)>>8);
+    p[34]=(unsigned char)cid;p[37]=0xa0;p[39]=(unsigned char)seq;p[43]=7;*used=size;return 0;
+}
+int lk_wifi_domain_packet(void *bytes,unsigned capacity,unsigned seq,const unsigned char *country,unsigned *used)
+{
+    if(!country)return -1;
+    unsigned a=country[0],b=country[1];
+    if(!a && !b)a=b='0';
+    if(!((a>='A' && a<='Z' && b>='A' && b<='Z') || (a=='0' && b=='0')))return -1;
+    int e=packet(bytes,capacity,152,0x15,seq,used);if(e)return e;
+    unsigned char *p=bytes;p[48]=(unsigned char)a;p[49]=(unsigned char)b;
+    /* Shipping V2 active-channel list, deliberately limited to our legacy
+     * 2.4GHz/20MHz implementation: no DFS, 5GHz, 6GHz or TX-power override.
+     * Country is the unit's factory NVRAM alpha2 (little-endian V2 ABI). */
+    p[52]=p[53]=p[54]=1;p[56]=2;p[58]=96;p[60]=11;
+    for(unsigned i=0;i<11;++i)p[64+8*i]=(unsigned char)(i+1);
+    return 0;
+}
+int lk_wifi_rx_filter_packet(void *bytes,unsigned capacity,unsigned seq,unsigned *used)
+{
+    int e=packet(bytes,capacity,60,8,seq,used);if(e)return e;
+    unsigned char *p=bytes;p[48]=254;p[52]=2;p[54]=8;
+    /* wlan_oid.h: DIRECTED1 | ALL_MULTICAST4 | BROADCAST8. No promiscuous
+     * mode. BAND_ALL=fe in the UNI ABI (not legacy enum's numeric value). */
+    put(p+56,13);return 0;
+}
+int lk_wifi_bss_packet(void *bytes,unsigned capacity,unsigned seq,const unsigned char *mac,unsigned active,unsigned *used)
+{
+    if(!mac || active>1 || (mac[0]&1))return -1;
+    unsigned any=0;for(unsigned i=0;i<6;++i)any|=mac[i];if(!any)return -1;
+    int e=packet(bytes,capacity,100,2,seq,used);if(e)return e;
+    unsigned char *p=bytes,*t=p+52;t[2]=32;t[4]=(unsigned char)active;t[7]=255;
+    put(t+8,0x10001);t[12]=1;t[20]=1;t[22]=100;t[24]=1;t[25]=6;t[26]=254;t[28]=1;
+    /* OwnMAC0 and BSS0 both use link index0. The MLD *group* is NONE=ff;
+     * it is a different field and must not replace ucMldLinkIdx. */
+    t=p+84;t[0]=0x1a;t[2]=16;t[4]=255;
+    for(unsigned i=0;i<6;++i)t[6+i]=mac[i];
+    t[12]=t[13]=255;
     return 0;
 }
 int lk_wifi_command_result(const void *bytes,unsigned size,unsigned cid,unsigned seq,lk_u32 *status)

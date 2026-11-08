@@ -20,6 +20,7 @@ struct lk_wifi_dma {
     lk_u32 glo,interrupts,last_descriptor,last_tx_ring;
     unsigned rx_done,rx_error,rx_bytes,rx_declared;
     lk_u32 rx_descriptor[4],rx_words[16];
+    unsigned management,management_head[2],management_received;
 };
 int lk_wifi_dma_start(const struct lk_wifi_dma_io *,struct lk_wifi_dma *);
 int lk_wifi_dma_exchange(void *,const void *,unsigned,void *,unsigned,unsigned *);
@@ -34,6 +35,13 @@ int lk_wifi_dma_control_exchange(struct lk_wifi_dma *,const void *,unsigned,void
 /* Fixed shipping NVRAM SET, command ring15, no ACK requested. Success means
  * TX DMA completion only; never firmware calibration or RF readiness. */
 int lk_wifi_dma_nvram_send(struct lk_wifi_dma *,const void *,unsigned);
-/* Return 0 for one event, 1 for no event, 2 for a consumed non-event RX.
- * The caller bounds drain batches and must continue after 2. */
+/* Return0 for an RXD-stripped event,1 empty,2 ignored RX,3 an intact
+ * management RXD/frame. The owner must dispatch3 before parsing events. */
 int lk_wifi_dma_runtime_poll(struct lk_wifi_dma *,void *,unsigned,unsigned *);
+/* Scan RX uses pinned AP data rings4/5, separate from MCU event ring6. */
+int lk_wifi_dma_management_begin(struct lk_wifi_dma *);
+int lk_wifi_dma_management_poll(struct lk_wifi_dma *,void *,unsigned,unsigned *);
+int lk_wifi_dma_scan_send(struct lk_wifi_dma *,const void *,unsigned);
+struct lk_wifi_station;
+int lk_wifi_dma_station_command(struct lk_wifi_dma *,const struct lk_wifi_station *,unsigned,unsigned,void *,unsigned);
+int lk_wifi_dma_station_frame(struct lk_wifi_dma *,const void *,unsigned,int,int,void *,unsigned);

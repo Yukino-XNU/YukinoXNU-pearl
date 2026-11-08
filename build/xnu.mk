@@ -35,6 +35,9 @@ XNU_COMMON_SOURCES := \
     application/include/lk/gpio.h \
     application/include/lk/wifi_runtime.h \
     application/include/lk/wifi_ios.h \
+    application/include/lk/wifi_scan.h \
+    application/include/lk/wifi_station.h \
+    application/include/lk/wifi_registry.h \
     application/include/lk/wifi_nvram.h \
     application/include/lk/wifi_dma.h \
     application/include/lk/wifi.h \
