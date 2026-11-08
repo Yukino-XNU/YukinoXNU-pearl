@@ -11,6 +11,10 @@
 #include <platform/watchdog.h>
 #endif
 
+#ifndef LK_PEARL_MAIN_INDEX
+#define LK_PEARL_MAIN_INDEX 0xffffffffU
+#endif
+
 /* Device-specific ADT fragments are optional so the platform can still build
  * for probes that do not link the board power adapter. */
 __attribute__((weak)) int lk_device_xnu_touch(struct lk_adt_writer *w,
@@ -23,6 +27,14 @@ __attribute__((weak)) int lk_device_xnu_touch(struct lk_adt_writer *w,
 
 __attribute__((weak)) int lk_device_xnu_power(struct lk_adt_writer *w,
                                                const struct lk_xnu_environment *env)
+{
+    (void)w;
+    (void)env;
+    return 0;
+}
+
+__attribute__((weak)) int lk_device_xnu_wifi(struct lk_adt_writer *w,
+                                              const struct lk_xnu_environment *env)
 {
     (void)w;
     (void)env;
@@ -150,8 +162,9 @@ int lk_platform_smp_config(lk_u32 hardware_pes, struct lk_smp_config *config)
     *config = (struct lk_smp_config){
         .conduit = LK_PSCI_SMC,
         .count = 8,
-        /* Bring the big cores up as the main CPU when they verify. */
-        .main_parts = {0xd41 /* Cortex-A78 */, 0xd05 /* Cortex-A55 */},
+        /* Stable single-core baseline: hand off on A55 cpu0. */
+        .main_parts = {0xd05 /* Cortex-A55 */, 0xd41 /* Cortex-A78 */},
+        .main_index = LK_PEARL_MAIN_INDEX,
     };
     for (lk_u32 i = 0; i < config->count; ++i) config->affinity[i] = affinity[i];
     return 0;
@@ -199,7 +212,8 @@ static int mt6895_xnu_describe(struct lk_adt_writer *w, const struct lk_xnu_envi
         (env->root_partition && lk_adt_string(w, "root-partition", env->root_partition)) ||
         lk_adt_property(w, "read-only", &read_only, sizeof(read_only)) ||
         lk_adt_end(w)) return -1;
-    return lk_device_xnu_touch(w, env) || lk_device_xnu_power(w, env);
+    return lk_device_xnu_touch(w, env) || lk_device_xnu_power(w, env) ||
+        lk_device_xnu_wifi(w, env);
 }
 
 static int mt6895_xnu_resources(const struct lk_fdt *tree, struct lk_xnu_io *io)
@@ -254,7 +268,7 @@ void lk_platform_xnu_profile(struct lk_xnu_profile *profile)
         .unavailable = 0,
         .resources = mt6895_xnu_resources,
         .trace_io = mt6895_xnu_trace_io,
-        .single_cpu = 1,
+        .single_cpu = 0,
         .psci_method = LK_PSCI_SMC,
         /* Sparse export: the 31 reserved windows fragment the contiguous
          * span, and a contiguous window shrinks to 64 MiB, which cannot hold

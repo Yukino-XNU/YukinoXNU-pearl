@@ -17,12 +17,16 @@ include $(PLATFORM_CONFIG)
 DEVICE_DIAGNOSTICS := ramoops ramoops-watchdog ramoops-display probe
 # XNU must be told all eight PEs: 4x Cortex-A78 + 4x Cortex-A55.
 XNU_NATIVE_SUPPORTED := 1
+# Use the MT6895-specific PEARL board configuration (64-byte cache lines,
+# two clusters, GIC PPI numbering) while retaining the generic VMAPPLE
+# source feature profile.
+XNU_MACHINE_CONFIG := VMAPPLE
 # Enables the LK-XNU early stage trace: the kernel calls back into LK, which
 # paints "XNU early stage=XX" plus ESR/ELR/FAR on the inherited framebuffer.
 XNU_BOOTSTRAP_DIAGNOSTIC := ramoops-watchdog
-XNU_CPU_COUNT := 1
+XNU_CPU_COUNT := 8
 # Native root partition selected by the UFS driver overlay.
-XNU_UFS_ROOT_PARTITION := userdata
+XNU_UFS_ROOT_PARTITION := iosroot
 # Native XNU device layer. The pearl kernel overlay under xnu/source carries the
 # UFS root driver, framebuffer/surface drivers and the remaining bring-up.
 XNU_DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/xnu_touch.c
@@ -38,6 +42,13 @@ DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/framebuffer.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/input.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/power.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/touch.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/lk_touch.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/lk_nvt_fw01.c
+# Publish only the Wi-Fi compatible node; the address table lives in the XNU board code.
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/wifi.c
+
+# Lets application/main.c call the Pearl-only touch preload.
+PLATFORM_FLAGS += -DDEVICE_XIAOMI_PEARL=1
 
 # Captured on pearl 2026-10-27:
 #   fastboot getvar partition-size:boot_a -> 0x4000000 (64 MiB)

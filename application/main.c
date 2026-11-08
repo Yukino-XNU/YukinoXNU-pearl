@@ -748,6 +748,21 @@ static _Noreturn void main_continue(void)
     /* Redundant recovery frames are for corruption/faults, not every boot. */
     if (pstore_status == -2) lk_log_debug_snapshot();
 #endif
+    /* Pearl: the bit-bang preload cannot reproduce the stock hardware-SPI
+     * download (the controller's DLM hardware CRC never matches the image
+     * golden no matter how the SRAM is verified, lkkeep4..11), and a
+     * bootloader reset here kills the firmware the stock boot chain already
+     * loaded correctly.  Novatek firmware lives in SRAM and survives the
+     * warm reboot through fastboot, so leave the controller alone: whatever
+     * stock LK/vendor boot loaded keeps running and the kernel reads
+     * reports directly in keep mode. */
+#if 0 && DEVICE_XIAOMI_PEARL
+    extern void lk_pearl_touch_preload(void);
+    lk_pearl_touch_preload();
+#endif
+    /* Republish the previous boot's tail at the very end of LK output so a
+     * hung handoff leaves the breadcrumbs visible next to the XNU banner. */
+    report_last_pstore();
     boot_entry = (struct lk_memu_entry){.name =
 #ifdef LK_XNU_BOOTSTRAP
         "XNU (native SMP)",
