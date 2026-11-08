@@ -68,18 +68,27 @@ int yukino_buttons_sample(unsigned *pressed)
 {
     unsigned result = 0;
     unsigned char state;
+    int sampled = 0;
     if (!pressed || (!keypad && !pmic))
         return -1;
-    if (keypad && !(*(volatile lk_u16 *)(keypad + 0x04) & 1))
-        result |= 4;
-    if (pmic) {
-        if (yukino_pmif_read(4, 0x1e, &state))
-            return -1;
-        if (!(state & 0x02))
-            result |= 1;
-        if (!(state & 0x08))
-            result |= 2;
+    /* keypad and PMIC are independent paths: a failure on one must not turn
+     * the other path's keys into releases, or a PMIF glitch drops them all. */
+    if (keypad) {
+        if (!(*(volatile lk_u16 *)(keypad + 0x04) & 1))
+            result |= 4;
+        sampled = 1;
     }
+    if (pmic) {
+        if (!yukino_pmif_read(4, 0x1e, &state)) {
+            if (!(state & 0x02))
+                result |= 1;
+            if (!(state & 0x08))
+                result |= 2;
+            sampled = 1;
+        }
+    }
+    if (!sampled)
+        return -1;
     *pressed = result;
     return 0;
 }

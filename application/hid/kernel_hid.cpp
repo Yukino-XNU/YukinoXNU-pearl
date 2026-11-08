@@ -480,8 +480,13 @@ void YukinoHIDButtons::pollFired(OSObject *owner,IOTimerEventSource *sender)
     uint64_t ns;absolutetime_to_nanoseconds(now,&ns);
     unsigned changed=lk_buttons_update(&self->fButtons,error ? ~0U:pressed,ns/1000000,30);
     static const UInt32 usage[]={kHIDUsage_Csmr_Power,kHIDUsage_Csmr_VolumeIncrement,kHIDUsage_Csmr_VolumeDecrement};
+    static const char * const names[]={"power","volume-up","volume-down"};
     for(unsigned i=0;i<3;++i)
-        if(changed&(1U<<i))self->key(usage[i],(self->fButtons.stable&(1U<<i))!=0);
+        if(changed&(1U<<i)){
+            bool down=(self->fButtons.stable&(1U<<i))!=0;
+            IOLog("YukinoXNU HID: %s %s\n",names[i],down?"down":"up");
+            self->key(usage[i],down);
+        }
     if(error){IOLog("YukinoXNU HID: button transport stopped; held keys released\n");return;}
     sender->setTimeoutMS(10);
 }
@@ -626,8 +631,16 @@ void YukinoHIDTouch::touch(int finger,bool down,int x,int y)
  * Keep edge identity through release so UIKit can recognize home gestures. */
 void YukinoHIDTouch::frame(const struct lk_touch_frame &report,UInt32 max_x,UInt32 max_y)
 {
-    if(!max_x || !max_y || (report.mask&~0x3ffU))return;
-    struct lk_framebuffer fb;if(yukino_console_framebuffer(&fb))return;
+    static unsigned reject_bounds, reject_fb, reject_same;
+    if(!max_x || !max_y || (report.mask&~0x3ffU)){
+        if(reject_bounds<4)IOLog("YukinoXNU HID: frame rejected bounds max=%u,%u mask=%x\n",max_x,max_y,report.mask);
+        reject_bounds++;return;
+    }
+    struct lk_framebuffer fb;
+    if(yukino_console_framebuffer(&fb)){
+        if(reject_fb<4)IOLog("YukinoXNU HID: frame rejected framebuffer\n");
+        reject_fb++;return;
+    }
     IOFixed nx[10],ny[10];bool edge[10],changed=false;
     IOLockLock(fLock);
     for(unsigned i=0;i<10;++i){
@@ -643,11 +656,19 @@ void YukinoHIDTouch::frame(const struct lk_touch_frame &report,UInt32 max_x,UInt
         }
         changed|=(down!=fDown[i]) || (down && (nx[i]!=fX[i] || ny[i]!=fY[i]));
     }
-    if(!changed){IOLockUnlock(fLock);return;}
+    if(!changed){
+        if(reject_same<4)IOLog("YukinoXNU HID: frame unchanged mask=%x x=%u y=%u\n",
+                               report.mask,report.x[0],report.y[0]);
+        reject_same++;IOLockUnlock(fLock);return;
+    }
     uint64_t now=mach_absolute_time();
     IOHIDEvent *collection=IOHIDEvent::digitizerEvent(now,0,kIOHIDDigitizerTransducerTypeHand,false,0,0,0);
     if(!collection){IOLockUnlock(fLock);return;}
     collection->setIntegerValue(kIOHIDEventFieldDigitizerCollection,TRUE);
+    /* backboardd routes a digitizer to the main display through this bit
+     * as well as the service's DisplayIntegrated property; the Apple
+     * driver sets both on every collection. */
+    collection->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated,1);
     UInt32 all=0;bool position=false;
     for(unsigned i=0;i<10;++i){
         bool down=(report.mask&(1U<<i))!=0;
@@ -660,6 +681,7 @@ void YukinoHIDTouch::frame(const struct lk_touch_frame &report,UInt32 max_x,UInt
         if(down && !fDown[i])mask|=kIOHIDDigitizerEventIdentity;
         child->setIntegerValue(kIOHIDEventFieldDigitizerIndex,i);
         child->setIntegerValue(kIOHIDEventFieldDigitizerIdentity,i+2);
+        child->setIntegerValue(kIOHIDEventFieldDigitizerIsDisplayIntegrated,1);
         child->setIntegerValue(kIOHIDEventFieldDigitizerTouch,down);
         child->setIntegerValue(kIOHIDEventFieldDigitizerEventMask,mask);
         collection->appendChild(child);child->release();all|=mask;
@@ -672,7 +694,10 @@ void YukinoHIDTouch::frame(const struct lk_touch_frame &report,UInt32 max_x,UInt
     collection->setIntegerValue(kIOHIDEventFieldDigitizerButtonMask,report.mask ? 1:0);
     IOLockUnlock(fLock);
     dispatchEvent(collection);collection->release();
-    __atomic_add_fetch(&fSent,1,__ATOMIC_RELAXED);
+    lk_u32 sent=__atomic_add_fetch(&fSent,1,__ATOMIC_RELAXED);
+    if(sent==1 || (sent%100)==0)
+        IOLog("YukinoXNU HID: digitizer event %u mask=%x x=%u y=%u\n",
+              sent, report.mask, report.x[0], report.y[0]);
 }
 
 void YukinoHIDTouch::diagnostics(lk_u32 *clients,lk_u32 *events)
