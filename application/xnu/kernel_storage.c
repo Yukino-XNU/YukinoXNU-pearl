@@ -162,6 +162,52 @@ static int partition_write(void *context,lk_u64 lba,lk_u32 count,const void *inp
     if(lba>storage.disk.count || count>storage.disk.count-lba)return LK_BLOCK_INVALID;
     return storage.source.write(storage.source.context,storage.partition_first+lba,count,input);
 }
+int
+yukino_storage_capacity(lk_u64 *out)
+{
+	if (!out || !storage.initialized || storage.error || !storage.disk.count)
+		return ENXIO;
+	*out = storage.disk.count * storage.disk.size;
+	return 0;
+}
+
+int
+yukino_storage_raw_read(lk_u64 offset, void *data, lk_u32 length)
+{
+	lk_u64 total;
+	int error;
+
+	if (!data || !length || !storage.initialized || storage.error)
+		return LK_BLOCK_READ_ONLY;
+	total = storage.disk.count * storage.disk.size;
+	if (offset > total || length > total - offset)
+		return LK_BLOCK_INVALID;
+	lck_mtx_lock(&storage_lock);
+	error = lk_block_read_bytes(&storage.disk, offset, length, data,
+	    storage.scratch, sizeof(storage.scratch));
+	lck_mtx_unlock(&storage_lock);
+	return error;
+}
+
+int
+yukino_storage_raw_write(lk_u64 offset, const void *data, lk_u32 length)
+{
+	lk_u64 total;
+	int error;
+
+	if (!data || !length || !storage.initialized || storage.error ||
+	    !storage.disk.write)
+		return LK_BLOCK_READ_ONLY;
+	total = storage.disk.count * storage.disk.size;
+	if (offset > total || length > total - offset)
+		return LK_BLOCK_INVALID;
+	lck_mtx_lock(&storage_lock);
+	error = lk_block_write_bytes(&storage.disk, offset, length, data,
+	    storage.scratch, sizeof(storage.scratch));
+	lck_mtx_unlock(&storage_lock);
+	return error;
+}
+
 static int partition_flush(void *context)
 {
     (void)context;
@@ -201,6 +247,52 @@ static void report_gpt(const char *copy,const struct lk_gpt_check *c)
         c->table,c->entries,c->entry_size,c->crc_expected,c->crc_actual,
         c->entry_index,c->entry_first,c->entry_last);
 }
+static void report_ufs_features(void)
+{
+    const struct lk_ufs_device_info *i=&storage.ufs_info;
+    printf("YukinoXNU: UFS features ufs=0x%x ext=0x%x HPB=%u WB=%u qdepth=%u "
+           "hpb_ver=0x%x hpb_ctrl=0x%x wb_type=%u wb_preserve=%u wb_shared=%u "
+           "psa_max=0x%x psa_timeout=%u\n",
+        i->ufs_features,i->ext_features,!!(i->ext_features&(1U<<7)),
+        !!(i->ext_features&(1U<<8)),i->queue_depth,i->hpb_version,
+        i->hpb_control,i->wb_type,i->wb_preserve,i->wb_shared_alloc_units,
+        i->psa_max_data,i->psa_timeout);
+}
+
+static void ufs_selftest(void)
+{
+    uint32_t mode=0;
+    if(!PE_parse_boot_argn("yukino-ufs-selftest",&mode,sizeof(mode)) || !mode)return;
+    if(!storage.disk.read || !storage.disk.count)return;
+    unsigned char *original=storage.scratch;
+    unsigned char *pattern=storage.scratch+4096;
+    lk_u64 last=storage.disk.count-1;
+    int e0=storage.disk.read(NULL,0,1,original);
+    int el=storage.disk.read(NULL,last,1,pattern);
+    printf("YukinoXNU: UFS selftest read-only lba0=%d last_lba=%llu last_status=%d %s\n",
+        e0,(unsigned long long)last,el,(e0||el)?"FAIL":"PASS");
+    if(mode<2)return;
+    uint64_t lba=0;
+    if(!PE_parse_boot_argn("yukino-ufs-selftest-lba",&lba,sizeof(lba)) ||
+       lba>=storage.disk.count || !storage.disk.write) {
+        printf("YukinoXNU: UFS selftest write skipped: need yukino-ufs-selftest-lba and rw root\n");
+        return;
+    }
+    int e=storage.disk.read(NULL,lba,1,original);
+    if(e){printf("YukinoXNU: UFS selftest write FAIL: backup read=%d\n",e);return;}
+    for(unsigned i=0;i<4096;i++)pattern[i]=(unsigned char)(i*37U+0xa5U);
+    e=storage.disk.write(NULL,lba,1,pattern);
+    if(!e && storage.disk.flush)e=storage.disk.flush(NULL);
+    unsigned char check[4096];
+    if(!e)e=storage.disk.read(NULL,lba,1,check);
+    int same=!e && !memcmp(check,pattern,4096);
+    int restore=storage.disk.write(NULL,lba,1,original);
+    if(!restore && storage.disk.flush)restore=storage.disk.flush(NULL);
+    printf("YukinoXNU: UFS selftest write lba=%llu data=%s restore=%s %s\n",
+        (unsigned long long)lba,same?"PASS":"FAIL",restore?"FAIL":"PASS",
+        (!e&&same&&!restore)?"PASS":"FAIL");
+}
+
 static int scan_ufs(const struct lk_dma_io *io,unsigned *available)
 {
     char wanted[64]={0};
@@ -327,6 +419,10 @@ static int initialize_ufs(DTEntry node,const char *compatible,const uint64_t reg
                 storage.ufs_info.lun_count,storage.ufs_info.enabled_luns);
             unsigned available;
             error=scan_ufs(io,&available);
+            if(!error){
+                report_ufs_features();
+                ufs_selftest();
+            }
             if(!error || storage.ufs.ready)
                 return native_error(error);
         }

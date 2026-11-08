@@ -522,10 +522,15 @@ console_resume()
  * @param str The string of characters to print.
  * @param size The number of characters in `str` to print.
  */
+extern void pearl_usb_console_write(const char *, int) __attribute__((weak));
+
 void
 console_write(char *str, int size)
 {
 	assert(str != NULL);
+	if (pearl_usb_console_write) {
+		pearl_usb_console_write(str, size);
+	}
 
 	char *write_ptr = NULL;
 	int chunk_size = CPU_CONS_BUF_SIZE;

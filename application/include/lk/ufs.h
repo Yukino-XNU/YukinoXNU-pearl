@@ -64,7 +64,13 @@ int lk_ufs_device_init(struct lk_ufs_host *);
 /* COLD is the normal kernel-driver probe; INHERITED remains diagnostic only. */
 enum lk_ufs_probe_mode { LK_UFS_INHERITED=0, LK_UFS_RECOVER=1, LK_UFS_COLD=2 };
 
-struct lk_ufs_device_info { lk_u32 spec_version, manufacturer, lun_count, enabled_luns; };
+struct lk_ufs_device_info {
+    lk_u32 spec_version, manufacturer, lun_count, enabled_luns;
+    /* UFS device descriptor feature reporting (detection only). */
+    lk_u32 ufs_features, ext_features, queue_depth, ffu_timeout;
+    lk_u32 hpb_version, hpb_control, wb_preserve, wb_type, wb_shared_alloc_units;
+    lk_u32 psa_max_data, psa_timeout;
+};
 int lk_ufs_read_descriptor(struct lk_ufs_host *,unsigned,unsigned,unsigned char *,lk_u32 *);
 int lk_ufs_read_device_info(struct lk_ufs_host *,struct lk_ufs_device_info *);
 

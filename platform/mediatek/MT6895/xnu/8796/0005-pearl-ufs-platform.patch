@@ -14,7 +14,7 @@
  ufs_scsi.o_CFLAGS_ADD += -mgeneral-regs-only
  endif
 +
-+ifeq ($(CURRENT_MACHINE_CONFIG),VMAPPLE)
++ifeq ($(filter VMAPPLE PEARL,$(CURRENT_MACHINE_CONFIG)),$(CURRENT_MACHINE_CONFIG))
 +platform_ufs.o_CFLAGS_ADD += -mgeneral-regs-only
 +platform_xnu_storage.o_CFLAGS_ADD += -mgeneral-regs-only
 +endif

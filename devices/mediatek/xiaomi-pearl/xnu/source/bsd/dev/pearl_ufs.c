@@ -60,6 +60,7 @@ extern void pearl_sample_start(void);
 extern void pearl_keys_init(void);
 extern void pearl_touch_init(void);
 extern void pearl_usb_probe(void);
+extern void yukino_ui_wifi(const char *);
 extern int pearl_spmi_init(void);
 extern int pearl_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 
@@ -1514,6 +1515,8 @@ pearl_ufs_init(void)
 	    su.writable ? "read-write" : "read-only",
 	    (unsigned long long)su.dma_pa);
 	pearl_log_start();
+	yukino_ui_wifi("USB probe called");
+	pearl_usb_probe();
 	return 0;
 }
 

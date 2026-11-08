@@ -315,7 +315,18 @@ int lk_ufs_read_device_info(struct lk_ufs_host *h,struct lk_ufs_device_info *inf
     int error=lk_ufs_read_descriptor(h,0,0,data,&size);if(error)return error;
     if(size<0x1a || !data[6] || data[6]>8)return LK_BLOCK_UNSUPPORTED;
     *info=(struct lk_ufs_device_info){(lk_u32)data[16]<<8|data[17],
-        (lk_u32)data[24]<<8|data[25],data[6],0};
+        (lk_u32)data[24]<<8|data[25],data[6],0,0,0,0,0,0,0,0,0,0,0,0};
+    if(size>0x1f)info->ufs_features=data[0x1f];
+    if(size>0x21)info->queue_depth=data[0x21];
+    if(size>0x20)info->ffu_timeout=data[0x20];
+    if(size>0x42)info->hpb_control=data[0x42];
+    if(size>0x41)info->hpb_version=(lk_u32)data[0x40]<<8|data[0x41];
+    if(size>=0x53)info->ext_features=lk_read_be32(data+0x4f);
+    if(size>0x53)info->wb_preserve=data[0x53];
+    if(size>0x54)info->wb_type=data[0x54];
+    if(size>=0x59)info->wb_shared_alloc_units=lk_read_be32(data+0x55);
+    if(size>=0x29)info->psa_max_data=lk_read_be32(data+0x25);
+    if(size>0x29)info->psa_timeout=data[0x29];
     for(unsigned lun=0;lun<8;++lun){
         size=sizeof(data);error=lk_ufs_read_descriptor(h,2,lun,data,&size);
         if(error==LK_BLOCK_UNSUPPORTED && h->ready && (h->query_status==0xfc || h->query_status==0xfd))continue;

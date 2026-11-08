@@ -801,9 +801,11 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	if (!strcmp(rdBootVar,"yukino0")) {
 		extern int yukino_storage_rootdev(dev_t *);
+		extern void pearl_usb_probe(void);
 		OSSafeReleaseNULL(matching);
 		int error=yukino_storage_rootdev(root);
 		if (error) panic("YukinoXNU: block root unavailable: %d",error);
+		pearl_usb_probe();
 		strlcpy(rootName,"yukino0",rootNameSize);
 		IOLog("BSD root: %s, major %d, minor %d\n",rootName,major(*root),minor(*root));
 		*oflags=0;

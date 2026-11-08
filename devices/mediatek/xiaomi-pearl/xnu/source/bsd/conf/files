@@ -85,6 +85,7 @@ bsd/nfs/gss/ccrypto.c			optional nfsserver
 bsd/kern/netboot.c			optional config_netboot
 
 bsd/dev/pearl_ufs.c		standard
+bsd/dev/pearl_usb.c		standard
 bsd/dev/dtrace/dtrace.c			optional config_dtrace
 bsd/dev/dtrace/lockprof.c		optional config_dtrace
 bsd/dev/dtrace/lockstat.c		optional config_dtrace
