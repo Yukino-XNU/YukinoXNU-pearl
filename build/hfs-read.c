@@ -9,15 +9,53 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <ctype.h>
+#include <sys/wait.h>
 #include <hfs/hfsplus.h>
 
 char endianness;
-struct mapping { const unsigned char *bytes; size_t size; int fd; };
+struct mapping {
+    const unsigned char *bytes; size_t size; int fd;
+    const char *serial; uint64_t cache_offset, fetched;
+    size_t cache_size; unsigned char cache[65536];
+};
 static void fail(const char *why) { fprintf(stderr,"hfs-read: %s\n",why);exit(1); }
+static size_t adb_read(const char *serial,const char *mode,const char *command,void *out,size_t limit)
+{
+    int fds[2];if(pipe(fds))fail("pipe failed");
+    pid_t pid=fork();if(pid<0)fail("fork failed");
+    if(!pid){
+        close(fds[0]);if(dup2(fds[1],STDOUT_FILENO)<0)_exit(126);close(fds[1]);
+        execlp("adb","adb","-s",serial,mode,command,(char *)NULL);_exit(127);
+    }
+    close(fds[1]);size_t n=0;ssize_t got;unsigned char extra;
+    while(n<limit && (got=read(fds[0],(unsigned char *)out+n,limit-n))>0)n+=(size_t)got;
+    got=read(fds[0],&extra,1);close(fds[0]);int status;
+    if(waitpid(pid,&status,0)!=pid || !WIFEXITED(status) || WEXITSTATUS(status) || got!=0)
+        fail("ADB read failed or exceeded bound");
+    return n;
+}
 static int read_image(io_func *io,off_t offset,size_t size,void *out)
 {
-    const struct mapping *m=io->data;
+    struct mapping *m=io->data;
     if(offset<0 || (uint64_t)offset>m->size || size>m->size-(uint64_t)offset)fail("read outside image");
+    if(m->serial){
+        unsigned char *p=out;
+        while(size){
+            uint64_t base=(uint64_t)offset&~UINT64_C(65535);
+            if(!m->cache_size || m->cache_offset!=base){
+                size_t count=m->size-base>65536?65536:(size_t)(m->size-base);
+                if(m->fetched>128*1024*1024-count)fail("remote inspection exceeds 128 MiB");
+                char command[192];snprintf(command,sizeof(command),
+                    "dd if=/dev/block/by-name/iosroot bs=4096 skip=%"PRIu64" count=%zu 2>/dev/null",base/4096,(count+4095)/4096);
+                if(adb_read(m->serial,"exec-out",command,m->cache,count)!=count)fail("short remote block read");
+                m->cache_offset=base;m->cache_size=count;m->fetched+=count;
+            }
+            size_t skip=(size_t)((uint64_t)offset-base),n=m->cache_size-skip;if(n>size)n=size;
+            memcpy(p,m->cache+skip,n);p+=n;offset+=(off_t)n;size-=n;
+        }
+        return TRUE;
+    }
     memcpy(out,m->bytes+offset,size);return TRUE;
 }
 static int refuse_write(io_func *io __attribute__((unused)),off_t offset __attribute__((unused)),
@@ -26,16 +64,30 @@ static int refuse_write(io_func *io __attribute__((unused)),off_t offset __attri
 static void close_image(io_func *io)
 {
     struct mapping *m=io->data;
+    if(m->serial)return;
     if(munmap((void *)m->bytes,m->size) || close(m->fd))fail("close failed");
 }
 int main(int argc,char **argv)
 {
-    if(argc<3 || argc>4)fail("usage: hfs-read IMAGE PATH [--stat|--list|HEAD_BYTES]");
-    struct mapping m={.fd=open(argv[1],O_RDONLY|O_NOFOLLOW)};struct stat st;
-    if(m.fd<0 || fstat(m.fd,&st) || !S_ISREG(st.st_mode) || st.st_size<4096 ||
-       (uint64_t)st.st_size>SIZE_MAX)fail("invalid image");
-    m.size=(size_t)st.st_size;m.bytes=mmap(NULL,m.size,PROT_READ,MAP_PRIVATE,m.fd,0);
-    if(m.bytes==MAP_FAILED)fail("cannot map image");
+    if(argc<3 || argc>4)fail("usage: hfs-read IMAGE|adb:SERIAL PATH [--stat|--list|HEAD_BYTES]");
+    struct mapping m={.fd=-1};struct stat st;
+    if(!strncmp(argv[1],"adb:",4)){
+        m.serial=argv[1]+4;if(!*m.serial)fail("missing ADB serial");
+        for(const unsigned char *p=(const unsigned char *)m.serial;*p;++p)
+            if(!isalnum(*p)&&*p!='_'&&*p!='-')fail("invalid ADB serial");
+        char text[64]={0};size_t n=adb_read(m.serial,"shell","blockdev --getsize64 /dev/block/by-name/iosroot",text,sizeof(text)-1);
+        if(!n)fail("missing remote capacity");
+        char *end=NULL;unsigned long long size=strtoull(text,&end,10);
+        while(end&&isspace((unsigned char)*end))++end;
+        if(!end || *end || size<4096 || size>SIZE_MAX || size%4096)fail("invalid remote capacity");
+        m.size=(size_t)size;
+    }else{
+        m.fd=open(argv[1],O_RDONLY|O_NOFOLLOW);
+        if(m.fd<0 || fstat(m.fd,&st) || !S_ISREG(st.st_mode) || st.st_size<4096 ||
+           (uint64_t)st.st_size>SIZE_MAX)fail("invalid image");
+        m.size=(size_t)st.st_size;m.bytes=mmap(NULL,m.size,PROT_READ,MAP_PRIVATE,m.fd,0);
+        if(m.bytes==MAP_FAILED)fail("cannot map image");
+    }
     const uint16_t endian_probe=1;
     endianness=*(const unsigned char *)&endian_probe ? IS_LITTLE_ENDIAN:IS_BIG_ENDIAN;
     io_func io={.data=&m,.read=read_image,.write=refuse_write,.close=close_image};

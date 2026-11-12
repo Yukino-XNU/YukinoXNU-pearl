@@ -134,6 +134,11 @@ def hid_patches():
     return sorted((ROOT / "platform/common/iohid/1915.140.3").glob("*.patch"))
 
 
+def board_overlay_sources():
+    overlay = selected_device().parent / "xnu/source"
+    return sorted(path for path in overlay.rglob("*") if path.is_file())
+
+
 def build_fingerprint():
     files = [Path(__file__), MANIFEST, ROOT / "xnu/source.json", selected_device(),
              ROOT / "build/xnu.mk", ROOT / "build/config.mk", ROOT / "build/config.py",
@@ -146,6 +151,7 @@ def build_fingerprint():
     files += hfs_patches()
     files += hid_patches()
     files += bootstrap_sources()
+    files += board_overlay_sources()
     value = hashlib.sha256()
     for path in files:
         value.update(str(path.relative_to(ROOT)).encode() + b"\0")
@@ -297,10 +303,16 @@ def prepare_source():
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists() or target.read_bytes() != path.read_bytes():
                 shutil.copy2(path, target)
-    # Historical patches contain registration entries for the first port.
-    # Retain only the selected native modules; additional adapters register from
-    # their configuration, without editing common patches or this builder.
-    selected = {str(path.relative_to(source)) for path in targets}
+    # Register only after the final device overlay, which can replace files.arm64.
+    for executable in (ROOT / "build/linux").glob("*.py"):
+        executable.chmod(0o755)
+    return source
+
+
+def register_bootstrap_sources(source):
+    """Apply native registration after device overlays replace registry files."""
+    selected = {str(stage_target(path)) for path in bootstrap_sources()
+                if path.suffix in (".c", ".S", ".cpp")}
     registered = set()
     for registry in ("libkern/conf/files", "iokit/conf/files.arm64"):
         path = source / registry
@@ -319,9 +331,6 @@ def prepare_source():
         for name in sorted(selected - registered):
             if name.startswith("libkern/yukino/"):
                 output.write(name + " optional iokitcpp\n")
-    for executable in (ROOT / "build/linux").glob("*.py"):
-        executable.chmod(0o755)
-    return source
 
 
 def stage_pthread(source, manifest):
@@ -402,6 +411,7 @@ def apply_source_overlay(source, device_config=None):
             target = source / path.relative_to(overlay)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
+    register_bootstrap_sources(source)
 
 
 def stage_sdk(manifest):
@@ -561,6 +571,7 @@ def finish(kernel, manifest, fingerprint):
                "manifest_sha256": digest(MANIFEST),
                "build_fingerprint": fingerprint,
                "bootstrap_sources": {str(path.relative_to(ROOT)): digest(path) for path in bootstrap_sources()},
+               "device_overlay_sources": {str(path.relative_to(ROOT)): digest(path) for path in board_overlay_sources()},
                "device_config": str(selected_device().relative_to(ROOT)),
                "patches": {str(path.relative_to(ROOT)): digest(path) for path in patches},
                "provider_patches": {str(path.relative_to(ROOT)): digest(path)

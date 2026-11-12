@@ -60,6 +60,7 @@ XNU_COMMON_SOURCES := \
     application/xnu/kernel_framebuffer.cpp \
     application/include/lk/xnu_surface.h \
     application/include/lk/xnu_frame_refs.h \
+    application/include/lk/xnu_viewport.h \
     application/include/lk/fb_blit.h \
     application/include/lk/xnu_surface_use.h \
     application/include/lk/xnu_swap.h \
@@ -87,6 +88,12 @@ XNU_COMMON_SOURCES := \
     application/gic/group1.c \
     application/xnu/kernel_irq.c \
     application/include/lk/xnu_irq.h \
+    application/include/lk/arm64_el2.h \
+    application/include/lk/pearl_csf.h \
+    application/include/lk/pearl_compute.h \
+    application/include/lk/pearl_clear.h \
+    application/include/lk/pearl_native.h \
+    application/include/lk/mali_uapi.h \
     application/include/lk/gic.h \
     application/include/lk/memory_map.h \
     application/include/lk/entropy.h \
