@@ -17,6 +17,7 @@ class AppleSmartBattery:public IOPMPowerSource {
     IOTimerEventSource *timer;
     unsigned errors;
     unsigned lastStatus,diagnosticPolls;
+    bool hardwareOnline;
     static bool testRequested(void) {
         int enabled=0;DTEntry node;const void *value;unsigned length;
         return PE_parse_boot_argn("yukino-battery-selftest",&enabled,sizeof(enabled)) && enabled==1 &&
@@ -59,11 +60,16 @@ class AppleSmartBattery:public IOPMPowerSource {
     }
     bool refresh(void) {
         struct lk_battery_sample s;
-        if(yukino_power_sample(&s)){
-            boolean("YukinoDataValid",false);setIsCharging(false);
+        if(!hardwareOnline && !yukino_power_open()){
+            hardwareOnline=true;
+            setProperty("YukinoBatteryBackend","measured gauge / MT6375 status");
+            IOLog("YukinoXNU: battery recovered from startup fallback; measured data active\n");
+        }
+        if(!hardwareOnline || yukino_power_sample(&s)){
+            boolean("YukinoDataValid",false);setIsCharging(false);setExternalConnected(false);
             setExternalChargeCapable(false);
-            yukino_ui_power("POWER sample unavailable; charge stop requested","");
-            if(errors++<4)IOLog("YukinoXNU: battery sample failed; charge stop requested\n");
+            yukino_ui_power("POWER sample unavailable","");
+            if(errors++<4)IOLog("YukinoXNU: battery sample unavailable; retry scheduled\n");
             updateStatus();return false;
         }
         errors=0;boolean("YukinoDataValid",true);
@@ -106,17 +112,18 @@ public:
          * IOPMPowerSource::init(void) initializes its private property store
          * and setter keys; inheriting IOService's dictionary overload skips it. */
         if(!IOPMPowerSource::init())return false;
+        loop=nullptr;timer=nullptr;errors=lastStatus=diagnosticPolls=0;hardwareOnline=false;
         if(dictionary && !getPropertyTable()->merge(dictionary))return false;
         return initialized();
     }
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         if(!initialized()){IOLog("YukinoXNU: refusing uninitialized battery service\n");return false;}
         if(testRequested()){testInitialization();return false;}
-        if(yukino_power_open()!=0){
+        hardwareOnline=yukino_power_open()==0;
+        if(!hardwareOnline){
             int fallback=0;
             if(!PE_parse_boot_argn("yukino-battery-fallback",&fallback,sizeof(fallback)) ||
                fallback!=1)return false;
-            if(!IOPMPowerSource::start(provider))return false;
             /* Keep iOS clients alive when this port cannot yet read the gauge.
              * This is explicitly not a measured source: it is never marked
              * charging and all capacity/voltage values are conservative. */
@@ -125,20 +132,18 @@ public:
             setAtWarnLevel(false);setAtCriticalLevel(false);
             setCurrentCapacity(50);setMaxCapacity(100);setTimeRemaining(-1);
             setAmperage(0);setVoltage(3800);setCycleCount(0);
-            setName("AppleSmartBattery");
             setProperty("YukinoBatteryBackend","fallback: no I2C power sample");
             setProperty("YukinoDataValid",kOSBooleanFalse);
-            updateStatus();registerService();
-            IOLog("YukinoXNU: battery hardware unavailable; fallback power source registered\n");
-            return true;
+            IOLog("YukinoXNU: battery hardware unavailable; fallback with2s hardware retry\n");
         }
         if(!IOPMPowerSource::start(provider))return false;
         loop=IOWorkLoop::workLoop();if(!loop)return false;
         timer=IOTimerEventSource::timerEventSource(this,&AppleSmartBattery::fired);
-        if(!timer || loop->addEventSource(timer)!=kIOReturnSuccess || !refresh())return false;
-        setName("AppleSmartBattery");setProperty("YukinoBatteryBackend","BQ28Z610 / MT6375");
+        if(!timer || loop->addEventSource(timer)!=kIOReturnSuccess)return false;
+        if(hardwareOnline)setProperty("YukinoBatteryBackend","measured gauge / MT6375 status");
+        (void)refresh();setName("AppleSmartBattery");
         timer->setTimeoutMS(2000);registerService();
-        IOLog("YukinoXNU: BQ28Z610 battery and MT6375 ordinary charging ready\n");return true;
+        IOLog("YukinoXNU: battery service with measured charger observation and2s polling registered\n");return true;
     }
     void free(void) APPLE_KEXT_OVERRIDE {
         if(timer){timer->cancelTimeout();if(loop)loop->removeEventSource(timer);timer->release();}

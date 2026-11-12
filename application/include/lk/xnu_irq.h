@@ -7,3 +7,6 @@ void yukino_gic_selftest(void);
 void yukino_send_self_ipi(void);
 
 void yukino_send_ipi(unsigned long long affinity);
+/* Mask one exclusively owned SPI for a polling driver. Return0 only after
+ * distributor RWP and enable readback confirm masking. No routing changes. */
+int yukino_gic_mask_spi(unsigned);

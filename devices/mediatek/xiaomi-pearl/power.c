@@ -8,7 +8,8 @@
  * The controllers and their pins were already brought up by the stock
  * bootloader for the charging animation and the power-on battery check.  LK
  * therefore exports only the inherited controller windows; the XNU adapter
- * must not reset or re-clock a live bus.
+ * must not reset or change the timing of a live bus. The I2C7 main gate is
+ * explicitly described; retained timing registers do not prove clock enable.
  */
 #include <lk/xnu.h>
 #include <lk/adt.h>
@@ -86,12 +87,13 @@ int lk_device_xnu_power(struct lk_adt_writer *w,
         return 0;
 
     /* Six little-endian cells per bus: controller, clock-gate bank, gate bit,
-     * SCL, SDA and pinmux function.  The inherited clocks and gates are kept;
-     * the pinmux values are the captured MT6895 I2C5/I2C7 functions and are
+     * SCL, SDA and pinmux function. I2C7 uses its documented IMPS bit4 gate;
+     * the charger keeps its inherited clock. No clock divider is changed.
+     * The pinmux values are the captured MT6895 I2C5/I2C7 functions and are
      * applied idempotently by the kernel adapter. */
     const lk_u32 resources[] = {
         0x11280000, 0, 0, 33, 34, 1,
-        0x11d04000, 0, 0, 29, 30, 1,
+        0x11d04000, 0x11d07000, 4, 29, 30, 1,
     };
     return lk_adt_begin(w, "yukino-power") ||
         lk_adt_string(w, "compatible", "xiaomi,pearl-power") ||

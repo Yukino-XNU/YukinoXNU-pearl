@@ -3,6 +3,36 @@
  * the current SP and LR survive a call into the retained LK screen capsule. */
 #include <lk/xnu_trace.h>
 
+/* Establish fatal diagnostics before the first C prologue. C code may reuse
+ * the registers that the old cold/warm selector relied on. x16/x17 scratch. */
+.macro yukino_trace_fault_prepare
+    adrp x16, EXT(yukino_trace_fault_capsule)@page
+    add x16, x16, EXT(yukino_trace_fault_capsule)@pageoff
+    stp xzr, xzr, [x16]
+    mrs x17, mpidr_el1
+    MOV64 x16, 0xff00ffffff
+    and x17, x17, x16
+    adrp x16, EXT(yukino_trace_fault_capsule)@page
+    add x16, x16, EXT(yukino_trace_fault_capsule)@pageoff
+    str x17, [x16, #16]
+    add x16, x20, #LK_XNU_TRACE_OFFSET
+    ldr x17, [x16]
+    MOV64 x16, LK_XNU_TRACE_MAGIC
+    cmp x16, x17
+    b.ne 99f
+    add x16, x20, #LK_XNU_TRACE_OFFSET
+    ldr x17, [x16, #8]
+    adrp x16, EXT(yukino_trace_fault_capsule)@page
+    add x16, x16, EXT(yukino_trace_fault_capsule)@pageoff
+    str x17, [x16]
+    add x16, x20, #LK_XNU_TRACE_OFFSET
+    ldr x17, [x16, #16]
+    adrp x16, EXT(yukino_trace_fault_capsule)@page
+    add x16, x16, EXT(yukino_trace_fault_capsule)@pageoff
+    str x17, [x16, #8]
+99:
+.endmacro
+
 .macro yukino_trace_mark stage, mapped=0
     MOV64 x16, LK_XNU_TRACE_OFFSET
     add x16, x20, x16

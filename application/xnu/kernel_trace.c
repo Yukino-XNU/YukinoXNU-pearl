@@ -9,7 +9,8 @@
  * later const_boot_args copy contains only the public 736-byte structure. */
 static volatile lk_u64 *trace;
 /* The fatal assembly vector must not dereference boot_args or the bad stack. */
-volatile lk_u64 yukino_trace_fault_capsule[2];
+/* File-backed early DATA, independent of late zero-fill/BSS placement. */
+volatile lk_u64 yukino_trace_fault_capsule[3] = {0, 0, ~(lk_u64)0};
 extern const unsigned char yukino_trace_vectors[];
 static lk_u64 saved_vbar;
 static int fault_vectors_active;
@@ -76,6 +77,27 @@ void yukino_trace_fault_leave(void)
 #define YUKINO_PSTORE_LIMIT  0x40000U
 #define YUKINO_PSTORE_SIG    0x43474244U  /* "DBGC" */
 
+/* The identity alias is valid only during the single-CPU bootstrap. Install
+ * an I/O mapping before native console takeover, well before a secondary's
+ * broadcast TLB invalidation can retire a cached identity translation. */
+static volatile unsigned char *pstore_base =
+    (volatile unsigned char *)(lk_uptr)YUKINO_PSTORE_BASE;
+static unsigned pstore_busy;
+static unsigned pstore_runtime_prepared;
+static int trace_characters = 1;
+
+void yukino_pstore_init(void)
+{
+    extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
+    if (!YUKINO_PSTORE_BASE) return;
+    if (__atomic_exchange_n(&pstore_runtime_prepared, 1, __ATOMIC_ACQUIRE)) return;
+    /* A failed mapping disables this diagnostic sink. It must never restore
+     * a physical alias after the bootstrap translation has been retired. */
+    __atomic_store_n(&pstore_base, 0, __ATOMIC_RELEASE);
+    vm_offset_t mapped = ml_io_map_wcomb(YUKINO_PSTORE_BASE, YUKINO_PSTORE_LIMIT);
+    __atomic_store_n(&pstore_base, (volatile unsigned char *)mapped, __ATOMIC_RELEASE);
+}
+
 static int yukino_pstore_enabled(void)
 {
     return YUKINO_PSTORE_CONSOLE != 0;
@@ -93,36 +115,50 @@ static void yukino_dcache_clean(unsigned long addr, unsigned long len)
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
-static void yukino_pstore_stage(unsigned stage)
+/* Best effort and bounded, including recursive panic/IRQ logging. Shared by
+ * stage breadcrumbs and the IOCPU observer so their size updates cannot race.
+ * No allocation, scheduler calls or waiting for another CPU while appending. */
+void yukino_pstore_append(const char *text, unsigned length)
 {
     if (!yukino_pstore_enabled()) return;
-    volatile unsigned char *z = (volatile unsigned char *)(lk_uptr)YUKINO_PSTORE_BASE;
+    if (__atomic_exchange_n(&pstore_busy, 1, __ATOMIC_ACQUIRE)) return;
+    volatile unsigned char *z = __atomic_load_n(&pstore_base, __ATOMIC_ACQUIRE);
+    if (!z) goto out;
     volatile unsigned int  *sig   = (volatile unsigned int *)(z + 0);
     volatile unsigned int  *start = (volatile unsigned int *)(z + 4);
     /* LK report_last_pstore reads a 32-bit size at +8 and text at +12;
      * keep this layout in sync or the tail readback becomes garbage. */
     volatile unsigned int  *size  = (volatile unsigned int *)(z + 8);
-    static const char digits[] = "0123456789abcdef";
-
     if (*sig != YUKINO_PSTORE_SIG) {
         *start = 0;
         *size = 0;
         *sig = YUKINO_PSTORE_SIG;
     }
-    unsigned long n = *size;
-    if (n + 4 >= YUKINO_PSTORE_LIMIT - 16) return;
-    unsigned char *data = (unsigned char *)(z + 12 + n);
-    /* Independent counters at a fixed offset: they separate "the append ran"
-     * from "the size bookkeeping reached DRAM". */
-    *(volatile unsigned int *)(z + 0x200) += 1;
-    *(volatile unsigned int *)(z + 0x204) = stage;
-    data[0] = digits[(stage >> 4) & 15];
-    data[1] = digits[stage & 15];
-    data[2] = ' ';
-    data[3] = '\n';
+    unsigned n = *size;
+    if (n >= YUKINO_PSTORE_LIMIT - 13) goto out;
+    if (length > YUKINO_PSTORE_LIMIT - 13 - n)
+        length = YUKINO_PSTORE_LIMIT - 13 - n;
+    for (unsigned i = 0; i < length; ++i) z[12 + n + i] = (unsigned char)text[i];
+    z[12 + n + length] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    *size = (unsigned int)(n + 4);
-    yukino_dcache_clean((unsigned long)z, 12 + n + 4);
+    *size = n + length;
+    if ((lk_uptr)z == YUKINO_PSTORE_BASE) {
+        /* The runtime mapping is Normal-NC; only the cached early alias
+         * needs cache maintenance. Clean the header and new text only. */
+        yukino_dcache_clean((unsigned long)z + 12 + n, length + 1);
+        yukino_dcache_clean((unsigned long)z, 12);
+    } else {
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+out:
+    __atomic_store_n(&pstore_busy, 0, __ATOMIC_RELEASE);
+}
+
+static void yukino_pstore_stage(unsigned stage)
+{
+    static const char digits[] = "0123456789abcdef";
+    char text[4] = {digits[(stage >> 4) & 15], digits[stage & 15], ' ', '\n'};
+    yukino_pstore_append(text, sizeof(text));
 }
 
 extern volatile uint32_t yukino_cpu_stage[];
@@ -136,7 +172,7 @@ void yukino_trace_stage(unsigned stage)
         __asm__ volatile("dc cvac, %0" :: "r"((void *)&yukino_cpu_stage[target]) : "memory");
         __asm__ volatile("dsb sy" ::: "memory");
     }
-    yukino_pstore_stage(stage);
+    if (stage < 0x100) yukino_pstore_stage(stage);
     if (!trace || trace[0] != LK_XNU_TRACE_MAGIC || trace[3] != 1 || !trace[1]) return;
     void (*callback)(lk_u64, lk_u64, lk_u64, lk_u64) = (void *)(lk_uptr)trace[1];
     callback(stage, 0, 0, 0);
@@ -147,13 +183,24 @@ void yukino_trace_stage(unsigned stage)
 static void yukino_pstore_probe(void)
 {
     if (!yukino_pstore_enabled()) return;
+    /* The loader can place a larger image above the reserved ramoops zone.
+     * Bootstrap TTBR0 then need not include that physical identity alias.
+     * Check every page without touching it; runtime init will establish the
+     * owned I/O mapping later even when the early sink is unavailable. */
+    for (lk_u64 offset = 0; offset < YUKINO_PSTORE_LIMIT; offset += 16384) {
+        lk_u64 address = YUKINO_PSTORE_BASE + offset;
+        if (yukino_trace_translation(address, address, 256, 1)) {
+            __atomic_store_n(&pstore_base, 0, __ATOMIC_RELEASE);
+            return;
+        }
+    }
     volatile unsigned char *z = (volatile unsigned char *)(lk_uptr)YUKINO_PSTORE_BASE;
     static const char tag[] = "XNU-PROBE-PEARL\n";
     *(volatile unsigned int  *)(z + 0) = YUKINO_PSTORE_SIG;
     *(volatile unsigned int  *)(z + 4) = 0;
-    *(volatile unsigned long *)(z + 8) = sizeof(tag) - 1;
-    for (unsigned i = 0; i < sizeof(tag) - 1; ++i) z[16 + i] = (unsigned char)tag[i];
-    yukino_dcache_clean((unsigned long)z, 16 + sizeof(tag) - 1);
+    *(volatile unsigned int *)(z + 8) = 0;
+    yukino_dcache_clean((unsigned long)z, 12);
+    yukino_pstore_append(tag, sizeof(tag) - 1);
 }
 
 /* Post-teardown channel: the capsule lives in boot_args, which the kernel's
@@ -238,6 +285,10 @@ void yukino_trace_begin(const void *args)
         yukino_trace_fault_capsule[0] = trace[1];
         yukino_trace_fault_capsule[1] = trace[2];
     }
+    /* common_start has installed the normal thread-aware XNU vectors, but
+     * no current thread exists yet. Keep fatal diagnostics stack independent
+     * during early C initialization, restoring those vectors at takeover. */
+    yukino_trace_fault_enter();
     /* boot_args->Video is the authoritative panel description at this point;
      * PE_state.video is only filled later by PE_init_platform(). */
     {
@@ -260,6 +311,8 @@ void yukino_trace_dot(void)
 
 void yukino_trace_disable(void)
 {
+    yukino_pstore_init();
+    trace_characters = 0;
     yukino_trace_stage(0x19);
     yukino_trace_fault_leave();
     yukino_trace_fault_capsule[0] = 0;
@@ -286,5 +339,5 @@ void yukino_trace_disable(void)
 
 void yukino_trace_putc(char ch)
 {
-    if (trace) yukino_trace_stage(0x100U | (unsigned char)ch);
+    if (trace && trace_characters) yukino_trace_stage(0x100U | (unsigned char)ch);
 }

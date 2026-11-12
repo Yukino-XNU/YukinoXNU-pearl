@@ -40,4 +40,11 @@ libkern/yukino/read.c optional iokitcpp
 libkern/yukino/platform_ufs.c optional iokitcpp
 libkern/yukino/platform_xnu_storage.c optional iokitcpp
 libkern/yukino/xnu_touch.c optional iokitcpp
+libkern/yukino/xnu_wifi.cpp optional iokitcpp
+libkern/yukino/xnu_gpu.c optional iokitcpp
+libkern/yukino/xnu_gpueb.c optional iokitcpp
+libkern/yukino/xnu_csf.c optional iokitcpp
+libkern/yukino/xnu_wifi_power.c optional iokitcpp
+libkern/yukino/pearl_csf.c optional iokitcpp
+libkern/yukino/pearl_native.cpp optional iokitcpp
 

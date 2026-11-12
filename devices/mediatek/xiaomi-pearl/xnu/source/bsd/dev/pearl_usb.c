@@ -1139,21 +1139,28 @@ usb_tx_queue(const uint8_t *data, unsigned len)
 	return 1;
 }
 
-static void
-usb_log_raw_sync(void)
+/* Serialize periodic logging and explicit diagnostic checkpoints. A Wi-Fi
+ * checkpoint writes the raw console ring only, without waiting for the
+ * /var/log vnode or a USB connection. No caller holds a VFS/hardware lock. */
+static LCK_GRP_DECLARE(usb_raw_log_group, "pearl-raw-log");
+static LCK_MTX_DECLARE(usb_raw_log_lock, &usb_raw_log_group);
+int pearl_usb_log_checkpoint(void);
+int pearl_usb_log_checkpoint_line(const char *);
+static int
+usb_log_raw_sync_locked(void)
 {
 	char chunk[4096];
 	unsigned char header[4096];
 	uint64_t capacity = 0;
 	uint64_t base;
 	uint64_t committed;
-	uint64_t pos;
+	uint64_t pos, write_start;
 	struct usb_raw_log_header h;
 
 	committed = __atomic_load_n(&usb_console_committed, __ATOMIC_ACQUIRE);
 	if (yukino_storage_capacity(&capacity) ||
 	    capacity < USB_RAW_LOG_AREA)
-		return;
+		return -1;
 	base = capacity - USB_RAW_LOG_AREA;
 	if (!usb.raw_header_loaded) {
 		bzero(&h, sizeof(h));
@@ -1167,11 +1174,12 @@ usb_log_raw_sync(void)
 		usb.raw_header_loaded = 1;
 	}
 	if (usb.raw_valid && usb.raw_committed == committed)
-		return;
+		return 0;
 
 	/* Consume only the current boot's console ring, appending into the
 	 * persistent 200 MiB circular area.  If the memory ring wrapped, keep
 	 * the last ring-sized portion. */
+	write_start = usb.raw_write_pos;
 	pos = usb.raw_committed;
 	if (pos > committed)
 		pos = 0;
@@ -1186,12 +1194,13 @@ usb_log_raw_sync(void)
 			n = USB_RAW_TEXT_SIZE - off;
 		for (uint32_t i = 0; i < n; ++i)
 			chunk[i] = usb_console_ring[(pos + i) % USB_CONSOLE_RING_SIZE];
-		if (yukino_storage_raw_write(base + 0x1000 + off, chunk, n))
-			return;
+		if (yukino_storage_raw_write(base + 0x1000 + off, chunk, n)) {
+			usb.raw_write_pos = write_start;
+			return -1;
+		}
 		usb.raw_write_pos += n;
 		pos += n;
 	}
-	usb.raw_committed = committed;
 
 	bzero(&h, sizeof(h));
 	memcpy(h.magic, USB_RAW_LOG_MAGIC, 8);
@@ -1201,9 +1210,41 @@ usb_log_raw_sync(void)
 	h.write_pos = usb.raw_write_pos % USB_RAW_TEXT_SIZE;
 	bzero(header, sizeof(header));
 	memcpy(header, &h, sizeof(h));
-	if (yukino_storage_raw_write(base, header, sizeof(header)) == 0)
-		usb.raw_valid = 1;
+	if (yukino_storage_raw_write(base, header, sizeof(header)) != 0) {
+		usb.raw_write_pos = write_start;
+		return -1;
+	}
+	usb.raw_committed = committed;
+	usb.raw_valid = 1;
+	return 0;
 }
+int
+pearl_usb_log_checkpoint(void)
+{
+    int result;
+    lck_mtx_lock(&usb_raw_log_lock);
+    result = usb_log_raw_sync_locked();
+    lck_mtx_unlock(&usb_raw_log_lock);
+    return result;
+}
+
+int
+pearl_usb_log_checkpoint_line(const char *line)
+{
+    unsigned n=0;
+    if(!line)return -1;
+    while(n<256 && line[n])++n;
+    if(!n || n==256)return -1;
+    pearl_usb_console_write(line,(int)n);
+    return pearl_usb_log_checkpoint();
+}
+
+static void
+usb_log_raw_sync(void)
+{
+    (void)pearl_usb_log_checkpoint();
+}
+
 static void
 usb_log_file_open(void)
 {

@@ -51,6 +51,7 @@ SOFTWARE.
 extern "C" {
 #include <lk/xnu_console.h>
 #include <lk/xnu_touch.h>
+#include <lk/xnu_viewport.h>
 #include <lk/xnu_buttons.h>
 #include <lk/buttons.h>
 #include <pexpert/device_tree.h>
@@ -412,6 +413,7 @@ private:
 	bool fFirstFrame;
     bool fQemuTest;
 	lk_u32 fSent;
+    lk_u32 fCanvasW, fCanvasH;
 	IOFixed fX[YUKINO_TOUCH_FINGERS];
 	IOFixed fY[YUKINO_TOUCH_FINGERS];
 };
@@ -518,10 +520,16 @@ YukinoHIDTouch::start(IOService *provider)
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
 	struct lk_framebuffer fb;
 	DTEntry display;const void *value;unsigned size;uint32_t dpi=0;
-	if(!yukino_console_framebuffer(&fb) &&
-	   SecureDTLookupEntry(NULL,"/arm-io/disp0",&display)==kSuccess &&
-	   SecureDTGetProperty(display,"display-dpi",&value,&size)==kSuccess && size==4){
-		memcpy(&dpi,value,4);
+	if(!yukino_console_framebuffer(&fb)){
+        fCanvasW=fb.width;fCanvasH=fb.height;
+        if(SecureDTLookupEntry(NULL,"/arm-io/disp0",&display)==kSuccess){
+            if(SecureDTGetProperty(display,"canvas-width",&value,&size)==kSuccess && size==4)
+                memcpy(&fCanvasW,value,4);
+            if(SecureDTGetProperty(display,"canvas-height",&value,&size)==kSuccess && size==4)
+                memcpy(&fCanvasH,value,4);
+            if(SecureDTGetProperty(display,"display-dpi",&value,&size)==kSuccess && size==4)
+                memcpy(&dpi,value,4);
+        }
 		if(dpi && dpi<=1000){
 			/* Convert actual pixels/PPI to millimetres in 16.16 fixed point. */
 			setProperty("SurfaceWidth",(unsigned long long)((uint64_t)fb.width*254*65536/(dpi*10)),32);
@@ -613,12 +621,14 @@ void YukinoHIDTouch::touch(int finger,bool down,int x,int y)
 {
     struct lk_framebuffer fb;
     if(finger<0 || finger>=10 || yukino_console_framebuffer(&fb) || fb.width>65535 || fb.height>65535)return;
+    struct lk_xnu_viewport viewport;
+    if(lk_xnu_viewport_fill(fb.width,fb.height,fCanvasW?fCanvasW:fb.width,fCanvasH?fCanvasH:fb.height,&viewport))return;
     struct lk_touch_frame report={0};
     IOLockLock(fLock);
     for(unsigned i=0;i<10;++i){
         if(fDown[i])report.mask|=1U<<i;
-        report.x[i]=(lk_u16)(((uint64_t)fX[i]*fb.width)>>16);
-        report.y[i]=(lk_u16)(((uint64_t)fY[i]*fb.height)>>16);
+        report.x[i]=(lk_u16)lk_xnu_viewport_pixel(fX[i],fb.width,viewport.x,viewport.width);
+        report.y[i]=(lk_u16)lk_xnu_viewport_pixel(fY[i],fb.height,viewport.y,viewport.height);
     }
     IOLockUnlock(fLock);
     if(down)report.mask|=1U<<finger;else report.mask&=~(1U<<finger);
@@ -641,14 +651,16 @@ void YukinoHIDTouch::frame(const struct lk_touch_frame &report,UInt32 max_x,UInt
         if(reject_fb<4)IOLog("YukinoXNU HID: frame rejected framebuffer\n");
         reject_fb++;return;
     }
+    struct lk_xnu_viewport viewport;
+    if(lk_xnu_viewport_fill(fb.width,fb.height,fCanvasW?fCanvasW:fb.width,fCanvasH?fCanvasH:fb.height,&viewport))return;
     IOFixed nx[10],ny[10];bool edge[10],changed=false;
     IOLockLock(fLock);
     for(unsigned i=0;i<10;++i){
         bool down=(report.mask&(1U<<i))!=0;
         unsigned x=report.x[i]>=max_x ? max_x-1:report.x[i];
         unsigned y=report.y[i]>=max_y ? max_y-1:report.y[i];
-        nx[i]=down ? (IOFixed)(((uint64_t)x<<16)/max_x):fX[i];
-        ny[i]=down ? (IOFixed)(((uint64_t)y<<16)/max_y):fY[i];
+        nx[i]=down ? (IOFixed)lk_xnu_viewport_axis(x,max_x,fb.width,viewport.x,viewport.width):fX[i];
+        ny[i]=down ? (IOFixed)lk_xnu_viewport_axis(y,max_y,fb.height,viewport.y,viewport.height):fY[i];
         edge[i]=fEdge[i];
         if(!fDown[i] && down){
             edge[i]=x<(uint64_t)48*max_x/fb.width || x>=(uint64_t)(fb.width-48)*max_x/fb.width ||

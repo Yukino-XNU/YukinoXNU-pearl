@@ -1,11 +1,11 @@
 #include <lk/power.h>
 #include <assert.h>
 #include <string.h>
-struct model {unsigned gauge[256];unsigned char charger[256],tcpc[256];unsigned writes,kicks;int fail,clamp;};
+struct model {unsigned gauge[256];unsigned char charger[256],tcpc[256];unsigned writes,kicks,fail_gauge_reg;int fail,clamp;};
 static int xfer(void *ctx,unsigned address,const unsigned char *tx,unsigned nt,unsigned char *rx,unsigned nr)
 {
     struct model *m=ctx;assert(tx && nt && nt<=2);if(m->fail)return -1;
-    if(address==0x55){assert(nt==1 && nr==2);unsigned v=m->gauge[tx[0]];rx[0]=(unsigned char)v;rx[1]=(unsigned char)(v>>8);return 0;}
+    if(address==0x55){assert(nt==1 && nr==2);if(m->fail_gauge_reg==tx[0]+1U)return -1;unsigned v=m->gauge[tx[0]];rx[0]=(unsigned char)v;rx[1]=(unsigned char)(v>>8);return 0;}
     if(address==0x4e){assert(nt==1 && nr && nr<=4);memcpy(rx,m->tcpc+tx[0],nr);return 0;}
     assert(address==0x34);if(nt==1){assert(nr==1);rx[0]=m->charger[tx[0]];return 0;}
     assert(!nr);unsigned r=tx[0];
@@ -111,16 +111,46 @@ static void board_current_limits(void)
     struct lk_charge_limits bad=limits;bad.input_ma=4000;writes=m.writes;
     assert(lk_mt6375_poll_limits(&b,0x34,&s,1,&bad) && m.writes==writes);
 }
-struct controller {lk_u16 reg[1024];unsigned char fifo[16];unsigned count,read,started,bytes_written;lk_u64 time;int nack,hang;};
+static void measured_status(void)
+{
+    struct model m=normal();struct lk_power_bus b={&m,xfer};struct lk_battery_sample s;
+    struct lk_gauge_status diag;
+    assert(!lk_bq28z610_sample_status(&b,0x55,&s,&diag)&&diag.completed==10&&!diag.invalid_fields);
+    struct lk_battery_sample before=s;
+    unsigned regs[]={0x2c,6,8,0xc,0x14,0xa,0x10,0x12,0x3c,0x2a};
+    for(unsigned i=0;i<10;++i){m.fail_gauge_reg=regs[i]+1;
+        assert(lk_bq28z610_sample_status(&b,0x55,&s,&diag)&&diag.completed==i&&diag.failed_register==regs[i]);
+        assert(!memcmp(&s,&before,sizeof(s)));}
+    m.fail_gauge_reg=0;m.gauge[0x2c]=101;
+    assert(lk_bq28z610_sample_status(&b,0x55,&s,&diag)&&diag.invalid_fields==1&&diag.failed_register==0xff);
+    m=normal();m.charger[0x20]=1;m.charger[0x22]=38;m.charger[0x26]=30;
+    assert(!lk_bq28z610_sample(&b,0x55,&s));
+    for(unsigned state=0;state<16;++state){m.charger[0x34]=state;
+        assert(!lk_mt6375_observe(&b,0x34,&s));
+        assert(s.external&&s.charging==(state>=2&&state<=6)&&s.charger_enabled);
+        assert(s.input_limit_ma==1000&&s.charge_limit_ma==1500&&!m.writes&&!m.kicks);}
+    m.charger[0x34]=7;s.full=1;assert(!lk_mt6375_observe(&b,0x34,&s)&&s.external&&s.full&&!s.charging);
+    m.charger[0xe0]=0;assert(!lk_mt6375_observe(&b,0x34,&s)&&!s.external&&!s.charging);
+    m.charger[0xe0]=1;m.charger[0x20]=5;m.charger[0x34]=4;
+    assert(!lk_mt6375_observe(&b,0x34,&s)&&!s.charging&&(s.charge_inhibit&LK_CHARGE_OTG));
+    before=s;m.fail=1;assert(lk_mt6375_observe(&b,0x34,&s)&&!memcmp(&s,&before,sizeof(s)));
+    assert(!m.writes&&!m.kicks);
+}
+struct controller {lk_u16 reg[1024];unsigned char fifo[16];unsigned count,read,started,bytes_written;lk_u64 time,delay_until;int nack,hang,mask_gates_status,reject_mask;};
 static lk_u16 rd(void *ctx,unsigned off)
 {
-    struct controller *c=ctx;assert(off!=0);if(off==0xc && c->started)return c->hang ? 0:c->nack ? 2:1;
+    struct controller *c=ctx;assert(off!=0);if(off==0xc && c->started){
+        if(c->hang || c->time<c->delay_until || (c->mask_gates_status && !(c->reg[8/2]&1)))return 0;
+        return c->nack ? 2:1;
+    }
     if(off==0xf4)return (lk_u16)(c->count-c->read);
     return c->reg[off/2];
 }
 static void wr(void *ctx,unsigned off,lk_u16 value)
 {
-    struct controller *c=ctx;assert(off!=0);if(off==0xc){c->started=0;return;}c->reg[off/2]=value;
+    struct controller *c=ctx;assert(off!=0);if(off==0xc){c->started=0;return;}
+    if(off==8 && c->reject_mask && value==0x0f)return;
+    c->reg[off/2]=value;
     if(off==0x24){c->started=1;c->count=2;c->read=0;c->fifo[0]=0x34;c->fifo[1]=0x12;}
 }
 static lk_u64 ticks(void *ctx){return ++((struct controller *)ctx)->time;}
@@ -143,5 +173,20 @@ static void controller(void)
     c.reg[0x24/2]=0;c.nack=0;c.hang=1;assert(lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2));
     assert(b.failed && b.stage==3);unsigned started=c.started;
     assert(lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2));assert(c.started==started);
+    /* Reproduce xaga69: data FIFO already has two bytes while a disabled
+     * event mask hides completion. Do not accept FIFO length as success. */
+    memset(&c,0,sizeof(c));c.reg[0x20/2]=0x20;c.reg[8/2]=0x55;c.mask_gates_status=1;b.failed=0;
+    assert(lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2)&&b.failed&&c.count==2&&c.read==0);
+    assert(c.reg[8/2]==0x55);
+    memset(&c,0,sizeof(c));c.reg[0x20/2]=0x20;c.reg[8/2]=0x55;c.mask_gates_status=1;
+    c.delay_until=35000;b.failed=0;b.poll_mask=0x0f;b.timeout_us=100000;
+    assert(!lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2)&&c.time>=35000&&c.reg[8/2]==0x55);
+    assert(data[0]==0x34&&data[1]==0x12&&!b.failed);
+    c.reg[0x24/2]=0;c.nack=1;c.delay_until=0;
+    assert(lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2)&&!b.failed&&c.reg[8/2]==0x55);
+    c.reg[0x24/2]=0;c.nack=0;c.hang=1;
+    assert(lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2)&&b.failed&&c.reg[8/2]==0x55);
+    memset(&c,0,sizeof(c));c.reg[0x20/2]=0x20;c.reg[8/2]=0x55;c.reject_mask=1;b.failed=0;
+    assert(lk_mtk_i2c_transfer(&b,0x55,&command,1,data,2)&&b.stage==7&&!c.started&&c.reg[8/2]==0x55);
 }
-int main(void){protocols();source_and_inhibits();board_current_limits();controller();return 0;}
+int main(void){protocols();source_and_inhibits();board_current_limits();measured_status();controller();return 0;}

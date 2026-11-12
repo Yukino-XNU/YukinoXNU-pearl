@@ -1,4 +1,5 @@
 #include <lk/xnu_console.h>
+#include <lk/pearl_display_probe.h>
 
 /* pearl inherits the scan-out buffer that LK already configured: the panel
  * keeps scanning it, so no OVL/RDMA/DSI programming is performed here. These
@@ -20,5 +21,6 @@ int yukino_display_activate(const struct lk_framebuffer *fb)
 
 int yukino_display_present(void)
 {
+    pearl_display_probe_present();
     return 0;
 }

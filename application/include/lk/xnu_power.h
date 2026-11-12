@@ -7,3 +7,4 @@ int yukino_power_sample(struct lk_battery_sample *);
 void yukino_ui_power(const char *,const char *);
 int yukino_i2c_open(unsigned slot,lk_u64 base,lk_u64 clock,unsigned gate,
     unsigned scl,unsigned sda,unsigned mode,struct lk_power_bus *);
+void yukino_i2c_diagnostic(const struct lk_power_bus *);

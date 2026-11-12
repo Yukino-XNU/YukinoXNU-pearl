@@ -39,6 +39,8 @@
 #include <arm64/exception_asm.h>
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 #include <lk/xnu_trace_asm.h>
+#include <lk/arm64_el2.h>
+#include <lk/arm64_user_cache.h>
 #endif
 
 #if __ARM_KERNEL_PROTECT__
@@ -47,42 +49,38 @@
 
 
 
-/* Debug-only physical stage word for the secondary entry. It survives
- * with the MMU off and is read by the boot CPU on timeout. */
+/* Secondary-only breadcrumbs. x28 is the record PA derived from the target;
+ * x16/x17 are scratch, matching the cold trace hook's register contract.
+ * Every call of YSTAGE is before SCTLR.M is set. The post-MMU marker uses
+ * the kernel alias explicitly, never a physical scratch address.
+ */
 .macro YSTAGE n
-/* Disabled during SMP bring-up: the physical scratch write is not mapped
- * after the MMU transition and can fault the secondary at stage 64. */
-.endm
-
-/* Post-MMU marker: convert linked symbol to KVA using BootArgs slide. */
-.macro YSTAGE_KVA n
-	adrp	x4, EXT(yukino_secondary_stage)@page
-	add	x4, x4, EXT(yukino_secondary_stage)@pageoff
-	add	x4, x4, x22
-	sub	x4, x4, x23
-	mov	w2, #\n
-	str	w2, [x4]
-	dsb	sy
-.endm
-
-/* Post-MMU marker using a physical writable address supplied in cdp[19]. */
-.macro YSTAGE_PHYS n
-	mov	w2, #\n
-	str	w2, [x27]
-	dsb	sy
-.endm
-
-/* Snapshot the translation state immediately before enabling the MMU. */
-.macro YSTAGE_REGS
-	mrs	x4, tcr_el1
-	str	x4, [x27, #8]
-	mrs	x4, ttbr0_el1
-	str	x4, [x27, #16]
-	mrs	x4, ttbr1_el1
-	str	x4, [x27, #24]
-	mrs	x4, sctlr_el1
-	str	x4, [x27, #32]
-	dsb	sy
+ cbz x28, 99f
+ mrs x16, MPIDR_EL1
+ str x16, [x28, #8]
+ mrs x16, CurrentEL
+ str x16, [x28, #16]
+ mrs x16, SCTLR_EL1
+ str x16, [x28, #24]
+ mrs x16, TCR_EL1
+ str x16, [x28, #32]
+ mrs x16, TTBR0_EL1
+ str x16, [x28, #40]
+ mrs x16, TTBR1_EL1
+ str x16, [x28, #48]
+ mrs x16, ID_AA64MMFR0_EL1
+ str x16, [x28, #56]
+ mrs x16, MIDR_EL1
+ str x16, [x28, #64]
+ mrs x16, CNTFRQ_EL0
+ str x16, [x28, #72]
+ mov x16, #\n
+ str x16, [x28]
+ dc cvac, x28
+ add x17, x28, #64
+ dc cvac, x17
+ dsb sy
+99:
 .endm
 
 
@@ -119,6 +117,10 @@
 .endmacro
 
 .macro MSR_SCTLR_EL1_X0
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
+	/* Shared cold/warm boot path for every Pearl CPU. */
+	lk_el1_user_cache x0
+#endif
 #if defined(KERNEL_INTEGRITY_KTRR)
 	mov		x1, lr
 
@@ -378,17 +380,25 @@ LEXT(LowExceptionVectorBase)
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 Lyukino_early_fault:
-	cbnz	x21, Lyukino_secondary_fault
-	yukino_trace_mark 255
-	wfe
-	b	.
+	/* A high PC is normal for the boot CPU after its MMU transition. C may
+	 * reuse x20/x21/x28; use hardware affinity and the pre-C capsule. */
+	mrs x17, MPIDR_EL1
+	MOV64 x16, 0xff00ffffff
+	and x17, x17, x16
+	adrp x16, EXT(yukino_trace_fault_capsule)@page
+	add x16, x16, EXT(yukino_trace_fault_capsule)@pageoff
+	ldr x16, [x16, #16]
+	cmp x16, x17
+	b.ne Lyukino_secondary_fault
+	b EXT(yukino_trace_early_fault)
 Lyukino_secondary_fault:
-	/* The low vector runs identity-mapped, so adrp yields the fault
-	 * record's physical address even before or after the MMU switch. */
+	/* PC-relative addressing selects PA before MMU, KVA at the high alias. */
 	adrp	x4, EXT(yukino_secondary_fault)@page
 	add	x4, x4, EXT(yukino_secondary_fault)@pageoff
-	MOV64	x5, 0x5946584e5546414c
-	str	x5, [x4, #0]
+	str x5, [x4, #80]
+	mrs x5, CurrentEL
+	cmp x5, #8
+	b.eq Lyukino_fault_el2
 	mrs	x5, ESR_EL1
 	str	x5, [x4, #8]
 	mrs	x5, ELR_EL1
@@ -397,13 +407,23 @@ Lyukino_secondary_fault:
 	str	x5, [x4, #24]
 	mrs	x5, SPSR_EL1
 	str	x5, [x4, #32]
+	b Lyukino_fault_common
+Lyukino_fault_el2:
+	mrs x5, ESR_EL2
+	str x5, [x4, #8]
+	mrs x5, ELR_EL2
+	str x5, [x4, #16]
+	mrs x5, FAR_EL2
+	str x5, [x4, #24]
+	mrs x5, SPSR_EL2
+	str x5, [x4, #32]
+Lyukino_fault_common:
 	mov	x5, sp
 	str	x5, [x4, #40]
 	str	x0, [x4, #48]
 	str	x1, [x4, #56]
 	str	x2, [x4, #64]
 	str	x3, [x4, #72]
-	str	x5, [x4, #80]
 	str	x21, [x4, #88]
 	str	x29, [x4, #96]
 	str	x30, [x4, #104]
@@ -417,10 +437,19 @@ Lyukino_secondary_fault:
 	str	x5, [x4, #136]
 	mrs	x5, TCR_EL1
 	str	x5, [x4, #144]
-	dc	civac, x4
-	dsb	sy
-	wfe
-	b	.
+	/* Publish the complete 192-byte record before setting its valid magic. */
+ dc cvac, x4
+ add x5, x4, #64
+ dc cvac, x5
+ add x5, x4, #128
+ dc cvac, x5
+ dsb sy
+ MOV64 x5, 0x5946584e5546414c
+ str x5, [x4]
+ dc cvac, x4
+ dsb sy
+ wfe
+ b .
 #endif
 	.align 12, 0
 
@@ -445,29 +474,57 @@ LEXT(bootstrap_instructions)
 	.globl EXT(yukino_secondary_entry)
 LEXT(yukino_secondary_entry)
 	msr		DAIFSet, #0xf
-	YSTAGE 1
-	mrs		x1, CurrentEL
-	cmp		x1, #0x4
-	b.eq	Lyukino_secondary_el1
-	cmp		x1, #0x8
+	/* QQCandy ignores context_id; LK also supports firmware returning zero.
+	 * Keep it only as evidence. Install vectors before any memory access. */
+	mov x27, x0
+	mov x28, xzr
+	mov x21, #1
+	mrs x26, CurrentEL
+	cmp x26, #0x4
+	b.eq Lyukino_secondary_entry_el1
+	cmp x26, #0x8
 	b.ne	Lyukino_secondary_bad_el
 	adrp	x1, EXT(LowExceptionVectorBase)@page
 	add		x1, x1, EXT(LowExceptionVectorBase)@pageoff
 	msr		VBAR_EL2, x1
-	/* No stage 2, AArch64 EL1, no EL2 interrupt or FP/debug traps. */
-	mov		x1, #(1 << 31)
-	msr		HCR_EL2, x1
-	msr		VTTBR_EL2, xzr
-	msr		CPTR_EL2, xzr
-	msr		MDCR_EL2, xzr
-	mov		x1, #3
-	msr		CNTHCTL_EL2, x1
-	msr		CNTVOFF_EL2, xzr
-	/* Permit ICC_SRE_EL1 and GIC CPU interface system-register access. */
-	mrs		x1, ICC_SRE_EL2
-	orr		x1, x1, #1
-	orr		x1, x1, #8
-	msr		ICC_SRE_EL2, x1
+	isb
+	mrs x24, SCTLR_EL2
+	b Lyukino_secondary_select_record
+Lyukino_secondary_entry_el1:
+	adrp x1, EXT(LowExceptionVectorBase)@page
+	add x1, x1, EXT(LowExceptionVectorBase)@pageoff
+	msr VBAR_EL1, x1
+	isb
+	mrs x24, SCTLR_EL1
+Lyukino_secondary_select_record:
+	mrs x25, MPIDR_EL1
+	/* Starts are serialized. The boot CPU publishes this bounded slot and
+	 * cleans it to PoC before CPU_ON. All addresses here are PC-relative PA;
+	 * no untrusted firmware value is used as a pointer or a CPU index. */
+	adrp x16, EXT(yukino_secondary_stage_target)@page
+	add x16, x16, EXT(yukino_secondary_stage_target)@pageoff
+	ldr w17, [x16]
+	cmp w17, #MAX_CPUS
+	b.hs Lyukino_secondary_bad_el
+	adrp x28, EXT(yukino_cpu_boot_records)@page
+	add x28, x28, EXT(yukino_cpu_boot_records)@pageoff
+	mov x16, #192
+	madd x28, x17, x16, x28
+	str x27, [x28, #96]
+	str x26, [x28, #104]
+	str x25, [x28, #112]
+	str x24, [x28, #120]
+	mov x16, #1
+	str x16, [x28, #80]
+	str x16, [x28]
+	dc cvac, x28
+	add x17, x28, #64
+	dc cvac, x17
+	dsb sy
+	cmp x26, #0x4
+	b.eq Lyukino_secondary_el1
+	/* Match QQCandy MT6895 cold EL2 state, including VMPIDR/VPIDR. */
+	lk_el2_prepare x1, x2
 	/* Known Armv8 SCTLR RES1 bits, M/C/I off, little endian. */
 	MOV64	x1, 0x30d00800
 	msr		SCTLR_EL1, x1
@@ -483,10 +540,31 @@ LEXT(yukino_secondary_entry)
 Lyukino_secondary_bad_el:
 	b		.
 Lyukino_secondary_el1:
+	adrp x1, EXT(LowExceptionVectorBase)@page
+	add x1, x1, EXT(LowExceptionVectorBase)@pageoff
+	msr VBAR_EL1, x1
+	isb
 	YSTAGE 3
+	/* A wrong virtual MPIDR would select another CPU's stack/cpu_data.
+	 * Reject it before LowResetVectorBase can touch either. */
+	mrs x16, MPIDR_EL1
+	MOV64 x17, 0xff00ffffff
+	and x16, x16, x17
+	ldr x17, [x28, #88]
+	cmp x16, x17
+	b.ne Lyukino_secondary_wrong_identity
 	/* Same as the working Pearl shim: reset vector selects cpu_data by MPIDR. */
 	msr		SPSel, #1
 	b		EXT(LowResetVectorBase)
+Lyukino_secondary_wrong_identity:
+	YSTAGE 225
+	mov x16, #5
+	str x16, [x28, #80]
+	add x17, x28, #64
+	dc cvac, x17
+	dsb sy
+1:	wfe
+	b 1b
 #endif /* YUKINO_EXPERIMENTAL_CLANG */
 
 	.align 2
@@ -667,7 +745,7 @@ start_cpu:
 	.align 2
 	.globl EXT(start_first_cpu)
 LEXT(start_first_cpu)
-
+	mov x28, xzr
 	mov x20, x0
 	mov x21, #0
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
@@ -677,6 +755,9 @@ LEXT(start_first_cpu)
 	adrp x0, EXT(LowExceptionVectorBase)@page
 	add x0, x0, EXT(LowExceptionVectorBase)@pageoff
 	MSR_VBAR_EL1_X0
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
+	yukino_trace_fault_prepare
+#endif
 	msr OSLAR_EL1, xzr
 	msr DAIFSet, #(DAIFSC_ALL)
 
@@ -947,8 +1028,7 @@ common_start:
 1:
 	YSTAGE 61
 
-	// Set up the exception vectors (corot uses the real high vectors for the
-	// secondary as well; the low-vector diagnostic is removed).
+	// Keep a stack-free secondary fault vector until cpu_init() completes.
 #if __ARM_KERNEL_PROTECT__
 	/* If this is not the first reset of the boot CPU, the alternate mapping
 	 * for the exception vectors will be set up, so use it.  Otherwise, we
@@ -958,8 +1038,18 @@ common_start:
 
 	cbnz		x21, 1f
 #endif /* __ARM_KERNEL_PROTECT__ */
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
+ cbz x21, 7f
+ adrp x0, EXT(LowExceptionVectorBase)@page
+ add x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ b 6f
+7:
+#endif
 	adrp	x0, EXT(ExceptionVectorsBase)@page			// Load exception vectors base address
 	add		x0, x0, EXT(ExceptionVectorsBase)@pageoff
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
+6:
+#endif
 	add		x0, x0, x22									// Convert exception vector address to KVA
 	sub		x0, x0, x23
 1:
@@ -981,6 +1071,27 @@ common_start:
 	MSR_SCTLR_EL1_X0
 	isb sy
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
+ cbz x28, 7f
+ add x16, x28, x22
+ sub x16, x16, x23
+ mov x17, #3
+ str x17, [x16, #80]
+ add x17, x16, #64
+ dc cvac, x17
+ dsb sy
+ mov x17, #65
+ str x17, [x16]
+ dc cvac, x16
+ dsb sy
+ /* The boot CPU logs identity/MMU state before allowing C initialization.
+  * Its release word has a separate cache line from all secondary writes. */
+ add x16, x16, #128
+ sevl
+6:
+ wfe
+ ldar x17, [x16]
+ cbz x17, 6b
+7:
 #endif
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	cbnz x21, 9f

@@ -2,10 +2,9 @@
  *
  * The LK ADT publishes the two inherited I2C controller windows (MT6375 on
  * i2c5, BQ28Z610 on i2c7).  This adapter only performs short read transfers
- * and the ordinary MT6375 charge-limit programming already validated for the
- * corot port.  No fast-charge pump or Type-C contract is claimed: the SC8551
- * pumps are left alone and charging is inhibited unless the measured sample
- * is safe for the ordinary buck path.
+ * and observes the inherited MT6375 charger without programming charge limits
+ * or stopping the charger as a side effect of sampling. Charge pump and
+ * Type-C policy remain with their existing controller state.
  */
 #include <lk/xnu_power.h>
 #include <pexpert/device_tree.h>
@@ -13,11 +12,20 @@
 
 static struct lk_power_bus gauge;
 static struct lk_power_bus charger;
-static int ready;
-
-/* Conservative source-side limits.  The stock 5 V input path is used only
- * after the charger reports a real external source. */
-static const struct lk_charge_limits limits = {500, 500, 500, 100, 400};
+static int ready,charger_open,gauge_open;
+static unsigned sample_errors,charger_errors;
+static int read_gauge(struct lk_battery_sample *sample)
+{
+    struct lk_gauge_status status;
+    int error=lk_bq28z610_sample_status(&gauge,0x55,sample,&status);
+    if(error && sample_errors++<4){
+        printf("YukinoXNU: PEARL gauge failure completed=%u register=%02x invalid=%02x\n",
+            status.completed,status.failed_register,status.invalid_fields);
+        yukino_i2c_diagnostic(&gauge);
+    }
+    if(!error)sample_errors=0;
+    return error;
+}
 
 int yukino_power_open(void)
 {
@@ -40,23 +48,25 @@ int yukino_power_open(void)
     memcpy(resources, property, sizeof(resources));
     const lk_u32 expected[] = {
         0x11280000, 0, 0, 33, 34, 1,
-        0x11d04000, 0, 0, 29, 30, 1,
+        0x11d04000, 0x11d07000, 4, 29, 30, 1,
     };
     if (memcmp(resources, expected, sizeof(resources)))
         return -1;
 
-    if (yukino_i2c_open(0, resources[0], resources[1], resources[2],
+    if (!charger_open && yukino_i2c_open(0, resources[0], resources[1], resources[2],
                         resources[3], resources[4], resources[5],
                         &charger)) {
         printf("YukinoXNU: PEARL power i2c5 open failed\n");
         return -1;
     }
-    if (yukino_i2c_open(1, resources[6], resources[7], resources[8],
+    charger_open=1;
+    if (!gauge_open && yukino_i2c_open(1, resources[6], resources[7], resources[8],
                         resources[9], resources[10], resources[11],
                         &gauge)) {
         printf("YukinoXNU: PEARL power i2c7 open failed\n");
         return -1;
     }
+    gauge_open=1;
 
     /* A charger identification failure is recoverable: the gauge still gives
      * the kernel a valid battery source.  It will be reported as not charging
@@ -65,13 +75,14 @@ int yukino_power_open(void)
         printf("YukinoXNU: PEARL MT6375 identification failed\n");
 
     struct lk_battery_sample sample;
-    if (lk_bq28z610_sample(&gauge, 0x55, &sample)) {
+    if (read_gauge(&sample)) {
         printf("YukinoXNU: PEARL BQ28Z610 sample failed\n");
         return -1;
     }
     ready = 1;
     printf("YukinoXNU: PEARL battery source ready (%u%% %umV)\n",
            sample.soc, sample.voltage_mv);
+    yukino_i2c_diagnostic(&gauge);
     return 0;
 }
 
@@ -79,15 +90,21 @@ int yukino_power_sample(struct lk_battery_sample *sample)
 {
     if (!ready || !sample)
         return -1;
-    if (lk_bq28z610_sample(&gauge, 0x55, sample))
+    if (read_gauge(sample))
         return -1;
 
-    sample->typec_current_ma = lk_mt6375_typec_current(&charger, 0x4e);
-    /* pumps_off=0 is deliberate: Pearl has external SC8551 charge pumps
-     * which this adapter does not own.  Never enable the ordinary buck while
-     * an unverified pump path could be active.  The MT6375 stop path keeps
-     * the pack safe and still lets iOS read a real gauge sample. */
-    if (lk_mt6375_poll_limits(&charger, 0x34, sample, 0, &limits)) {
+    /* Cable presence/charging comes from PMU status. A separate Type-C
+     * advertisement is not needed for observation and is not a charge limit. */
+    sample->typec_current_ma = 0;
+    /* Observe actual cable/charger state independently of charge control.
+     * The old unconditional pumps_off=0 poll disabled the inherited buck
+     * every2s and always reported not charging. This board does not own the
+     * pumps/Type-C policy; do not alter those controllers to report status. */
+    if (lk_mt6375_observe(&charger, 0x34, sample)) {
+        if(charger_errors++<4){
+            printf("YukinoXNU: PEARL charger observation failed; no charge-control writes\n");
+            yukino_i2c_diagnostic(&charger);
+        }
         sample->external = 0;
         sample->charging = 0;
         sample->charger_enabled = 0;
@@ -95,9 +112,9 @@ int yukino_power_sample(struct lk_battery_sample *sample)
         sample->bc12_port = 0;
         sample->charger_top = 0;
         sample->charger_aicr = 0;
-        sample->input_limit_ma = 100;
-        sample->charge_limit_ma = 500;
-        sample->charge_inhibit |= LK_CHARGE_PUMPS;
-    }
+        sample->input_limit_ma = 0;
+        sample->charge_limit_ma = 0;
+        sample->charge_inhibit |= LK_CHARGE_NO_INPUT;
+    }else charger_errors=0;
     return 0;
 }

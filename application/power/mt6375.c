@@ -14,6 +14,26 @@ static int update(const struct lk_power_bus *b,unsigned a,unsigned reg,unsigned 
 }
 int lk_mt6375_identify(const struct lk_power_bus *b,unsigned a)
 {unsigned id;return !b || !b->transfer || get(b,a,0,&id) || (id&0xf0)!=0x70 ? -1:0;}
+int lk_mt6375_observe(const struct lk_power_bus *b,unsigned a,struct lk_battery_sample *sample)
+{
+    unsigned ready,state,port,top,input,cc;
+    if(!sample||lk_mt6375_identify(b,a)||get(b,a,0xe0,&ready)||get(b,a,0x34,&state)||
+       get(b,a,0x51,&port)||get(b,a,0x20,&top)||get(b,a,0x22,&input)||get(b,a,0x26,&cc))return -1;
+    struct lk_battery_sample s=*sample;
+    s.external=(ready&1)!=0;s.charger_state=state&15;s.bc12_port=port&15;
+    s.charger_top=top;s.charger_aicr=input;s.charger_enabled=(top&1)!=0;
+    s.charge_inhibit=(!s.external?LK_CHARGE_NO_INPUT:0) |
+        (s.charger_state==8?LK_CHARGE_FAULT:0) |
+        (s.charger_state==15 || (top&4)?LK_CHARGE_OTG:0) | (top&64?LK_CHARGE_BATFET:0);
+    s.charging=s.external && !s.charge_inhibit && s.charger_enabled &&
+        s.charger_state>=2 && s.charger_state<=6;
+    /* Source mt6375-charger.c ranges: AICR min100/offset2/step25;
+     * CC min300/offset6/step50. Codes below the offset clamp to min. */
+    unsigned ai=input&127,ci=cc&63;
+    s.input_limit_ma=ai<=2?100:100+(ai-2)*25;
+    s.charge_limit_ma=ci<=6?300:300+(ci-6)*50;
+    *sample=s;return 0;
+}
 int lk_mt6375_stop(const struct lk_power_bus *b,unsigned a)
 {return !b || !b->transfer ? -1:update(b,a,0x20,1,0);}
 int lk_mt6375_bc12(const struct lk_power_bus *b,unsigned a,int enable)

@@ -10,6 +10,8 @@ _yukino_trace_vectors:
     .p2align 7
 .endr
 Lyukino_console_fault:
+.globl _yukino_trace_early_fault
+_yukino_trace_early_fault:
     msr daifset, #15
     adrp x16, _yukino_trace_fault_capsule@page
     add x16, x16, _yukino_trace_fault_capsule@pageoff

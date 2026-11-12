@@ -19,6 +19,9 @@ int lk_xnu_write_io(struct lk_adt_writer *w, const struct lk_xnu_io *io)
         (io->pl011.size && (io->pl011.size < 0x1000 ||
                            !lk_memory_range_contains(&io->soc, &io->pl011) ||
                            overlap(io->pl011, io->gicd) || overlap(io->pl011, io->gicr)))) return -1;
+    if ((io->canvas_width || io->canvas_height || io->canvas_dpi) &&
+        (!io->framebuffer || !io->canvas_width || !io->canvas_height || !io->canvas_dpi ||
+         io->canvas_width>16384 || io->canvas_height>16384 || io->canvas_dpi>1000)) return -1;
     unsigned char ranges[24], gic[32];
     const lk_u64 values[] = {0, io->soc.base, io->soc.size,
         io->gicd.base - io->soc.base, io->gicd.size,
@@ -58,6 +61,10 @@ int lk_xnu_write_io(struct lk_adt_writer *w, const struct lk_xnu_io *io)
         lk_adt_u64_pair(w, "reg", io->pl011.base - io->soc.base, io->pl011.size) || lk_adt_end(w))) return -1;
     if(io->framebuffer){
         const struct lk_framebuffer *fb=io->framebuffer;
+        lk_u32 cw=io->canvas_width ? io->canvas_width:fb->width;
+        lk_u32 ch=io->canvas_height ? io->canvas_height:fb->height;
+        lk_u32 dpi=io->canvas_dpi ? io->canvas_dpi:io->display_dpi;
+        lk_u32 pitch=io->canvas_width ? (cw*4+63)&~63U:fb->stride;
         unsigned char fbreg[16];
         const lk_u64 fbpair[2] = {fb->base, fb->size};
         for (lk_u32 i = 0; i < 2; ++i)
@@ -65,12 +72,16 @@ int lk_xnu_write_io(struct lk_adt_writer *w, const struct lk_xnu_io *io)
         if(lk_simplefb_validate(fb) || !io->display_dpi || io->display_dpi>1000 ||
            lk_adt_begin(w,"disp0") || lk_adt_string(w,"compatible","yukino,framebuffer") ||
            lk_adt_string(w,"device_type","display-subsystem") ||
-           /* The built-in AppleCLCD reads these to publish the panel. */
+           /* Userland's canvas is distinct from the physical boot framebuffer. */
            lk_adt_property(w,"reg",fbreg,sizeof(fbreg)) ||
-           lk_adt_property(w,"canvas-width",&fb->width,4) ||
-           lk_adt_property(w,"canvas-height",&fb->height,4) ||
-           lk_adt_property(w,"framebuffer-pitch",&fb->stride,4) ||
-           lk_adt_property(w,"display-dpi",&io->display_dpi,4) || lk_adt_end(w))return -1;
+           lk_adt_property(w,"canvas-width",&cw,4) ||
+           lk_adt_property(w,"canvas-height",&ch,4) ||
+           lk_adt_property(w,"framebuffer-pitch",&pitch,4) ||
+           lk_adt_property(w,"scanout-width",&fb->width,4) ||
+           lk_adt_property(w,"scanout-height",&fb->height,4) ||
+           lk_adt_property(w,"scanout-pitch",&fb->stride,4) ||
+           lk_adt_property(w,"physical-dpi",&io->display_dpi,4) ||
+           lk_adt_property(w,"display-dpi",&dpi,4) || lk_adt_end(w))return -1;
     }
     return lk_adt_end(w);
 }

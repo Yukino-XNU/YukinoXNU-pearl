@@ -694,6 +694,11 @@ static _Noreturn void main_continue(void)
 #ifdef LK_DISPLAY_DPI
             .display_dpi=LK_DISPLAY_DPI,
 #endif
+#ifdef LK_DISPLAY_CANVAS_WIDTH
+            .canvas_width=LK_DISPLAY_CANVAS_WIDTH,
+            .canvas_height=LK_DISPLAY_CANVAS_HEIGHT,
+            .canvas_dpi=LK_DISPLAY_CANVAS_DPI,
+#endif
             .boot_affinity = lk_xnu_arch_affinity(), .smp = &smp_result,
             .counter_frequency = counter_frequency, .tree = &boot_tree,
             .random_seed = seed_status ? 0 : seed,

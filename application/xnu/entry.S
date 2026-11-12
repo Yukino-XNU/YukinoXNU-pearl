@@ -1,3 +1,4 @@
+#include <lk/arm64_el2.h>
 .text
 .balign 16
 .global lk_xnu_jump
@@ -40,13 +41,7 @@ lk_xnu_jump:
     /* Non-VHE EL2 cold boot to EL1h. No stage-2 mappings or VM state survive.
      * Physical counter/timer remain accessible to EL1; x0 stays physical.
      */
-    mov x4, #0x80000000
-    msr hcr_el2, x4
-    isb
-    mov x4, #3
-    msr cnthctl_el2, x4
-    msr cntvoff_el2, xzr
-    msr cptr_el2, xzr
+    lk_el2_prepare x4, x5
     msr cntp_ctl_el0, xzr
     msr cntv_ctl_el0, xzr
     mrs x4, vbar_el2

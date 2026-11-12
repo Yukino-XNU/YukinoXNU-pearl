@@ -24,7 +24,15 @@ enum lk_charge_inhibit {
     LK_CHARGE_VOLTAGE=8, LK_CHARGE_FAULT=16, LK_CHARGE_OTG=32, LK_CHARGE_BATFET=64
 };
 int lk_bq28z610_sample(const struct lk_power_bus *,unsigned,struct lk_battery_sample *);
+/* Diagnostic variant preserves out on failure. failed_register=0xff means
+ * transfers completed but the measured fields failed validation. */
+struct lk_gauge_status {unsigned completed,failed_register,invalid_fields;};
+int lk_bq28z610_sample_status(const struct lk_power_bus *,unsigned,
+    struct lk_battery_sample *,struct lk_gauge_status *);
 int lk_mt6375_identify(const struct lk_power_bus *,unsigned);
+/* Observe the inherited charger without changing charge, watchdog, pump or
+ * Type-C settings. A failed observation preserves the caller's sample. */
+int lk_mt6375_observe(const struct lk_power_bus *,unsigned,struct lk_battery_sample *);
 /* A caller must establish that external charge pumps are off first. */
 int lk_mt6375_poll(const struct lk_power_bus *,unsigned,struct lk_battery_sample *,int);
 int lk_mt6375_poll_limits(const struct lk_power_bus *,unsigned,struct lk_battery_sample *,int,
@@ -44,5 +52,9 @@ struct lk_mtk_i2c {
     lk_u64 (*time_us)(void *);
     unsigned stage,status;
     int failed;
+    /* Some controllers gate completion status with INTR_MASK. The platform
+     * must mask their CPU interrupt before enabling these polling events.
+     * Zero preserves the original short/inherited path. */
+    unsigned poll_mask,timeout_us;
 };
 int lk_mtk_i2c_transfer(struct lk_mtk_i2c *,unsigned,const unsigned char *,unsigned,unsigned char *,unsigned);

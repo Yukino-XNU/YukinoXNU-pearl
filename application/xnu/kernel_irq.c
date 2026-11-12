@@ -6,6 +6,9 @@
 #include <kern/debug.h>
 #include <kern/misc_protos.h>
 #include <kern/timer_call.h>
+#include <kern/processor.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
@@ -15,19 +18,37 @@
 static struct lk_memory_range distributor, redistributors;
 static volatile unsigned selftest_callbacks;
 
+int yukino_gic_mask_spi(unsigned irq)
+{
+    if(!distributor.base || irq<32 || irq>=1020)return -1;
+    unsigned bank=(irq/32)*4;uint32_t bit=1U<<(irq%32);
+    if(distributor.size<0x184U+bank)return -1;
+    volatile uint32_t *d=(volatile uint32_t *)(lk_uptr)distributor.base;
+    d[(0x180+bank)/4]=bit; /* GICD_ICENABLER: W1C, only this SPI. */
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy":::"memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    for(unsigned spins=0;spins<100000;++spins){
+        if(!(d[0]&0x80000000U))return (d[(0x100+bank)/4]&bit)?-1:0;
+    }
+    return -1;
+}
+
 static void selftest_timer(timer_call_param_t unused0, timer_call_param_t unused1)
 {
     (void)unused0; (void)unused1;
     ++selftest_callbacks;
 }
 
-extern volatile uint32_t yukino_cpu_stage[];
+extern void yukino_cpu_record_stage(unsigned, unsigned);
 
 void yukino_gic_init(void)
 {
     int this_cpu = cpu_number();
     if (this_cpu >= 0 && this_cpu < MAX_CPUS)
-        __atomic_store_n(&yukino_cpu_stage[this_cpu], 21, __ATOMIC_RELEASE);
+        yukino_cpu_record_stage(this_cpu, 21);
     if (!distributor.base) {
         DTEntry node;
         const void *value;
@@ -46,7 +67,7 @@ void yukino_gic_init(void)
     }
     int stage = lk_gic_group1_init(distributor, redistributors, 27, 1);
     if (this_cpu >= 0 && this_cpu < MAX_CPUS)
-        __atomic_store_n(&yukino_cpu_stage[this_cpu], 30 + stage, __ATOMIC_RELEASE);
+        yukino_cpu_record_stage(this_cpu, 30 + stage);
     if (stage) panic("YukinoXNU: Group1 timer setup failed stage=%d", stage);
 }
 
@@ -103,3 +124,102 @@ void yukino_gic_selftest(void)
         panic("YukinoXNU: native timer callbacks did not traverse rtclock_intr");
     printf("YukinoXNU: XNU Group1 timer IRQ selftest PASS delivered>=3\n");
 }
+
+/* SMP self-test start: real scheduler binding, local timer queue and xcalls. */
+typedef struct { uint32_t done, cpu; } SmpProbeReply;
+
+static uint64_t smp_counter(void)
+{
+    uint64_t value;
+    __asm__ volatile("mrs %0, cntpct_el0" : "=r"(value));
+    return value;
+}
+
+static uint64_t smp_frequency(void)
+{
+    uint64_t value;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(value));
+    return value;
+}
+
+static bool smp_wait(SmpProbeReply *reply, uint32_t expected)
+{
+    uint64_t start=smp_counter(), frequency=smp_frequency();
+    if (frequency<1000 || frequency>1000000000) return false;
+    for (unsigned spins=0; spins<20000000; ++spins) {
+        if (__atomic_load_n(&reply->done,__ATOMIC_ACQUIRE)>=expected) return true;
+        if (smp_counter()-start>frequency/2) return false;
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return false;
+}
+
+static void smp_echo(void *context)
+{
+    SmpProbeReply *reply=(SmpProbeReply *)context;
+    reply->cpu=(uint32_t)cpu_number();
+    __atomic_add_fetch(&reply->done,1,__ATOMIC_RELEASE);
+}
+
+static void smp_timer(timer_call_param_t context, timer_call_param_t unused)
+{
+    (void)unused;
+    smp_echo(context);
+}
+
+static void smp_cross_call(unsigned target)
+{
+    SmpProbeReply reply={0,UINT32_MAX};
+    unsigned from=(unsigned)cpu_number();
+    kern_return_t result=cpu_xcall((int)target,smp_echo,&reply);
+    if (result!=KERN_SUCCESS || !smp_wait(&reply,1) || reply.cpu!=target)
+        panic("YukinoXNU: SMP xcall failed from=%u target=%u kr=%d reply=%u/%u",
+            from,target,result,reply.done,reply.cpu);
+    printf("YukinoXNU: SMP xcall from=%u to=%u PASS\n",from,target);
+}
+
+void yukino_smp_validate(const ml_topology_info_t *, processor_t *);
+void yukino_smp_validate(const ml_topology_info_t *topology, processor_t *processors)
+{
+    unsigned boot=topology->boot_cpu->cpu_id;
+    processor_t previous=thread_bind(processors[boot]);
+    thread_block(THREAD_CONTINUE_NULL);
+    if (cpu_number()!=(int)boot || !ml_get_interrupts_enabled())
+        panic("YukinoXNU: SMP validation could not bind boot CPU");
+    for (unsigned i=0; i<topology->num_cpus; ++i)
+        if (i!=boot) smp_cross_call(i);
+    uint64_t boot_frequency=smp_frequency();
+    for (unsigned i=0; i<topology->num_cpus; ++i) {
+        (void)thread_bind(processors[i]);
+        thread_block(THREAD_CONTINUE_NULL);
+        if (cpu_number()!=(int)i || !ml_get_interrupts_enabled() ||
+            smp_frequency()!=boot_frequency)
+            panic("YukinoXNU: SMP binding/IRQ/counter mismatch cpu=%u",i);
+        cpu_data_t *data=getCpuDatap();
+        uint64_t before=data->cpu_stat.timer_cnt;
+        SmpProbeReply reply={0,UINT32_MAX};
+        timer_call_data_t call;
+        timer_call_setup(&call,smp_timer,&reply);
+        for (unsigned step=1; step<=3; ++step) {
+            uint64_t fire;
+            clock_interval_to_deadline(1,NSEC_PER_MSEC,&fire);
+            timer_call_enter(&call,fire,TIMER_CALL_SYS_CRITICAL | TIMER_CALL_LOCAL);
+            if (!smp_wait(&reply,step) || reply.cpu!=i) {
+                timer_call_cancel(&call);
+                panic("YukinoXNU: SMP local timer failed cpu=%u callbacks=%u at=%u",
+                    i,reply.done,reply.cpu);
+            }
+        }
+        timer_call_cancel(&call);
+        uint64_t events=data->cpu_stat.timer_cnt-before;
+        if (events<3) panic("YukinoXNU: SMP timer IRQ accounting failed cpu=%u",i);
+        if (i!=boot) smp_cross_call(boot);
+        printf("YukinoXNU: SMP scheduler/timer cpu=%u callbacks=%u irq_delta=%llu freq=%llu PASS\n",
+            i,reply.done,(unsigned long long)events,(unsigned long long)boot_frequency);
+    }
+    (void)thread_bind(previous);
+    thread_block(THREAD_CONTINUE_NULL);
+    printf("YukinoXNU: SMP selftest PASS cpus=%u timers=3/CPU xcalls=bidirectional\n",
+        topology->num_cpus);
+}
+/* SMP self-test end. */

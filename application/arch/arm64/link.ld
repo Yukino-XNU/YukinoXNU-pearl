@@ -50,6 +50,21 @@ SECTIONS
         /* Materialize alignment even when no firmware was selected. */
         BYTE(0); . = ALIGN(16);
     } :data
+    .gpu_csf : {
+        . = ALIGN(16384);
+        __gpu_csf_start = .;
+        KEEP(*(.gpu_csf))
+        __gpu_csf_end = .;
+    } :data
+    /* Keep DMA scratch out of the ADR-constrained loader core and reserve it
+     * in the materialized Image only when the audited firmware is bundled. */
+    .gpu_csf_pool (NOLOAD) : {
+        . = ALIGN(16384);
+        __gpu_csf_pool_start = .;
+        . += (__gpu_csf_end > __gpu_csf_start) ? 0x400000 : 0;
+        __gpu_csf_pool_end = .;
+    } :data
+    .gpu_csf_tail : { BYTE(0); . = ALIGN(16); } :data
     __image_end = .;
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

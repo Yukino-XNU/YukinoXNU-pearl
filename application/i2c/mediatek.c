@@ -10,12 +10,18 @@ int lk_mtk_i2c_transfer(struct lk_mtk_i2c *b,unsigned address,
 {
     if(!b || !b->read16 || !b->write16 || !b->read8 || !b->write8 || !b->time_us || b->failed ||
        address<8 || address>0x77 || (!nt && !nr) || nt>16 || nr>16 ||
-       (nt && !tx) || (nr && !rx))return -1;
+       (nt && !tx) || (nr && !rx) || (b->poll_mask&~0x0fU) || b->timeout_us>100000)return -1;
     b->stage=1;
     if((b->read16(b->context,0x24)&1) || !b->read16(b->context,0x20))return -1;
-    /* Completion/error bits are polled. Preserve and restore the AP mask. */
+    /* Keep the controller's status-latch events enabled when requested;
+     * the platform masks the CPU interrupt independently. Disabling this
+     * mask can hide completed NFG1000B WRRD even with two FIFO bytes ready.
+     * Preserve/restore the exact inherited mask on every exit. */
     lk_u16 mask=b->read16(b->context,8),control=b->read16(b->context,0x10);
-    b->write16(b->context,8,0);
+    b->write16(b->context,8,(lk_u16)b->poll_mask);
+    if(b->poll_mask && (b->read16(b->context,8)&b->poll_mask)!=b->poll_mask){
+        b->stage=7;b->write16(b->context,8,mask);return -1;
+    }
     b->write16(b->context,0xc,0x21f);
     b->write16(b->context,0x38,1);
     control&=~(lk_u16)(2|4|16|256|512);
@@ -31,10 +37,12 @@ int lk_mtk_i2c_transfer(struct lk_mtk_i2c *b,unsigned address,
      * its repeated START is supplied by CONTROL.DIR_CHANGE/RS instead. */
     b->stage=2;b->write16(b->context,0x24,(lk_u16)(nt && nr ? 1:0x4001));
     lk_u64 start=b->time_us(b->context);unsigned spins=0;lk_u16 status;
+    unsigned timeout=b->timeout_us?b->timeout_us:10000;
+    unsigned max_spins=b->timeout_us?2000000:200000;
     do {
         status=b->read16(b->context,0xc);
         if(status&0x20f)break;
-        if(++spins==200000 || b->time_us(b->context)-start>=10000){
+        if(++spins==max_spins || b->time_us(b->context)-start>=timeout){
             b->failed=1;b->stage=3;b->status=status;
             /* Quarantine an uncertain transaction; never start another one. */
             b->write16(b->context,8,mask);return -1;

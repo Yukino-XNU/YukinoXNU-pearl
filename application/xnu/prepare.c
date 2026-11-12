@@ -54,6 +54,9 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
                   lk_u64 dram_base, const char *command, const struct lk_memory_map *map)
 {
     struct lk_adt_writer w;
+    struct lk_xnu_environment checked = *env;
+    checked.memory_map = map;
+    env = &checked;
     int development=ios_mode(command) && argument(command,"yukino-desktop=1");
     lk_u32 method=profile->psci_method ? (lk_u32)profile->psci_method:LK_PSCI_SMC;
     if (lk_adt_init(&w, (void *)(lk_uptr)boot->adt, LK_ADT_MAX_SIZE) ||
@@ -180,7 +183,10 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         if (profile->resources(env->tree, &io))return -1;
         io.timebase_frequency=env->counter_frequency;
         io.boot_affinity=env->boot_affinity;
-        if(ios_mode(command)){io.framebuffer=env->framebuffer;io.display_dpi=env->display_dpi;}
+        if(ios_mode(command)){
+            io.framebuffer=env->framebuffer;io.display_dpi=env->display_dpi;
+            io.canvas_width=env->canvas_width;io.canvas_height=env->canvas_height;io.canvas_dpi=env->canvas_dpi;
+        }
         if(lk_xnu_write_io(&w,&io))return -1;
     }
     if (profile->describe && profile->describe(&w, env)) return -1;

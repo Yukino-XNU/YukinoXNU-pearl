@@ -50,40 +50,22 @@
  * ramoops-console header (sig/start/size, text at +12) so both Android's
  * pstore and LK can read the last panic without a working debugger.
  */
-static volatile unsigned char *pearl_pstore_base;
+extern void yukino_pstore_init(void);
+extern void yukino_pstore_append(const char *, unsigned);
 
 void
 pearl_pstore_init(void)
 {
-	extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-	if (pearl_pstore_base) return;
-	pearl_pstore_base = (volatile unsigned char *)ml_io_map(0x48120000, 0x40000);
-	if (!pearl_pstore_base) return;
-	volatile unsigned int *header = (volatile unsigned int *)pearl_pstore_base;
-	unsigned int size = header[2];
-	if (header[0] != 0x43474244U || size > 0x40000U - 12U) {
-		header[0] = 0x43474244U;
-		header[1] = 0;
-		header[2] = 0;
-	} else {
-		header[1] = 0;
-	}
-	__asm__ volatile("dsb sy" ::: "memory");
+	yukino_pstore_init();
 }
 
 void
 pearl_pstore_puts(const char *text)
 {
-	if (!pearl_pstore_base || !text) return;
-	volatile unsigned int *header = (volatile unsigned int *)pearl_pstore_base;
-	volatile unsigned char *data = pearl_pstore_base + 12;
-	unsigned int size = header[2];
-	if (size > 0x40000U - 12U) size = 0;
-	while (*text && size < 0x40000U - 13U) data[size++] = (unsigned char)*text++;
-	__asm__ volatile("dsb sy" ::: "memory");
-	header[1] = 0;
-	header[2] = size;
-	__asm__ volatile("dsb sy" ::: "memory");
+	if (!text) return;
+	unsigned length = 0;
+	while (text[length] && length < 0x40000U - 13U) ++length;
+	yukino_pstore_append(text, length);
 }
 #endif
 
@@ -840,11 +822,13 @@ extern volatile uint32_t yukino_cpu_stage[];
 extern void pmap_clear_user_ttb_internal(void);
 extern void ExceptionVectorsBase(void);
 
+extern void yukino_cpu_record_stage(unsigned, unsigned);
+
 void
 arm_init_cpu(
 	cpu_data_t      *cpu_data_ptr)
 {
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 1, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 257);
 #if __ARM_PAN_AVAILABLE__
 	__builtin_arm_wsr("pan", 1);
 #endif
@@ -858,7 +842,7 @@ arm_init_cpu(
 
 
 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 2, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 258);
 
 #if APPLE_ARM64_ARCH_FAMILY
 	configure_late_apple_regs();
@@ -890,22 +874,24 @@ arm_init_cpu(
 
 #if __arm64__
 	wfe_timeout_init();
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 3, __ATOMIC_RELEASE);
-	/* Keep the identity-mapped low vector alive through cpu_init() so a
-	 * fault in cache identification is recorded rather than lost. */
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 259);
+	/* The standalone low-vector code runs at its kernel VA through CPU
+	 * initialization, so its record survives removal of the identity map. */
 	flush_mmu_tlb();
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 6, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 262);
 #endif
 
 	cpu_machine_idle_init(FALSE);
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 7, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 263);
 	cpu_init();
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 8, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 264);
+	__builtin_arm_wsr64("VBAR_EL1", (uintptr_t)ExceptionVectorsBase);
+	__builtin_arm_isb(ISB_SY);
 
 #ifdef __arm64__
 	pmap_clear_user_ttb_internal();
 	flush_mmu_tlb();
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 4, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 260);
 #endif
 
 #ifdef  APPLETYPHOON
@@ -935,9 +921,9 @@ arm_init_cpu(
 		PE_init_platform(TRUE, NULL);
 		commpage_update_timebase();
 	}
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 11, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 267);
 	PE_init_cpu();
-	__atomic_store_n(&yukino_cpu_stage[cpu_data_ptr->cpu_number], 12, __ATOMIC_RELEASE);
+	yukino_cpu_record_stage(cpu_data_ptr->cpu_number, 268);
 
 	fiq_context_init(TRUE);
 	cpu_data_ptr->rtcPop = EndOfAllTime;

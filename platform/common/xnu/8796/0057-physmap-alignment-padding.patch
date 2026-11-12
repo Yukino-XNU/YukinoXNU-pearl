@@ -1,0 +1,88 @@
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -364,6 +364,26 @@
+ #define PTOV_TABLE_SIZE 8
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
++
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++void yukino_physmap_log(void);
++void
++yukino_physmap_log(void)
++{
++    vm_map_address_t last=physmap_base;
++    unsigned entries=0;
++    for (unsigned i=0;i<PTOV_TABLE_SIZE;++i) {
++        if (!ptov_table[i].len) continue;
++        vm_map_address_t end=ptov_table[i].va+ptov_table[i].len;
++        if (end>last) last=end;
++        ++entries;
++    }
++    printf("YukinoXNU: physmap runtime base=0x%llx end=0x%llx mapped-end=0x%llx entries=%u covered=%u\n",
++        (unsigned long long)physmap_base,(unsigned long long)physmap_end,
++        (unsigned long long)last,entries,last<=physmap_end);
++}
++#endif
++
+ 
+ 
+ vm_map_address_t
+@@ -1602,7 +1622,16 @@
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
+-	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
++	vm_map_address_t mapped_end = temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len;
++	if (mapped_end > physmap_end) {
++		panic("physmap: mapped end 0x%llx exceeds aperture end 0x%llx",
++		    (unsigned long long)mapped_end, (unsigned long long)physmap_end);
++	}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	kprintf("YukinoXNU: physmap base=0x%llx end=0x%llx mapped-end=0x%llx entries=%u\n",
++	    (unsigned long long)physmap_base, (unsigned long long)physmap_end,
++	    (unsigned long long)mapped_end, ptov_index);
++#endif
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+ 	// segments should be placed earliest in the table to optimize lookup performance.
+@@ -1811,6 +1840,17 @@
+ 
+ #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
++
++#if XNU_MONITOR
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING 0ULL
++#else
++/* Block-aligned PTOV entries can each advance the aperture by a twig.
++ * Reserve the gaps in both the VA bound and its L1 table allocation,
++ * including large-memory configurations without PPL. This reserves VA
++ * only; physical memory limits and the mapped extents do not change.
++ */
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
++#endif
+ 
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
+ #include <lk/xnu_console.h>
+@@ -2009,7 +2049,7 @@
+ 	}
+ 
+ #if defined(ARM_LARGE_MEMORY)
+-	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE) >> ARM_TT_L1_SHIFT) + 1;
++	unsigned long physmap_l1_entries = ((real_phys_size + ARM64_PHYSMAP_SLIDE_RANGE + ARM64_PHYSMAP_ALIGNMENT_PADDING) >> ARM_TT_L1_SHIFT) + 1;
+ 	physmap_base = VM_MIN_KERNEL_ADDRESS - (physmap_l1_entries << ARM_TT_L1_SHIFT);
+ #else
+ 	physmap_base = phystokv(args->topOfKernelData);
+@@ -2036,10 +2076,10 @@
+ #if defined(ARM_LARGE_MEMORY)
+ 	/* For large memory systems with no PPL such as virtual machines */
+ 	static_memory_end = phystokv(args->topOfKernelData);
+-	physmap_end = physmap_base + real_phys_size;
++	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #else
+-	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
++	static_memory_end = physmap_base + mem_size + ARM64_PHYSMAP_ALIGNMENT_PADDING; // worst possible case for block alignment
++	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 

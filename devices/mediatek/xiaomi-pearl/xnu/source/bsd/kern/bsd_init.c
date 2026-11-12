@@ -1082,6 +1082,11 @@ bsdinit_task(void)
 	mac_cred_label_associate_user(proc_ucred(p));
 #endif
 
+#if defined(YUKINO_EXPERIMENTAL_CLANG)
+	/* Mounted VFS installs the opt-in finite GPU test before job discovery. */
+	extern void pearl_gpu_install(void);
+	pearl_gpu_install();
+#endif
 	vm_init_before_launchd();
 
 #if CONFIG_XNUPOST
