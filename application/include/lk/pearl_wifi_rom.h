@@ -1,0 +1,27 @@
+/* SPDX-License-Identifier: MIT */
+#pragma once
+#include <lk/types.h>
+/* SOC7 digital ROM-idle probe. Caller has staged/verified the pinned ROM,
+ * owns CONN/WFSYS and keeps them powered until this function returns.
+ * No HIF rings, N9 start, analog die, RF or calibration transactions. */
+struct pearl_wifi_rom_io {
+    void *context;
+    int (*ready)(void *); /* live power, clocks, protection, IP; independent of CPU reset */
+    int (*read)(void *,lk_u32,lk_u32 *);
+    int (*write)(void *,lk_u32,lk_u32);
+    void (*delay_us)(void *,unsigned);
+    int (*checkpoint)(void *,const char *);
+    /* Optional bounded operation while ROM is idle;0=success. Failure is
+     * reported separately and still follows normal reset/config cleanup. */
+    int (*on_idle)(void *);
+};
+struct pearl_wifi_rom_result {
+    unsigned released,ready,polls,reset_restored,config_restored;
+    lk_u32 mailbox,rom_index,emi_remap;
+    unsigned extension_called;
+    int extension_status;
+};
+/* 1=ROM idle observed and reset/config restored;0=failed but restored;
+ * -1=shutdown uncertain: retain WFSYS/CONN, do not force off or retry. */
+int pearl_wifi_rom_probe(const struct pearl_wifi_rom_io *,lk_u64,
+                         struct pearl_wifi_rom_result *);
