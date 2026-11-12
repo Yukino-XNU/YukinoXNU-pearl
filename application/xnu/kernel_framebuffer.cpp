@@ -61,6 +61,12 @@ SOFTWARE.
 #include "lk/xnu_surface.h"
 #include <lk/xnu_frame_refs.h>
 #include <lk/xnu_swap.h>
+#include <lk/xnu_viewport.h>
+#include <lk/pearl_backlight.h>
+
+/* Optional board service. Other devices retain their existing display path. */
+extern "C" __attribute__((weak)) int pearl_backlight_start(void *) { return -1; }
+extern "C" __attribute__((weak)) void pearl_backlight_power(int) {}
 
 extern "C" {
 #include <lk/xnu_console.h>
@@ -165,16 +171,20 @@ class AppleCLCD : public IOMobileFramebuffer {
 
 	IOWorkLoop         *fWorkLoop;
 	IOTimerEventSource *fVsync;
-	uint64_t            fVsyncCount;
+	uint64_t            fVsyncCount, fNextVsync, fVsyncInterval;
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+	void scheduleVsync(void);
 
 public:
 	uint64_t      fPhys;
 	uint32_t      fWidth, fHeight, fRowBytes, fDpi;
-	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+	uint32_t      fLogicalW, fLogicalH, fLogicalStride; /* userland canvas */
+    struct lk_xnu_viewport fViewport;
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
     IOBufferMemoryDescriptor *fComposition; /* cached, private complete-frame canvas */
+    IOBufferMemoryDescriptor *fScaled; /* cached physical-size output before scanout copy */
+    uint64_t fFrames, fComposeTicks, fScaleTicks, fCopyTicks, fMaxFrameTicks;
 	IOMemoryMap  *fMap;
 	YukinoSurface *fSurface;         /* cached default drawing surface */
     YukinoSurface *fScanout;         /* private physical output, not the default surface */
@@ -241,29 +251,40 @@ AppleCLCD::start(IOService *provider)
         memcpy(&fDpi,dpi->getBytesNoCopy(),4);
         if(!fDpi || fDpi>1000)return false;
         fLogicalW=fWidth;fLogicalH=fHeight;
+        OSData *cw=OSDynamicCast(OSData,provider->getProperty("canvas-width"));
+        OSData *ch=OSDynamicCast(OSData,provider->getProperty("canvas-height"));
+        if(cw || ch){
+            if(!cw || !ch || cw->getLength()!=4 || ch->getLength()!=4)return false;
+            memcpy(&fLogicalW,cw->getBytesNoCopy(),4);memcpy(&fLogicalH,ch->getBytesNoCopy(),4);
+        }
+        if(!fLogicalW || !fLogicalH || fLogicalW>16384 || fLogicalH>16384)return false;
+        if(lk_xnu_viewport_fill(fWidth,fHeight,fLogicalW,fLogicalH,&fViewport))return false;
+        fLogicalStride=(fLogicalW*4+63)&~63U;
         if(!uiCrashLock){IOLock *next=IOLockAlloc();
             if(next && !OSCompareAndSwapPtr(NULL,next,&uiCrashLock))IOLockFree(next);}
 
 	int touchDebug=0;
 	PE_parse_boot_argn("yukino-touch-debug",&touchDebug,sizeof(touchDebug));
-	/* Bring-up image: the touch HUD is mandatory.  This also proves whether
-	 * the HID service ever reached the transport when the controller is dead. */
-	fTouchDebug=true;
-	(void)touchDebug;
+	fTouchDebug=touchDebug==1;
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
     fScanout=yukino_surface_create_physical(fPhys,fWidth,fHeight,fRowBytes,YUKINO_FB_FORMAT_BGRA);
     fPixels=fScanout ? fScanout->kernelAddress():0;
-    fSurface=yukino_surface_create_buffer(fWidth,fHeight,(fWidth*4+63)&~63U,YUKINO_FB_FORMAT_BGRA);
+    fSurface=yukino_surface_create_buffer(fLogicalW,fLogicalH,fLogicalStride,YUKINO_FB_FORMAT_BGRA);
     fComposition=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,
-        (uint64_t)fRowBytes*fHeight,page_size);
+        (uint64_t)fLogicalStride*fLogicalH,page_size);
+    if(fLogicalW!=fWidth || fLogicalH!=fHeight)
+        fScaled=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,
+            (uint64_t)fRowBytes*fHeight,page_size);
 	fWorkLoop = IOWorkLoop::workLoop();
-	if (fLock == NULL || fClients == NULL || fPixels == 0 || fSurface == NULL || fWorkLoop == NULL || fComposition == NULL) {
+	if (fLock == NULL || fClients == NULL || fPixels == 0 || fSurface == NULL || fWorkLoop == NULL || fComposition == NULL ||
+            ((fLogicalW!=fWidth || fLogicalH!=fHeight) && !fScaled)) {
 		IOLog("YUKINO FB: setup failed\n");
 		OSSafeReleaseNULL(fSurface);
         OSSafeReleaseNULL(fScanout);
 		OSSafeReleaseNULL(fWorkLoop);
         OSSafeReleaseNULL(fComposition);
+        OSSafeReleaseNULL(fScaled);
 		return false;
 	}
 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
@@ -271,18 +292,23 @@ AppleCLCD::start(IOService *provider)
 		IOLog("YUKINO FB: no vsync timer\n");
 		return false;
 	}
-	uint32_t hz = 10;
+	uint32_t hz = 60;
 	PE_parse_boot_argn("yukino-fb-hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
-	fVsync->setTimeoutUS(YUKINO_FB_VSYNC_US);
+    clock_interval_to_absolutetime_interval(YUKINO_FB_VSYNC_US,NSEC_PER_USEC,&fVsyncInterval);
+    fNextVsync=mach_absolute_time();scheduleVsync();
+    IOLog("YUKINO FB: target-hz=%u cached-scale=%u\n",60/fFlushTicks,fScaled!=NULL);
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
 	setProperty("YukinoSoftwareVsync",kOSBooleanTrue);
 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+    pearl_backlight_start(this);
 	registerService();
 	IOLog("YUKINO FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+    IOLog("YUKINO FB: aspect-fill %ux%u origin=%d,%d touch-debug=%u\n",
+        fViewport.width,fViewport.height,fViewport.x,fViewport.y,fTouchDebug);
 	return true;
 }
 
@@ -294,9 +320,17 @@ void AppleCLCD::free(void)
     if(fLock)IOLockLock(fLock);
     retired.exchange(fPendingSurface);
     if(fLock)IOLockUnlock(fLock);
-    OSSafeReleaseNULL(fClients);OSSafeReleaseNULL(fSurface);OSSafeReleaseNULL(fScanout);OSSafeReleaseNULL(fComposition);
+    OSSafeReleaseNULL(fClients);OSSafeReleaseNULL(fSurface);OSSafeReleaseNULL(fScanout);OSSafeReleaseNULL(fComposition);OSSafeReleaseNULL(fScaled);
     if(fLock){IOLockFree(fLock);fLock=NULL;}
     IOService::free();
+}
+
+void AppleCLCD::scheduleVsync(void)
+{
+    uint64_t now=mach_absolute_time();
+    fNextVsync+=fVsyncInterval;
+    if(fNextVsync<=now)fNextVsync+=((now-fNextVsync)/fVsyncInterval+1)*fVsyncInterval;
+    fVsync->wakeAtTime(fNextVsync);
 }
 
 void
@@ -338,7 +372,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			}
 			(void)yukino_console_present();
 		}
-		sender->setTimeoutUS(YUKINO_FB_VSYNC_US);
+		fb->scheduleVsync();
 		return;
 	}
 	bool redraw=fb->fContentDirty;
@@ -360,7 +394,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
         if(fb->fTouchDebug && (count%6)==0 && fb->touchOverlay())
             (void)yukino_console_present();
 
-	sender->setTimeoutUS(YUKINO_FB_VSYNC_US);
+	fb->scheduleVsync();
+	(void)sender;
 }
 
 void
@@ -432,9 +467,10 @@ AppleCLCD::swap(const uint8_t *rec)
 void
 AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &frame)
 {
+        uint64_t begin=mach_absolute_time();
         uint32_t mask=get32(rec,0x104)&((1U<<YUKINO_FB_LAYERS)-1);int changed=0;
         uintptr_t staging=(uintptr_t)fComposition->getBytesNoCopy();
-        struct lk_framebuffer dst={staging,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,LK_PIXEL_XRGB8888};
+        struct lk_framebuffer dst={staging,(uint64_t)fLogicalStride*fLogicalH,fLogicalW,fLogicalH,fLogicalStride,LK_PIXEL_XRGB8888};
         /* Compose against black, never the previous scanout. Removed/moving
          * layers must not leave stale pixels, and blending must not read WC RAM.
          * The cached default surface remains an independent input here. */
@@ -461,11 +497,35 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
                 if(copied>0)changed=1;
             }
         }
-        /* Publish once after composition. Even an empty/clipped frame clears
-         * the old image. Copy only visible bytes, retaining scanout padding. */
+        uint64_t composed=mach_absolute_time();
+        uintptr_t output=staging;uint32_t outputStride=fLogicalStride;
+        /* Aspect-fill: keep the ratio, fill the panel, crop the oversized
+         * edges. HID applies this same viewport in the inverse direction. */
+        if(fScaled){
+            output=(uintptr_t)fScaled->getBytesNoCopy();outputStride=fRowBytes;
+            struct lk_framebuffer scaled={output,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,LK_PIXEL_XRGB8888};
+            if(lk_fb_blit_scaled(&scaled,&dst,0,0,fLogicalW,fLogicalH,
+                    fViewport.x,fViewport.y,fViewport.width,fViewport.height,0)<0){
+                IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
+            }
+        }
+        uint64_t scaledAt=mach_absolute_time();
+        /* Only wide row copies touch the uncached live scanout. */
         yukino_console_set_graphics(1);
         for(uint32_t y=0;y<fHeight;++y)
-            memcpy((void *)(fPixels+(uint64_t)y*fRowBytes),(void *)(staging+(uint64_t)y*fRowBytes),fWidth*4);
+            memcpy((void *)(fPixels+(uint64_t)y*fRowBytes),(void *)(output+(uint64_t)y*outputStride),fWidth*4);
+        uint64_t copied=mach_absolute_time();
+        ++fFrames;fComposeTicks+=composed-begin;fScaleTicks+=scaledAt-composed;fCopyTicks+=copied-scaledAt;
+        if(copied-begin>fMaxFrameTicks)fMaxFrameTicks=copied-begin;
+        if(fFrames==1 || (fFrames%120)==0){
+            uint64_t composeNs,scaleNs,copyNs,maxNs;
+            absolutetime_to_nanoseconds(fComposeTicks/fFrames,&composeNs);
+            absolutetime_to_nanoseconds(fScaleTicks/fFrames,&scaleNs);
+            absolutetime_to_nanoseconds(fCopyTicks/fFrames,&copyNs);
+            absolutetime_to_nanoseconds(fMaxFrameTicks,&maxNs);
+            IOLog("YUKINO FB: frames=%llu compose-us=%llu scale-us=%llu copy-us=%llu max-us=%llu\n",
+                fFrames,composeNs/1000,scaleNs/1000,copyNs/1000,maxNs/1000);
+        }
         touchOverlay();
         if(yukino_console_present()){
             IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
@@ -576,6 +636,10 @@ bool AppleCLCD::touchOverlay(void)
         }
     }
     if(overlay || fWidth<64 || fHeight<96)return overlay;
+    if(!fTouchDebug){
+        drawConsolePanel((volatile uint32_t *)fPixels,fRowBytes,fWidth,fHeight,16);
+        return false;
+    }
     char text[4][128]={{0}};
     bool power=false,touch=false;unsigned lineCount=2;
     if(uiCrashLock){
@@ -785,6 +849,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			IOLockUnlock(fFB->fLock);
 			IOLog("YUKINO FB: display %s\n", off ? "off" : "on");
+            pearl_backlight_power(!off);
 			if (!off)
 				yukino_touch_display_on();
 		}

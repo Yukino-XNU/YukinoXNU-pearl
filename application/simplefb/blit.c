@@ -52,26 +52,54 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer
     long long right=(long long)dx+dw,bottom=(long long)dy+dh;
     if(right>d->width)right=d->width;
     if(bottom>d->height)bottom=d->height;
+    if(right<=left || bottom<=top)return 0;
     int reverse=(s->format==LK_PIXEL_XBGR8888 || s->format==LK_PIXEL_ABGR8888) !=
                 (d->format==LK_PIXEL_XBGR8888 || d->format==LK_PIXEL_ABGR8888);
     int alpha=blend && (s->format==LK_PIXEL_ARGB8888 || s->format==LK_PIXEL_ABGR8888),changed=0;
+    int words=!alpha && !((s->base|d->base|s->stride|d->stride)&3);
     long long start=(left-dx)*sw,first=(long long)sx+start/dw,remainder=start%dw;
     long long step=sw/dw,fraction=sw%dw;
+    long long last=(long long)sx+(right-1-dx)*sw/dw;
+    int opaque_span=words && !reverse && first>=0 && last<s->width;
     for(long long y=top;y<bottom;++y){
         long long iy=(long long)sy+(y-dy)*sh/dh;
         if(iy<0 || iy>=s->height)continue;
         const unsigned char *row=(const void *)(lk_uptr)(s->base+(lk_u64)iy*s->stride);
         unsigned char *out=(void *)(lk_uptr)(d->base+(lk_u64)y*d->stride+(lk_u64)left*4);
         long long ix=first,error=remainder;
+        if(opaque_span){
+            const lk_u32 *pixels=(const void *)row;
+            lk_u32 *target=(void *)out;
+            unsigned index=(unsigned)first,carry=(unsigned)remainder;
+            unsigned count=(unsigned)(right-left),advance=(unsigned)step;
+            unsigned part=(unsigned)fraction,denominator=(unsigned)dw;
+            /* The complete source span was checked once. Keep exact nearest
+             * neighbour coordinates, without per-pixel bounds/format tests. */
+            for(unsigned col=0;col<count;++col){
+                target[col]=pixels[index]|0xff000000U;
+                index+=advance;carry+=part;
+                if(carry>=denominator){++index;carry-=denominator;}
+            }
+            changed=1;continue;
+        }
         for(long long x=left;x<right;++x,out+=4){
             if(ix>=0 && ix<s->width){
                 const unsigned char *in=row+ix*4;
-                unsigned a=alpha ? in[3]:255;
-                for(unsigned c=0;c<3;++c){
-                    unsigned value=in[reverse ? 2-c:c]+((unsigned)out[c]*(255-a)+127)/255;
-                    out[c]=(unsigned char)(value>255 ? 255:value);
+                if(words){
+                    /* Opaque copies never read the destination. Scanout can
+                     * be uncached: even a discarded read is very expensive. */
+                    lk_u32 pixel=*(const lk_u32 *)in;
+                    if(reverse)pixel=(pixel&0xff00ff00U)|((pixel&255)<<16)|((pixel>>16)&255);
+                    *(lk_u32 *)out=pixel|0xff000000U;
+                }else{
+                    unsigned a=alpha ? in[3]:255;
+                    for(unsigned c=0;c<3;++c){
+                        unsigned value=in[reverse ? 2-c:c]+(alpha ? ((unsigned)out[c]*(255-a)+127)/255:0);
+                        out[c]=(unsigned char)(value>255 ? 255:value);
+                    }
+                    out[3]=255;
                 }
-                out[3]=255;changed=1;
+                changed=1;
             }
             ix+=step;error+=fraction;
             if(error>=dw){++ix;error-=dw;}

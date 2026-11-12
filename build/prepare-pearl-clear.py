@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Generate a bounded v10 RUN_FRAGMENT clear from pinned Mesa descriptors."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+REF = ROOT / 'out/pearl/gpu-reference/mesa-v10-875160e'
+DESC, DATA, FENCE = 0x10028000, 0x10030000, 0x10004000
+CASES = [(32, 32, 256, 0xff3366cc), (64, 32, 320, 0xff00ff00), (48, 48, 256, 0xffff00ff)]
+
+
+def generate():
+    for manifest in ['sources.json', 'graphics-sources.json']:
+        m = json.loads((REF / manifest).read_text())
+        assert m['commit'] == '875160ed32cc5bc32777fa04870a0a57ed38c987'
+        for f, sha in m['files'].items():
+            assert hashlib.sha256((REF / Path(f).name).read_bytes()).hexdigest() == sha, f
+    xml = ET.parse(REF / 'v10.xml').getroot()
+    enums = {e.get('name'): {v.get('name'): int(v.get('value'), 0) for v in e.findall('value')}
+             for e in xml.findall('enum')}
+    structs = {s.get('name'): s for s in xml.findall('struct')}
+
+    def pack(name, values):
+        s = structs[name]
+        assert set(values) <= {f.get('name') for f in s.findall('field')}
+        bits, high = 0, 0
+        for f in s.findall('field'):
+            loc = f.get('start').split(':')
+            shift = int(loc[0]) if len(loc) == 1 else int(loc[0])*32+int(loc[1])
+            width = int(f.get('size')); high = max(high, shift+width)
+            val = values.get(f.get('name'), f.get('default', 0))
+            if f.get('type') in structs:
+                val = int.from_bytes(pack(f.get('type'), val if isinstance(val, dict) else {}), 'little')
+            elif isinstance(val, str):
+                val = enums.get(f.get('type'), {}).get(val, val)
+                if isinstance(val, str):
+                    val = {'true': 1, 'false': 0}.get(val, val)
+                    if isinstance(val, str): val = int(val, 0)
+            mod = f.get('modifier', '')
+            if mod == 'minus(1)': val -= 1
+            elif mod == 'log2':
+                assert val > 0 and not val & (val-1); val = val.bit_length()-1
+            elif mod.startswith('shr('):
+                n = int(mod[4:-1]); assert not val & ((1 << n)-1); val >>= n
+            else: assert not mod, mod
+            assert 0 <= val < 1 << width, (name, f.get('name'), val)
+            bits |= val << shift
+        size = int(s.get('size', str((high+31)//32))) * 4
+        return bits.to_bytes(size, 'little')
+
+    def ins(name, **f):
+        return int.from_bytes(pack('CS '+name, {k.replace('_', ' '): v for k, v in f.items()}), 'little')
+
+    def move(reg, val):
+        assert val < 1 << 48
+        return ins('MOVE48', Destination=reg, Immediate=val)
+
+    fbds, streams = [], []
+    for i, (w, h, stride, color) in enumerate(CASES):
+        params = pack('Framebuffer Parameters', {
+            'Sample Locations': DESC+4096, 'Width': w, 'Height': h,
+            'Bound Max X': w-1, 'Bound Max Y': h-1, 'Sample Count': 1,
+            'Tie-Break Rule': 'MINUS_180_IN_0_OUT', 'Effective Tile Size': 256,
+            'Render Target Count': 1, 'Color Buffer Allocation': 1024,
+            'Z Internal Format': 'D24', 'Tiler': 0})
+        rt = pack('RGB Render Target', {
+            'Internal Format': 'R8G8B8A8', 'Write Enable': 1,
+            'Writeback Format': 'R8G8B8A8', 'Writeback Block Format': 'Linear',
+            'Swizzle': 0x688, 'Clean Tile Write Enable': 1,
+            'Writeback buffer': {'Base': DATA+i*32768+256, 'Row Stride': stride},
+            'Clear': {'Color '+str(j): color for j in range(4)}})
+        assert len(params) == 64 and len(rt) == 64
+        fbds.append(params+bytes(64)+rt)
+        pointer = int.from_bytes(pack('Framebuffer pointer', {'Render target count': 1,
+                                 'Pointer': DESC+i*256}), 'little')
+        cs = [ins('SET_SB_ENTRY', Endpoint_entry=0, Other_entry=1),
+              ins('REQ_RESOURCE', Fragment=1),
+              ins('MOVE32', Destination=48, Immediate=0),
+              ins('FLUSH_CACHE2', L2_flush_mode='Clean and invalidate',
+                  LSC_flush_mode='Clean and invalidate', Other_flush_mode='Invalidate',
+                  Latest_Flush_ID=48, Signal_slot=1), ins('WAIT', Wait_mask=2),
+              move(40, pointer), ins('MOVE32', Destination=42, Immediate=0),
+              ins('MOVE32', Destination=43, Immediate=(w-1)|((h-1)<<16)),
+              move(44, 0), ins('MOVE32', Destination=46, Immediate=0),
+              ins('RUN_FRAGMENT'), ins('WAIT', Wait_mask=1),
+              ins('FLUSH_CACHE2', L2_flush_mode='Clean', LSC_flush_mode='Clean',
+                  Latest_Flush_ID=48, Signal_slot=1), ins('WAIT', Wait_mask=2),
+              ins('REQ_RESOURCE'), move(52, FENCE),
+              ins('MOVE32', Destination=54, Immediate=0x434c5231+i),
+              ins('SYNC_SET32', Address=52, Data=54, Error_propagate=1, Signal_slot=1),
+              ins('WAIT', Wait_mask=2)]
+        streams.append(cs)
+    header = ['/* Generated by build/prepare-pearl-clear.py; pinned Mesa v10. */', '#pragma once',
+              'static const unsigned pearl_clear_cases[3][4]={'+','.join(
+                  '{%uU,%uU,%uU,0x%08xU}' % c for c in CASES)+'};',
+              'static const unsigned char pearl_clear_fbd[3][192]={']
+    header += ['    {'+','.join('0x%02x'%b for b in x)+'},' for x in fbds]
+    header += ['};', 'static const unsigned long long pearl_clear_cs[3][%u]={' % len(streams[0])]
+    header += ['    {'+','.join('0x%016xULL'%x for x in cs)+'},' for cs in streams]
+    samples = bytearray(256)
+    struct.pack_into('<HH', samples, 0, 128, 128)
+    struct.pack_into('<HH', samples, 128, 128, 128)
+    header += ['};', 'static const unsigned char pearl_clear_samples[256]={'+','.join('0x%02x'%b for b in samples)+'};']
+    return '\n'.join(header)+'\n', {'cases': CASES, 'fbd_hex': [x.hex() for x in fbds],
+                                   'cs_bytes': len(streams[0])*8, 'hardware_verified': False}
+
+
+if __name__ == '__main__':
+    h, r = generate()
+    (ROOT/'application/include/lk/pearl_clear.h').write_text(h)
+    (REF/'pearl-clear.json').write_text(json.dumps(r, indent=2)+'\n')
+    print('G7 clear descriptors/CS generated', r['cs_bytes'])

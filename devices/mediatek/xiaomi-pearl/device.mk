@@ -5,6 +5,10 @@ DEVICE_ALIASES := pearl
 DEVICE_CODENAME := pearl
 # 1080x2460 ~6.6-inch panel: the iOS display node needs a non-zero DPI.
 DISPLAY_DPI := 407
+# iOS 16 status-bar layout profile, scaled in full to the 1080x2460 scanout.
+DISPLAY_CANVAS_WIDTH := 1125
+DISPLAY_CANVAS_HEIGHT := 2436
+DISPLAY_CANVAS_DPI := 458
 # ramoops console zone on pearl (live DT mblock-10-pstore + kernel cmdline):
 #   mem_address=0x48090000 mem_size=0xe0000 console_size=0x40000
 # dmesg zone occupies the first 0x90000, so the console record starts here.
@@ -35,6 +39,46 @@ XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_power.c
 XNU_DEVICE_SOURCES += application/power/bq28z610.c
 XNU_DEVICE_SOURCES += application/power/mt6375.c
 XNU_DEVICE_SOURCES += application/power/kernel_battery.cpp
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_backlight.c
+XNU_DEVICE_SOURCES += application/backlight/lm36273.c
+XNU_DEVICE_SOURCES += application/backlight/kernel_backlight.cpp
+XNU_DEVICE_SOURCES += application/include/lk/pearl_backlight.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_backlight_levels.h
+# Stage 1 Wi-Fi probe: the only YukinoWiFiHardware implementation for Pearl.
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi.cpp
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_power.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_stage.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_rom.c
+XNU_DEVICE_SOURCES += application/wifi/pearl_firmware.c
+XNU_DEVICE_SOURCES += application/wifi/pearl_memory.c
+XNU_DEVICE_SOURCES += application/wifi/pearl_stage.c
+XNU_DEVICE_SOURCES += application/wifi/pearl_rom.c
+XNU_DEVICE_SOURCES += application/wifi/pearl_hif.c
+XNU_DEVICE_SOURCES += application/wifi/firmware.c
+XNU_DEVICE_SOURCES += application/fdt/fdt.c
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_memory.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_firmware.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_stage.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_rom.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_hif.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_checkpoint.h
+# Opt-in MT6895 GPU snapshot and GPUEB power handshake.
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_gpu.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_gpueb.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_csf.c
+XNU_DEVICE_SOURCES += application/gpu/pearl_csf.c
+XNU_DEVICE_SOURCES += application/gpu/pearl_native.cpp
+XNU_DEVICE_SOURCES += application/gpu/pearl_gpu_install.c
+XNU_DEVICE_SOURCES += application/include/lk/pearl_gpu_assets.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_gpu_readback.h
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_display.c
+XNU_DEVICE_SOURCES += application/display/pearl_display_probe.c
+XNU_DEVICE_SOURCES += application/include/lk/pearl_display_probe.h
+XNU_DEVICE_SOURCES += application/include/lk/arm64_user_cache.h
+# Explicitly prepared local functional-test bundle; absent for normal builds.
+ifneq ($(wildcard out/pearl/gpu-userspace/pearl_gpu_bundle.c),)
+XNU_DEVICE_SOURCES += out/pearl/gpu-userspace/pearl_gpu_bundle.c
+endif
 APPLICATION_MODULES := runtime fdt memory entropy pstore log cpu font simplefb memu spmi xnu
 
 DEVICE_SOURCES := devices/mediatek/xiaomi-pearl/memory_map.c
@@ -46,6 +90,8 @@ DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/lk_touch.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/lk_nvt_fw01.c
 # Publish only the Wi-Fi compatible node; the address table lives in the XNU board code.
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/wifi.c
+DEVICE_SOURCES += application/wifi/pearl_memory.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/gpu.c
 
 # Lets application/main.c call the Pearl-only touch preload.
 PLATFORM_FLAGS += -DDEVICE_XIAOMI_PEARL=1

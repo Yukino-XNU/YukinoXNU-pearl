@@ -1,0 +1,17 @@
+{
+  "repository": "https://github.com/Ken-u/Mali",
+  "commit": "7167b67ccb20d6c8a29260c0bb1ee30d487617f5",
+  "files": {
+    "Mali.cpp": "5452464de47188c9210bb09e2e6c8de69d4c644ee7d377aabf7dbfb4d7c6b955",
+    "mali_uapi.h": "53fad8f4d8dd8156e5bfae78a3dece0bbdf004f9a079281738caedb391113e7e",
+    "LICENSE": "6c9663f15615dd16811a89c902b5b8a5b3bba9970b7ebca575d161dd49d64938"
+  },
+  "adaptations": [
+    "MT6895 GPUEB callbacks replace all RK3588 PMU/CRU and startup code",
+    "Shipping LK-owned CSF firmware accessor replaces embedded RK firmware",
+    "CPU physical page numbers use PAGE_SHIFT; GPU page tables remain 4KiB",
+    "Known CSF1.1 interface and firmware section bounds gates",
+    "Native lifecycle retains power/DMA on uncertain initialization",
+    "Metal plugin publication remains disabled until installed/validated"
+  ]
+}
