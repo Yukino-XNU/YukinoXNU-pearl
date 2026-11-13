@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import boot_image as boot
 
 
-def fdt(compatible=b"mediatek,MT6985\0"):
+def fdt(compatible=b"mediatek,MT6895\0"):
     tree = struct.pack(">I", 1) + bytes(4)
     tree += struct.pack(">III", 3, len(compatible), 0) + compatible
     tree += bytes((-len(tree)) % 4) + struct.pack(">II", 2, 9)

@@ -135,7 +135,7 @@ def identity(manifest, pin, product=None):
         'static const char lk_ios_product[] = '+json.dumps(pin['product'])+';',
         'static const char lk_ios_board[] = '+json.dumps(pin['board'].upper())+';',
         'static const char lk_ios_target[] = '+json.dumps(pin['board'].upper().removesuffix('AP'))+';',
-        '/* Firmware protocol compatibility ID; not the MT6985 hardware ID. */',
+        '/* Firmware protocol compatibility ID; not the MT6895 hardware ID. */',
         'static const unsigned lk_ios_chip_id = 0x%xU;' % chip,
         '/* Local development identity, not a hardware ECID. */',
         'static const unsigned long long lk_ios_development_id = 0x%xULL;' % local_id]

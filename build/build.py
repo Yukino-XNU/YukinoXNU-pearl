@@ -13,11 +13,11 @@ from dependencies import ensure, profiles
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, epilog=(
-        "Examples:\n  ./build.sh --list\n  ./build.sh xiaomi-corot debug\n"
+        "Examples:\n  ./build.sh --list\n  ./build.sh xiaomi-pearl debug\n"
         "  ./build.sh qemu-virt release -j 8\n"
-        "  ./build.sh xiaomi-corot debug --target boot-v2 --diagnostic ramoops-display "
+        "  ./build.sh xiaomi-pearl debug --target boot-v2 --diagnostic ramoops-display "
         "--xnu-bootstrap --boot-header PATH --vendor-boot PATH --fdt PATH\n"
-        "  ./build.sh xiaomi-corot debug --target xnu-linux"),
+        "  ./build.sh xiaomi-pearl debug --target xnu-linux"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("product", nargs="?")
     p.add_argument("variant", nargs="?", choices=("debug", "release"), default="release")

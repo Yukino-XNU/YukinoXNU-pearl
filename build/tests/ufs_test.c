@@ -408,7 +408,7 @@ static void power_tests(struct model *m)
     io=power_fixture(m);m->power_bad_status=1;
     assert(mt6985_ufs_power(&io,&state,3)==LK_BLOCK_IO && state.changed);
     assert(mt6985_ufs_power(&io,&state,0)==LK_BLOCK_INVALID);
-    puts("MT6985 HS negotiation: advertised gear/lane limits, FASTAUTO -> FAST, peer sync, asynchronous power completion and failure guards passed");
+    puts("MT6895 HS negotiation: advertised gear/lane limits, FASTAUTO -> FAST, peer sync, asynchronous power completion and failure guards passed");
 }
 static lk_u64 direct_address(void *context,const void *buffer)
 {
@@ -506,11 +506,11 @@ int main(void)
     assert(lk_ufs_scsi_read(&host,2,tur,6,NULL,0)==LK_BLOCK_IO && !host.ready &&
            host.ocs==15 && !host.response && !m.unpublished);
     lk_u32 mode;io=fixture(&m);
-    assert(!lk_xnu_platform_ufs("mediatek,mt6985-ufshci",0x112b0000,0x2300,&io,&mode));
+    assert(!lk_xnu_platform_ufs("mediatek,mt6895-ufshci",0x112b0000,0x2300,&io,&mode));
     m.regs[0x28/4]=1;
-    assert(lk_xnu_platform_ufs("mediatek,mt6985-ufshci",0x112b0000,0x2300,&io,&mode)==LK_BLOCK_UNSUPPORTED && !m.writes);
+    assert(lk_xnu_platform_ufs("mediatek,mt6895-ufshci",0x112b0000,0x2300,&io,&mode)==LK_BLOCK_UNSUPPORTED && !m.writes);
     assert(lk_xnu_platform_ufs_resource("qcom,ufs",0x112b0000,0x2300)==LK_BLOCK_UNSUPPORTED);
     link_tests(&m);scsi_tests(&m);write_tests(&m);power_tests(&m);
     free(data);direct_tests(&m);free(m.dma);free(m.device_dma);free(m.media);free(m.stable);
-    puts("UFS DMA/ownership, MT6985 cold probe, SCSI response/sense formats, unit attention/readiness retries, request-sense, power activation, bounded writes/cache persistence and read-only default tests passed");
+    puts("UFS DMA/ownership, MT6895 cold probe, SCSI response/sense formats, unit attention/readiness retries, request-sense, power activation, bounded writes/cache persistence and read-only default tests passed");
 }

@@ -33,7 +33,7 @@ def main():
     report.write_text(json.dumps({**source, "path": str(destination), "clean": True,
                                   "compiled": False}, indent=2) + "\n")
     print(f"Unmodified XNU {source['tag']}: {destination}")
-    print("Source fetch only; kernel build dependencies and the MT6985 port are separate.")
+    print("Source fetch only; kernel build dependencies and the MT6895 port are separate.")
 
 
 if __name__ == "__main__":

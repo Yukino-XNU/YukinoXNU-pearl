@@ -4,7 +4,7 @@
 #include "fill_cases.h"
 
 /* Linked only into the integration fixture. QEMU's homogeneous A57 CPUs
- * cannot model MT6985's heterogeneous MIDRs: supply virtual topology and
+ * cannot model MT6895's heterogeneous MIDRs: supply virtual topology and
  * explicitly select CPU1, while keeping the real SMP and handoff code.
  */
 void __wrap_lk_hardware_probe(struct lk_hardware_info *info)

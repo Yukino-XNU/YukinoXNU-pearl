@@ -150,7 +150,7 @@
     "external_irq_dispatch": false,
     "ipi_dispatch": true,
     "corecrypto_provider": false,
-    "bootstrap_random_source": "explicit MT6985 secure-firmware TRNG, otherwise ARM64 FEAT_RNG RNDRRS; bounded stateless hardware output",
+    "bootstrap_random_source": "explicit MT6895 secure-firmware TRNG, otherwise ARM64 FEAT_RNG RNDRRS; bounded stateless hardware output",
     "image4_provider": false,
     "amfi_provider": false,
     "trust_cache_without_providers": "unavailable; loads not supported, queries not found, zero capabilities",

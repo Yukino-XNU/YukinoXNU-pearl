@@ -26,30 +26,30 @@ class ProductBuild(unittest.TestCase):
         self.assertTrue((ROOT / "build.sh").is_symlink())
         self.assertEqual((ROOT / "build.sh").resolve(), ROOT / "build/build.sh")
         text = self.cli("--list", cwd=ROOT / "out")
-        self.assertIn("xiaomi-corot", text)
+        self.assertIn("xiaomi-pearl", text)
         self.assertIn("qemu-virt", text)
         self.assertEqual(subprocess.check_output([str(ROOT / "build/build.sh"), "--list"], text=True), text)
 
     def test_cli_arguments_and_alias(self):
-        out = self.cli("corot", "debug", "-j", "3", "--target", "boot-v2", "--diagnostic", "ramoops-display",
+        out = self.cli("pearl", "debug", "-j", "3", "--target", "boot-v2", "--diagnostic", "ramoops-display",
                        "--xnu-bootstrap", "--boot-header", "out/a header", "--set", "XNU_BOOT_ARGS=a b", "--dry-run")
         args = shlex.split(out.splitlines()[-1])
-        self.assertIn("DEVICE=xiaomi-corot", args)
+        self.assertIn("DEVICE=xiaomi-pearl", args)
         self.assertIn("LK_DEBUG=1", args)
         self.assertIn("-j3", args)
         self.assertIn("BOOT_HEADER=" + str(ROOT / "out/a header"), args)
         self.assertIn("XNU_BOOT_ARGS=a b", args)
         self.assertEqual(args[-1], "boot-v2")
-        for argv in (("../corot",), ("missing-phone",), ("corot", "wrong"),
-                     ("corot", "-j", "0"), ("corot", "--set", "DEVICE=qemu-virt")):
+        for argv in (("../pearl",), ("missing-phone",), ("pearl", "wrong"),
+                     ("pearl", "-j", "0"), ("pearl", "--set", "DEVICE=qemu-virt")):
             self.cli(*argv, "--dry-run", ok=False)
 
     def test_existing_make_configurations(self):
-        phone = config.configuration(ROOT / "devices/mediatek/xiaomi-corot/device.mk")
+        phone = config.configuration(ROOT / "devices/mediatek/xiaomi-pearl/device.mk")
         qemu = config.configuration(ROOT / "devices/qemu-virt/device.mk")
-        self.assertEqual(phone["SOC"], "MT6985")
+        self.assertEqual(phone["SOC"], "MT6895")
         self.assertEqual(qemu["SOC"], "virt")
-        self.assertIn("platform/mediatek/MT6985/ufs.c", phone["XNU_PLATFORM_SOURCES"])
+        self.assertIn("platform/mediatek/MT6895/ufs.c", phone["XNU_PLATFORM_SOURCES"])
         self.assertNotIn("MT6985", phone["XNU_COMMON_SOURCES"])
         self.assertNotIn("mt6639.c", phone["XNU_COMMON_SOURCES"])
         self.assertEqual(qemu["XNU_PLATFORM_SOURCES"], "")
@@ -76,16 +76,16 @@ class ProductBuild(unittest.TestCase):
             self.assertEqual(values["XNU_PLATFORM_SOURCES"], "application/ufs/uic.c")
             self.assertNotIn("MT6985", json.dumps(values))
             self.cli("test-new-product", "release", "--dry-run")
-            device.write_text(device.read_text().replace("test-alias", "corot"))
+            device.write_text(device.read_text().replace("test-alias", "xiaomi-pearl"))
             with self.assertRaises(ValueError):
                 config.products()
 
     def test_native_staging_has_no_collisions_or_hidden_board_list(self):
         spec = importlib.util.spec_from_file_location("native", ROOT / "build/xnu-linux.py")
         module = importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        module.DEVICE_CONFIG = ROOT / "devices/mediatek/xiaomi-corot/device.mk"
+        module.DEVICE_CONFIG = ROOT / "devices/mediatek/xiaomi-pearl/device.mk"
         files = module.bootstrap_sources()
-        self.assertIn(ROOT / "devices/mediatek/xiaomi-corot/xnu_wifi.c", files)
+        self.assertIn(ROOT / "devices/mediatek/xiaomi-pearl/xnu_wifi.cpp", files)
         outputs = [module.stage_target(p) for p in files if p.suffix in (".c", ".cpp", ".S")]
         self.assertEqual(len(outputs), len(set(outputs)))
         self.assertIn(Path("libkern/yukino/platform_ufs.c"), outputs)

@@ -64,11 +64,13 @@ static unsigned int fixture(unsigned int flags)
     used = strings_used = 0;
     memset(structure, 0, sizeof(structure)); memset(strings, 0, sizeof(strings));
     memset(blob, 0, sizeof(blob));
-    begin(""); number("#address-cells", flags & WRONG_ROOT_CELLS ? 1 : 2);
+    begin(""); number("#address-cells", 2);
     number("#size-cells", 2);
+    begin("soc"); number("#address-cells", flags & WRONG_ROOT_CELLS ? 1 : 2); number("#size-cells", 2);
+    prop("compatible", "simple-bus", sizeof("simple-bus")); prop("ranges", NULL, 0);
     for (unsigned int i=0; i<(flags & DUP_NODE ? 2U : 1U); ++i) {
         begin(i ? "watchdog@other" : "watchdog@1C007000");
-        const char compatible[]="mediatek,mt6985-wdt\0mediatek,mt6589-wdt";
+        const char compatible[]="mediatek,mt6895-wdt\0mediatek,mt6589-wdt";
         if (flags & WRONG_COMPATIBLE) prop("compatible","mediatek,mt6589-wdt",sizeof("mediatek,mt6589-wdt"));
         else prop("compatible",compatible,sizeof(compatible)-(flags & BAD_STRINGS ? 1 : 0));
         if (!(flags & NO_REG)) reg("reg",2,flags & WRONG_BASE ? 0x10007000 : 0x1c007000,
@@ -76,7 +78,7 @@ static unsigned int fixture(unsigned int flags)
         if (flags & DISABLED_NODE) prop("status","disabled",9);
         emit(2);
     }
-    emit(2); emit(9);
+    emit(2); emit(2); emit(9);
     unsigned int structure_offset=56, strings_offset=structure_offset+used;
     write32(blob,0xd00dfeed); write32(blob+4,strings_offset+strings_used);
     write32(blob+8,structure_offset); write32(blob+12,strings_offset);
@@ -96,36 +98,36 @@ int main(int argc, char **argv)
         size_t size=fread(data,1,LK_FDT_MAX_SIZE+1,file);
         assert(!ferror(file) && size<=LK_FDT_MAX_SIZE && !fclose(file));
         assert(!lk_fdt_open(data,size,&tree));
-        assert(!mt6985_watchdog_resource(&tree,&resource));
-        printf("MT6985 AP watchdog: base=0x%llx size=0x%llx (offline, no MMIO)\n",
+        assert(!mt6895_watchdog_resource(&tree,&resource));
+        printf("MT6895 AP watchdog: base=0x%llx size=0x%llx (offline, no MMIO)\n",
                 (unsigned long long)resource.base,(unsigned long long)resource.size);
         free(data); return 0;
     }
     unsigned int size=fixture(0);
     assert(!lk_fdt_open(blob,size,&tree));
-    assert(!mt6985_watchdog_resource(&tree,&resource));
+    assert(!mt6895_watchdog_resource(&tree,&resource));
     assert(resource.base==0x1c007000 && resource.size==0x100);
     for (unsigned int flag=WRONG_BASE;flag<=BAD_STRINGS;flag<<=1) {
         resource=(struct lk_memory_range){0,0};
         size=fixture(flag); assert(!lk_fdt_open(blob,size,&tree));
-        assert(mt6985_watchdog_resource(&tree,&resource)<0);
+        assert(mt6895_watchdog_resource(&tree,&resource)<0);
         assert(!resource.base && !resource.size);
     }
     lk_u32 words[66], saved[66], before, after;
     for (unsigned int i=0;i<66;++i) words[i]=0xa5a50000U+i;
     words[1]=0x7d; memcpy(saved,words,sizeof(words));
-    assert(!mt6985_watchdog_stop(words+1,0x100,&before,&after));
+    assert(!mt6895_watchdog_stop(words+1,0x100,&before,&after));
     assert(before==0x7d && after==0x2200007c);
     saved[1]=0x2200007c; assert(!memcmp(words,saved,sizeof(words)));
     words[1]=0x7c; memcpy(saved,words,sizeof(words));
-    assert(!mt6985_watchdog_stop(words+1,0x100,&before,&after));
+    assert(!mt6895_watchdog_stop(words+1,0x100,&before,&after));
     assert(before==after && after==0x7c && !memcmp(words,saved,sizeof(words)));
     words[1]=0xffffffff; memcpy(saved,words,sizeof(words));
-    assert(mt6985_watchdog_stop(words+1,0x100,&before,&after)<0);
+    assert(mt6895_watchdog_stop(words+1,0x100,&before,&after)<0);
     assert(!memcmp(words,saved,sizeof(words)));
-    assert(mt6985_watchdog_stop((unsigned char *)words+1,0x100,&before,&after)<0);
-    assert(mt6985_watchdog_stop(words,3,&before,&after)<0);
-    assert(mt6985_watchdog_stop(NULL,0x100,&before,&after)<0);
-    puts("MT6985 watchdog: FDT resource guards, EN-only stop, adjacent registers preserved");
+    assert(mt6895_watchdog_stop((unsigned char *)words+1,0x100,&before,&after)<0);
+    assert(mt6895_watchdog_stop(words,3,&before,&after)<0);
+    assert(mt6895_watchdog_stop(NULL,0x100,&before,&after)<0);
+    puts("MT6895 watchdog: FDT resource guards, EN-only stop, adjacent registers preserved");
     return 0;
 }

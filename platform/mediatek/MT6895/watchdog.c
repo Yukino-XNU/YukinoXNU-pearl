@@ -34,7 +34,9 @@ int mt6895_watchdog_stop(volatile void *mapping, lk_u64 size,
     /* Shared MediaTek TOPRGU stop sequence: MODE_KEY=0x22000000, clear EN. */
     if (*before & 1U) {
         *mode = (*before & ~1U) | 0x22000000U;
+#if defined(__aarch64__)
         __asm__ volatile("dsb sy" ::: "memory");
+#endif
     }
     *after = *mode;
     return (*after & 1U) ? -1 : 0;

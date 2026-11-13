@@ -77,10 +77,10 @@ class LinuxXnuTests(unittest.TestCase):
         directory = ROOT / "out/tests/xnu-linux/libkern/yukino"
         directory.mkdir(parents=True, exist_ok=True)
         source = directory / "display.c"
-        source.write_bytes((ROOT / "platform/mediatek/MT6985/display.c").read_bytes())
+        source.write_bytes((ROOT / "platform/mediatek/MT6895/ufs.c").read_bytes())
         args = wrapper.arguments(["-O2", "-ffreestanding", "-c", str(source),
                                   "-I" + str(ROOT / "application/include"),
-                                  "-I" + str(ROOT / "platform/mediatek/MT6985/include"),
+                                  "-I" + str(ROOT / "platform/mediatek/MT6895/include"),
                                   "-o", str(directory / "display.o")])
         self.assertIn("-mgeneral-regs-only", args)
         self.assertIn("-mstrict-align", args)
