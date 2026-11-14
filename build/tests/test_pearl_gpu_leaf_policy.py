@@ -48,7 +48,7 @@ int main(int argc,char **argv){assert(argc==2);mode=(unsigned)atoi(argv[1]);
  const uint64_t va=0x70000000ULL;
  for(unsigned flags=0;flags<8;++flags){reset();Ctx c{1ULL<<47,0,{}, {}};
   assert(ctxMapBo(c,&bo,4096,va,8192,flags)==kIOReturnSuccess);
-  const bool nc=mode==1?false:mode==2?true:bool(flags&MALI_BIND_UNCACHED);
+  const bool nc=mode==1?false:mode==3?bool(flags&MALI_BIND_UNCACHED):true;
   uint64_t expected=nc?kLeafData:kLeafCached;if(flags&MALI_BIND_READONLY)expected|=kPteRdOnly;
   if(!(flags&MALI_BIND_NOEXEC))expected&=~kPteXn;
   assert(mapped.size()==2&&flushes==1&&c.mapCount==1&&!blocks);
@@ -82,7 +82,7 @@ int main(int argc,char **argv){assert(argc==2);mode=(unsigned)atoi(argv[1]);
             p=Path(d);(p/'leaf.cpp').write_text(harness.replace('ACTUAL',body))
             subprocess.run([os.environ.get('HOST_CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror',
                 '-fsanitize=address,undefined','-g',str(p/'leaf.cpp'),'-o',str(p/'leaf')],check=True)
-            for mode in ['0','1','2']:
+            for mode in ['0','1','2','3']:
                 subprocess.run([str(p/'leaf'),mode],check=True,timeout=20)
 
 if __name__=='__main__':unittest.main()

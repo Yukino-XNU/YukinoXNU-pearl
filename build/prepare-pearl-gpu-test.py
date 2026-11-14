@@ -49,19 +49,23 @@ static int prepare_memory_limit(void){
  }
  say("Pearl Vulkan memory limits verified active=512 inactive=512 MiB fatal=1");return 0;
 }
+extern int pearl_check_sensors(void);
 int main(void){
  int fd=open("/dev/console",O_WRONLY);if(fd>=0)console=fd;
  alarm(240);say("Pearl Vulkan functional test start pid=%d",getpid());
  if(prepare_memory_limit())return 125;
+ if(pearl_check_sensors())say("Pearl sensor queue check incomplete; see per-service results");
  extern int pearl_install_app(void);
- if(pearl_install_app()){say("Pearl GPU app installation/registration failed");return 126;}
+ unsigned metalReady=0;
  for(unsigned i=0;i<180;++i){
   io_service_t service=IOServiceGetMatchingService(MACH_PORT_NULL,IOServiceMatching("MaliService"));
-  if(service){IOObjectRelease(service);extern int pearl_install_metal(void);if(pearl_install_metal()){say("Pearl Metal install/selftest failed");return 127;}say("Pearl GPU app ready: open Pearl GPU test from the desktop");if(fd>=0)close(fd);return 0;}
+  if(service){IOObjectRelease(service);extern int pearl_install_metal(void);if(pearl_install_metal()){say("Pearl Metal install/selftest failed");return 127;}metalReady=1;break;}
   if(i%15==0)say("Pearl Vulkan waiting for GPU selftest/service seconds=%u",i);
   sleep(1);
  }
- say("Pearl Vulkan functional test result=124 (GPU service unavailable)");return 124;
+ if(pearl_install_app()){say("Pearl GPU app installation/registration failed");return 126;}
+ if(!metalReady){say("Pearl Vulkan functional test result=124 (GPU service unavailable)");return 124;}
+ say("Pearl GPU app ready: open Pearl GPU test from the desktop");if(fd>=0)close(fd);return 0;
 }
 '''
 
@@ -86,7 +90,6 @@ def main():
     if args.metal_diagnostic and not args.metal_bundle:ap.error('--metal-diagnostic requires --metal-bundle')
     if args.previous_test and not (args.bundle and args.launchd_cache):ap.error('--previous-test requires --bundle and --launchd-cache')
     if args.previous_registrar and not args.previous_test:ap.error('--previous-registrar requires --previous-test')
-    if args.previous_app and not args.previous_registrar:ap.error('--previous-app requires --previous-registrar')
     work=ROOT/'out/pearl';ref=work/'malimetal-source/usertest';src=work/'gpu-usertest-src';out=work/'gpu-userspace';out.mkdir(exist_ok=True)
     if not src.exists():shutil.copytree(ref,src)
     (src/'pearl-main.c').write_text(MAIN)
@@ -171,9 +174,11 @@ def main():
         entry=record['plugin']['NativeMaliMetal'];expected=bytes.fromhex(entry['sha256'])
         (src/'pearl-metal-expected.h').write_text('#define PEARL_METAL_EXPECTED_BYTES '+str(entry['bytes'])+'\nstatic const unsigned char pearl_metal_expected_sha256[]={'+','.join(map(str,expected))+'};\n')
         root_sources=[str(ROOT/'build/pearl-metal/diagnose.c')]
-    else:root_sources=['-fobjc-arc',str(src/'pearl-main.c'),str(ROOT/'build/pearl-gpu-app/install.m')]
-    subprocess.run(common+include+root_sources+['-framework','IOKit','-framework','Foundation','-framework','MobileCoreServices','-o',str(out/'gpu-test')],check=True)
+    else:root_sources=['-fobjc-arc',str(src/'pearl-main.c'),str(ROOT/'build/pearl-gpu-app/install.m'),str(ROOT/'build/pearl-sensors/check.m'),str(ROOT/'build/pearl-sensors/audit-eventsystem.m')]
+    subprocess.run(common+include+root_sources+['-framework','IOKit','-framework','Foundation','-framework','MobileCoreServices','-framework','CoreMotion','-o',str(out/'gpu-test')],check=True)
     registrar_entitlements={'platform-application':True,'com.apple.private.mobileinstall.allowedSPI':['InstallForLaunchServices'],'com.apple.private.coreservices.can-register-install-results':True,'com.apple.private.coreservices.can-send-install-notifications':True,'com.apple.private.coreservices.canmapbundleidtouuid':True,'com.apple.private.coreservices.canmaplsdatabase':True,'com.apple.private.coreservices.lsaw':True}
+    registrar_entitlements['com.apple.hid.system.user-access-service']=True
+    registrar_entitlements['com.apple.private.hid.client.event-monitor']=True
     (out/'registrar-entitlements.plist').write_bytes(plistlib.dumps(registrar_entitlements))
     subprocess.run(['/home/mytiantian/theos/toolchain/linux/iphone/bin/ldid','-S'+str(out/'registrar-entitlements.plist'),str(out/'gpu-test')],check=True)
     subprocess.run(common+['-dynamiclib','-install_name','/usr/lib/libpearl-tiny.dylib',str(src/'tiny.c'),'-o',str(out/'libtiny.dylib')],check=True)
@@ -203,7 +208,7 @@ def main():
         if args.previous_registrar:
             previous=args.previous_registrar.read_bytes()
             digest=hashlib.sha256(previous).hexdigest()
-            versions={'8d39bfb6c7fd2e4e7f359c7e9a2c221e21a126ff8ca6c039742c3e698ee1f923':('v2','v3'),'0af7c0afe0f9ef1efd54a12ae7cc22650a6f06d694f826e7736d99b24f836941':('v3','v4'),'741c0a3ee7edebeb84438d040297130ef6b6254ce8080946225051f1370679dd':('v4','v5'),'aeb3b4be7712ca169d74623a068fca062da4e18760706cca08f5d8bdcda57a0d':('v5','v6'),'05ff728c744177997711bc2a8b9567e34821844787bb2ac6185b1f5af85a322f':('v6','v7'),'f58b2b6085d618e909ca7d9ef85ef572bea6be36c261d5e616e0681eff25a3cc':('v7','v8'),'a43ec224cfeff067c49a61209eed80f64ff26075cb2b7fe6cef7e81b56abdfab':('v8','v9'),'c8d9f354b3cd48243dccd20d8df862c58f56834c998bb6eda6de953e5b39c354':('v9','v10')}
+            versions={'8d39bfb6c7fd2e4e7f359c7e9a2c221e21a126ff8ca6c039742c3e698ee1f923':('v2','v3'),'0af7c0afe0f9ef1efd54a12ae7cc22650a6f06d694f826e7736d99b24f836941':('v3','v4'),'741c0a3ee7edebeb84438d040297130ef6b6254ce8080946225051f1370679dd':('v4','v5'),'aeb3b4be7712ca169d74623a068fca062da4e18760706cca08f5d8bdcda57a0d':('v5','v6'),'05ff728c744177997711bc2a8b9567e34821844787bb2ac6185b1f5af85a322f':('v6','v7'),'f58b2b6085d618e909ca7d9ef85ef572bea6be36c261d5e616e0681eff25a3cc':('v7','v8'),'a43ec224cfeff067c49a61209eed80f64ff26075cb2b7fe6cef7e81b56abdfab':('v8','v9'),'c8d9f354b3cd48243dccd20d8df862c58f56834c998bb6eda6de953e5b39c354':('v9','v10'),'ec3c57188859e79c69e1ef428247428753e7c918cce5b95924e504781017a710':('v10','v11'),'d50fa3efeef536a2ad6c737127400b87b2ba873c786b0228803815f9c21009c9':('v15','v16'),'f77946292c741789dfa2cf49923a27840f01b4e043203273d6907d26685d36d3':('v12','v13'),'5e573251d236763fda25d41a6af205efca34ab114dd284b2a21356014653ba76':('v13','v14'),'c83576907cdcc7cd2242f082fca40d8ce8e1a3d2ea57f82116f5b3052098e96c':('v16','v17')}
             if digest not in versions:raise ValueError('unknown previous app registrar')
             backup_version,stage_version=versions[digest]
             backup='/usr/libexec/gpu-test.pearl-'+backup_version+'-original'

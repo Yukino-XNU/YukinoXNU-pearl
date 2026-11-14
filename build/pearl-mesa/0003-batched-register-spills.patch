@@ -1,0 +1,289 @@
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -31,6 +31,12 @@
+    /** Node which caused register allocation to fail */
+    unsigned spill_node;
+ 
++   /* Ignore planned spill nodes only while selecting a batch. The planning
++    * graph is never installed: rewritten IR is allocated again from scratch. */
++   BITSET_WORD *batch_spilled;
++   BITSET_WORD *no_spill;
++   unsigned *spill_benefit;
++
+    bool trace;
+    uint64_t interference_updates;
+ };
+@@ -47,6 +53,8 @@
+    struct lcra_state *l = calloc(1, sizeof(*l));
+ 
+    l->node_count = node_count;
++   l->batch_spilled = BITSET_CALLOC(node_count);
++   l->spill_benefit = calloc(sizeof(unsigned), node_count);
+ 
+    l->linear = calloc(sizeof(l->linear[0]), node_count);
+    l->solutions = calloc(sizeof(l->solutions[0]), node_count);
+@@ -63,6 +71,9 @@
+    for (unsigned i = 0; i < l->node_count; ++i)
+       nodearray_reset(&l->linear[i]);
+ 
++   free(l->batch_spilled);
++   free(l->no_spill);
++   free(l->spill_benefit);
+    free(l->linear);
+    free(l->affinity);
+    free(l->solutions);
+@@ -112,7 +123,7 @@
+          unsigned j = nodearray_sparse_key(elem);
+          nodearray_value constraint = nodearray_sparse_value(elem);
+ 
+-         if (solutions[j] == ~0)
++         if (solutions[j] == ~0 || BITSET_TEST(l->batch_spilled, j))
+             continue;
+ 
+          signed lhs = constant - solutions[j];
+@@ -130,7 +141,7 @@
+    nodearray_value *row = l->linear[i].dense;
+ 
+    for (unsigned j = 0; j < l->node_count; ++j) {
+-      if (solutions[j] == ~0)
++      if (solutions[j] == ~0 || BITSET_TEST(l->batch_spilled, j))
+          continue;
+ 
+       signed lhs = constant - solutions[j];
+@@ -145,33 +156,66 @@
+    return true;
+ }
+ 
++/* A neighbour at register r forbids constraint bits shifted by r - 7.
++ * Bits outside the 64-register file fall away in the unsigned shift. */
++static uint64_t
++lcra_blocked_registers(struct lcra_state *l, unsigned i)
++{
++   uint64_t blocked = 0;
++   nodearray *row = &l->linear[i];
++   if (nodearray_is_sparse(row)) {
++      nodearray_sparse_foreach(row, elem) {
++         unsigned j = nodearray_sparse_key(elem);
++         unsigned solution = l->solutions[j];
++         uint64_t constraint = nodearray_sparse_value(elem) & 0x7fff;
++         if (j == i) {
++            if (constraint & 0x80)
++               return ~0ull;
++         } else if (solution < 71 && !BITSET_TEST(l->batch_spilled, j)) {
++            blocked |= solution < 7 ? constraint >> (7 - solution)
++                                    : constraint << (solution - 7);
++         }
++      }
++   } else {
++      for (unsigned j = 0; j < l->node_count; ++j) {
++         unsigned solution = l->solutions[j];
++         uint64_t constraint = row->dense[j] & 0x7fff;
++         if (j == i) {
++            if (constraint & 0x80)
++               return ~0ull;
++         } else if (solution < 71 && !BITSET_TEST(l->batch_spilled, j)) {
++            blocked |= solution < 7 ? constraint >> (7 - solution)
++                                    : constraint << (solution - 7);
++         }
++      }
++   }
++   return blocked;
++}
++
+ static bool
+ lcra_solve(struct lcra_state *l)
+ {
+    for (unsigned step = 0; step < l->node_count; ++step) {
+-      if (l->solutions[step] != ~0)
++      if (l->solutions[step] != ~0 || BITSET_TEST(l->batch_spilled, step))
+          continue;
+-      if (l->affinity[step] == 0)
++      uint64_t possible = l->affinity[step];
++      if (!possible)
+          continue;
+ 
+-      bool succ = false;
+-
+-      u_foreach_bit64(r, l->affinity[step]) {
+-         l->solutions[step] = r;
+-
+-         if (lcra_test_linear(l, l->solutions, step)) {
+-            succ = true;
+-            break;
+-         }
+-      }
+-
+-      /* Out of registers - prepare to spill */
+-      if (!succ) {
++      /* Preserve the common first-candidate fast path. If it fails,
++       * calculate all remaining candidates in one traversal of the row. */
++      l->solutions[step] = __builtin_ctzll(possible);
++      if (!lcra_test_linear(l, l->solutions, step))
++         possible &= ~lcra_blocked_registers(l, step);
++      if (possible) {
++         l->solutions[step] = __builtin_ctzll(possible);
++      } else {
++         /* Preserve the last candidate value stored by the old solver. */
++         l->solutions[step] = 63 - __builtin_clzll(l->affinity[step]);
+          l->spill_node = step;
+          return false;
+       }
+    }
+-
+    return true;
+ }
+ 
+@@ -181,6 +225,8 @@
+ static unsigned
+ lcra_count_constraints(struct lcra_state *l, unsigned i)
+ {
++   if (l->spill_benefit[i])
++      return l->spill_benefit[i] - 1;
+    unsigned count = 0;
+    nodearray *constraints = &l->linear[i];
+ 
+@@ -192,6 +238,7 @@
+          count += util_bitcount64(*elem);
+    }
+ 
++   l->spill_benefit[i] = count + 1;
+    return count;
+ }
+ 
+@@ -633,7 +680,9 @@
+ bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
+ {
+    /* Pick a node satisfying bi_spill_register's preconditions */
+-   BITSET_WORD *no_spill = BITSET_CALLOC(l->node_count);
++   BITSET_WORD *no_spill = l->no_spill;
++   if (!no_spill) {
++      l->no_spill = no_spill = BITSET_CALLOC(l->node_count);
+ 
+    bi_foreach_instr_global(ctx, ins) {
+       bi_foreach_dest(ins, d) {
+@@ -651,9 +700,15 @@
+       }
+    }
+ 
++   }
++
+    unsigned best_benefit = 0;
+    signed best_node = -1;
+ 
++   /* Prefer a node occupying a register in the failed solution. If none
++    * can be spilled, preserve the original unconstrained selection. */
++   unsigned first_pass = ctx->arch >= 9 && l->node_count >= 4096 ? 0 : 1;
++   for (unsigned pass = first_pass; pass < 2 && best_node < 0; ++pass) {
+    if (nodearray_is_sparse(&l->linear[l->spill_node])) {
+       nodearray_sparse_foreach(&l->linear[l->spill_node], elem) {
+          unsigned i = nodearray_sparse_key(elem);
+@@ -664,7 +719,7 @@
+          if (!constraint)
+             continue;
+ 
+-         if (BITSET_TEST(no_spill, i))
++         if (BITSET_TEST(no_spill, i) || BITSET_TEST(l->batch_spilled, i) || (pass == 0 && l->solutions[i] == ~0))
+             continue;
+ 
+          unsigned benefit = lcra_count_constraints(l, i);
+@@ -683,7 +738,7 @@
+          if (!row[i])
+             continue;
+ 
+-         if (BITSET_TEST(no_spill, i))
++         if (BITSET_TEST(no_spill, i) || BITSET_TEST(l->batch_spilled, i) || (pass == 0 && l->solutions[i] == ~0))
+             continue;
+ 
+          unsigned benefit = lcra_count_constraints(l, i);
+@@ -695,7 +750,8 @@
+       }
+    }
+ 
+-   free(no_spill);
++   }
++
+    return best_node;
+ }
+ 
+@@ -1229,6 +1285,7 @@
+ {
+    struct lcra_state *l = NULL;
+    bool success = false;
++   bool used_spill_batch = false;
+ 
+    struct pearl_capture_ticket capture = {0};
+    if (ctx->stage == MESA_SHADER_COMPUTE)
+@@ -1320,20 +1377,37 @@
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+       } else {
+-         signed spill_node = bi_choose_spill_node(ctx, l);
+-
+-         if (report)
+-            fprintf(stderr, "PearlRA spill pid=%d nir=%p attempt=%u chosen=%d failed=%u\n",
+-                    getpid(), (void *)ctx->nir, iter_count, spill_node, l->spill_node);
+-         if (spill_node == -1)
+-            UNREACHABLE("Failed to choose spill node\n");
+-
+          if (ctx->inputs->is_blend)
+             UNREACHABLE("Blend shaders may not spill");
+ 
+-         spill_count =
+-            bi_spill_register(ctx, bi_get_index(spill_node), spill_count,
+-                              bi_get_index(l->spill_node));
++         /* Batching pays for large graphs. Smaller graphs keep the
++          * original one-spill-per-rebuild policy. */
++         unsigned batch_limit = ctx->arch >= 9 && l->node_count >= 4096 ? 128 : 1;
++         used_spill_batch |= batch_limit > 1;
++         unsigned selected[128], failed[128];
++         unsigned selected_count = 0;
++         do {
++            signed spill_node = bi_choose_spill_node(ctx, l);
++            if (spill_node < 0)
++               break;
++            selected[selected_count] = spill_node;
++            failed[selected_count++] = l->spill_node;
++            if (batch_limit == 1)
++               break;
++            BITSET_SET(l->batch_spilled, spill_node);
++            l->solutions[spill_node] = ~0;
++            l->solutions[l->spill_node] = ~0;
++            if (lcra_solve(l))
++               break;
++         } while (selected_count < batch_limit);
++
++         if (!selected_count)
++            UNREACHABLE("Failed to choose batch spill node");
++         if (report)
++            fprintf(stderr, "PearlRA batch attempt=%u count=%u\n", iter_count, selected_count);
++         for (unsigned b = 0; b < selected_count; ++b)
++            spill_count = bi_spill_register(ctx, bi_get_index(selected[b]), spill_count,
++                                           bi_get_index(failed[b]));
+ 
+          lcra_free(l);
+          l = NULL;
+@@ -1352,6 +1426,24 @@
+    if (ctx->arch >= 9)
+       spill_count = ALIGN_POT(spill_count, 16);
+    ctx->info.tls_size = spill_count;
++   /* A reduced planning graph is not a correctness certificate. Check
++    * the fresh complete graph before installing a batched allocation. */
++   if (used_spill_batch) {
++      for (unsigned i = 0; i < l->node_count; ++i) {
++         if (BITSET_TEST(l->batch_spilled, i)) {
++            fprintf(stderr, "Unexpected ignored node in final graph: %u\n", i);
++            abort();
++         }
++         if (l->solutions[i] != ~0 && !lcra_test_linear(l, l->solutions, i)) {
++            fprintf(stderr, "Invalid final full-graph solution for node: %u\n", i);
++            abort();
++         }
++      }
++      if (ctx->arch >= 9 && ((spill_count & 15) || spill_count >= 0x8000))
++         abort();
++      if (trace)
++         fprintf(stderr, "PearlRA verified final full graph nodes=%u tls=%u\n", l->node_count, spill_count);
++   }
+    bi_install_registers(ctx, l);
+    if (trace)
+       fprintf(stderr, "PearlRA end pid=%d nir=%p attempts=%u ssa=%u tls=%u us=%" PRIu64 "\n",

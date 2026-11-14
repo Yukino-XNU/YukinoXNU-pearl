@@ -46,6 +46,18 @@ static const char *cacheDirectory(void){
 @interface NativeMaliMetalDevice:_MTLDevice
 -(id)initWithAcceleratorPort:(unsigned)port;
 @end
+static void *statusThread(void *){
+ for(;;){
+  sleep(5);
+  char text[512]={};
+  native_bridge_metal_status(text,sizeof text);
+  uint64_t work[10]={};
+  const bool has=native_bridge_metal_work_stats(work);
+  metalLog("Pearl Metal status: %.420s work=%d %llu %llu %llu %llu",text,has?1:0,
+   (unsigned long long)work[0],(unsigned long long)work[1],(unsigned long long)work[2],(unsigned long long)work[3]);
+ }
+ return NULL;
+}
 @implementation NativeMaliMetalDevice
 -(id)initWithAcceleratorPort:(unsigned)port{
  self=[super init];if(!self||!port||strcmp(getprogname(),"backboardd"))return nil;
@@ -58,12 +70,15 @@ static const char *cacheDirectory(void){
   native_bridge_metal_problem_hook=frontendLog;
   // Ask QuartzCore to use linear surfaces. No binary offsets or process writes.
   setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
-  // The inherited display path reads surfaces on the CPU. The frontend drains
-  // GPU work and invalidates imports before releasing scheduling callbacks.
-  setenv("NATIVE_METAL_SCHED_WAIT","2",1);
+  // Scheduling callbacks are delivered at commit (the runtime's default), so a
+  // display frame never waits on a deferred completion that no one releases.
   @try{device=native_bridge_metal_open(loader,cache,registryID,missing);}
   @catch(NSException *error){metalLog("Pearl Metal: device exception %s",error.name.UTF8String);device=nil;}
   metalLog("Pearl Metal: backboardd device=%s OS=%s",device?"ready":"unavailable",NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+  if(device){
+   static bool statusStarted;
+   if(!statusStarted){statusStarted=true;pthread_t thread;if(!pthread_create(&thread,NULL,statusThread,NULL))pthread_detach(thread);}
+  }
   return device;
  }
 }
@@ -78,7 +93,6 @@ extern "C" __attribute__((visibility("default"))) int pearl_metal_selftest(void)
  // Exercise the actual Objective-C frontend and the device's IOSurface ABI,
  // without publishing a Metal accelerator to the system compositor yet.
  native_bridge_metal_set_console(frontendLog);
- setenv("NATIVE_METAL_SCHED_WAIT","2",1);
  id<MTLDevice> device=native_bridge_metal_open(loader,cache,0,missing);
  if(!device){metalLog("Pearl Metal ObjC selftest: no compatible device");return 2;}
  IOSurfaceRef surface=IOSurfaceCreate((__bridge CFDictionaryRef)@{

@@ -27,6 +27,7 @@
 #include <IOKit/IOLib.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
+#include <kern/debug.h>
 #include <kern/cpu_number.h>
 #include <kern/task.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -927,11 +928,12 @@ IOReturn ctxMapBo(Ctx &c, Bo *bo, uint64_t boOffset, uint64_t va, uint64_t size,
   if (va >= c.userVaRange || size > c.userVaRange - va) return kIOReturnBadArgument;
   for (unsigned i = 0; i < c.mapCount; ++i)
     if (va < c.maps[i].va + c.maps[i].size && c.maps[i].va < va + size) return kIOReturnNoSpace;   // overlaps something mapped
-  // mali-leaf=1 maps every client buffer write-back cached, =2 uncached (whatever the client asked for): the frames take the same time at
-  // 198 and 594 MHz, so what the GPU's memory accesses cost is the next suspect.
+  // Client buffers default to uncached: this GPU is not coherent with the CPU and the userland shim makes BO_SYNC a no-op (it treats every
+  // mapping as write-combined), so a GPU-cached leaf reads stale descriptors (the address-0 faults and 10 s compute hangs of audio-a2..h2,
+  // the boots that dropped mali-leaf=2). mali-leaf=1 forces write-back cached, =3 honours the client's MALI_BIND_UNCACHED flag.
   static unsigned leafForce = 99;
   if (leafForce == 99) { leafForce = 0; PE_parse_boot_argn("mali-leaf", &leafForce, sizeof leafForce); }
-  const bool uncached = leafForce == 1 ? false : leafForce == 2 ? true : (flags & MALI_BIND_UNCACHED) != 0;
+  const bool uncached = leafForce == 1 ? false : leafForce == 3 ? (flags & MALI_BIND_UNCACHED) != 0 : true;
   gBindPages[uncached ? 1 : 0] += size >> 12;
   uint64_t leaf = uncached ? kLeafData : kLeafCached;
   if ((flags & MALI_BIND_READONLY) || bo->readOnly) leaf |= kPteRdOnly;
@@ -2678,9 +2680,9 @@ bool serviceCreate() {
 
 // ---- The registry-visible accelerator for the original Metal discovery -------------------------------------------------------------------------------
 // IOServiceMatching("IOAcceleratorES") -> MetalPluginName -> /System/Library/Extensions/<name>.bundle -> its principal class -> initWithAcceleratorPort:.
-// The class is named after Apple's AGXAccelerator on purpose (the original sandbox profiles name that class), and derives from the original
-// IOAcceleratorES exactly as the original base is laid out (nothing beyond IOService: 136 bytes, no operational overrides). Its metaclass is made at
-// run time, after the original IOGPUFamily kext has loaded (the parent metaclass does not exist before that), so no symbol of that kext is bound.
+// The class is named after Apple's AGXAccelerator on purpose (the original sandbox profiles name that class), and derives from IOAcceleratorES
+// exactly as the original base is laid out (nothing beyond IOService: 136 bytes, no operational overrides). The original kernel gets that parent
+// from IOGPUFamily; this kernel has no such kext in the root, so the parent is made at run time as well, with the same name and base layout.
 // Same recipe as UniXNU-sheng's NativeAdrenoAccelerator + GpuPowerProbe::publishMetal, minus the static-initializer staging.
 class AccelMeta;
 const OSMetaClass *gAccelMeta;
@@ -2697,7 +2699,7 @@ class AccelMeta : public OSMetaClass {
  public:
   // The base class keeps operator new private (its instances are static members); this one is built in place.
   static void *operator new(size_t, void *where) { return where; }
-  AccelMeta(const OSMetaClass *super) : OSMetaClass("AGXAccelerator", super, sizeof(IOService)) {}
+  AccelMeta(const char *name, const OSMetaClass *super) : OSMetaClass(name, super, sizeof(IOService)) {}
   virtual OSObject *alloc() const override { return new MaliAccelerator; }
   void constructed() const { instanceConstructed(); }
   void destructed() const { instanceDestructed(); }
@@ -2712,20 +2714,25 @@ void publishAccelerator() {
   char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
+  // The original parent comes from IOGPUFamily. It is a kext in Apple's kernel, not in this kernel and not on this root; a missing or
+  // unloadable kext is expected and the parent is made below instead. A loaded one is used unchanged (its layout must still be IOService).
   const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
-  if (loaded) { printf("mali: metal: IOGPUFamily did not load (%#x)\n", loaded); return; }
   const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
   const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
   OSSafeReleaseNULL(name);
-  if (!parent) { printf("mali: metal: no IOAcceleratorES\n"); return; }
-  if (parent->getClassSize() != sizeof(IOService)) {
+  if (parent && parent->getClassSize() != sizeof(IOService)) {
     printf("mali: metal: IOAcceleratorES is %u bytes, not the %lu of the original base\n", parent->getClassSize(), (unsigned long)sizeof(IOService));
     return;
   }
+  if (!parent) printf("mali: metal: IOGPUFamily load %#x, no IOAcceleratorES; publishing a private base\n", loaded);
   void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
   if (!handle) { printf("mali: metal: preModLoad failed\n"); return; }
+  alignas(16) static unsigned char esStorage[sizeof(AccelMeta)];
+  if (!parent) {
+    parent = new (static_cast<void *>(esStorage)) AccelMeta("IOAcceleratorES", IOService::metaClass);
+  }
   alignas(16) static unsigned char metaStorage[sizeof(AccelMeta)];
-  gAccelMeta = new (static_cast<void *>(metaStorage)) AccelMeta(parent);
+  gAccelMeta = new (static_cast<void *>(metaStorage)) AccelMeta("AGXAccelerator", parent);
   const OSReturn registered = OSMetaClass::postModLoad(handle);
   if (registered) { printf("mali: metal: could not register the class (%#x)\n", registered); return; }
   gAccelerator = static_cast<IOService *>(gAccelMeta->alloc());
@@ -2927,6 +2934,14 @@ void gpuActivityTick(thread_call_param_t, thread_call_param_t) {
          static_cast<unsigned long long>(runs ? runTicks * 1000000 / freq / runs : 0), static_cast<unsigned long long>(longest * 1000000 / freq),
          static_cast<unsigned long long>(gaps > 1 ? gapTicks * 1000000 / freq / (gaps - 1) : 0),
          static_cast<unsigned long long>(gCallStat[MALI_GROUP_SUBMIT].n - submits0));
+  if (active * 2 > samples && gLock && IOLockTryLock(gLock)) {
+    gpuStallScan();
+    IOLockUnlock(gLock);
+  }
+  static unsigned stuckTicks;
+  if (busyPermille > 900 && gCallStat[MALI_GROUP_SUBMIT].n == submits0) {
+    if (++stuckTicks >= 3) panic("GPU busy at 100%% with no new submits (stall dump above)");
+  } else stuckTicks = 0;
   uint64_t deadline;
   clock_interval_to_deadline(1800, NSEC_PER_MSEC, &deadline);
   thread_call_enter_delayed(gSampleCall, deadline);
@@ -2955,6 +2970,16 @@ extern "C" int pearl_native_start(int (*powered)(void *), void *cookie) {
   gLock = IOLockAlloc();
   if (!gLock || !serviceCreate() || !m3b() || !m3c()) return -1;
   serviceRegister();
+  int sample = 0;
+  PE_parse_boot_argn("mali-sample", &sample, sizeof(sample));
+  if (sample) {
+    gSampleCall = thread_call_allocate(gpuActivityTick, nullptr);
+    if (gSampleCall) {
+      uint64_t deadline;
+      clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+      thread_call_enter_delayed(gSampleCall, deadline);
+    }
+  }
   printf("YukinoXNU: GPU G8 native Panthor ABI selftest PASS; persistent GPUEB owner; desktop pending\n");
   return 1;
 }

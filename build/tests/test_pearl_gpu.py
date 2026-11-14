@@ -154,7 +154,7 @@ int main(int argc, char **argv)
     if (!strcmp(scenario, "wifi_hif")) { enabled=0; wifi_option=7; }
     if (!strcmp(scenario, "wifi_only")) { enabled=0; wifi_option=5; }
     if (!strcmp(scenario, "wifi_missing_gpu_option")) { enabled=0; present=0; wifi_option=5; }
-    if (!strcmp(scenario, "wifi_invalid")) { enabled=0; wifi_option=9; }
+    if (!strcmp(scenario, "wifi_invalid")) { enabled=0; wifi_option=11; }
     if (!strcmp(scenario, "wifi_no_gui")) { enabled=0; wifi_option=5; graphics_mode=2; }
     if (!strcmp(scenario, "wifi_delayed_gui")) { enabled=0; wifi_option=5; graphics_mode=1; }
     if (!strcmp(scenario, "invalid_option")) enabled = 10;
@@ -183,7 +183,7 @@ int main(int argc, char **argv)
     pearl_gpu_probe_start();
     pearl_gpu_probe_start();
     assert(maps == 0);
-    if ((!enabled && (wifi_option<2 || wifi_option>8)) || (!present && !wifi_option) || enabled<0 || enabled>9 || !board || malformed) {
+    if ((!enabled && (wifi_option<2 || wifi_option>10)) || (!present && !wifi_option) || enabled<0 || enabled>9 || !board || malformed) {
         assert(!starts && !releases && !log_used);
         return 0;
     }
@@ -245,6 +245,7 @@ int yukino_storage_rootdev(dev_t *root)
 }
 void pearl_usb_probe(void) { calls[at++] = 'U'; }
 void pearl_gpu_probe_start(void) { calls[at++] = 'G'; }
+void pearl_scp_probe_start(void) { calls[at++] = 'S'; }
 #define OSSafeReleaseNULL(p) ((p) = NULL)
 #define panic(...) longjmp(panic_target, 1)
 #define IOLog(...) ((void)0)
@@ -280,7 +281,7 @@ int main(void)
     memset(calls, 0, sizeof(calls));
     storage_failure = 0;
     assert(native_root("yukino0") == 0);
-    assert(at == 3 && !strcmp(calls, "RUG"));
+    assert(at == 4 && !strcmp(calls, "RUGS"));
     return 0;
 }
 '''

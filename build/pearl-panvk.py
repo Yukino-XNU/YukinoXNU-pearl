@@ -10,8 +10,85 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import hashlib
+import tempfile
+import re
 
 ROOT=Path(__file__).resolve().parents[1]
+
+
+def prepare_local_patches(source, directory):
+    """Validate the applied prefix before extending an overlapping patch series."""
+    patches = sorted(directory.glob('*.patch'))
+    paths = set()
+    for patch in patches:
+        for line in patch.read_text().splitlines():
+            if line.startswith(('--- a/', '+++ b/')):
+                name = line[6:].split('\t', 1)[0]
+                target = source / name
+                if not target.resolve().is_relative_to(source.resolve()):
+                    raise ValueError('Patch target outside Mesa source: ' + name)
+                paths.add(name)
+    snapshot = {name: (source / name).read_bytes() if (source / name).is_file() else None
+                for name in paths}
+
+    def apply(tree, patch, direction):
+        # GNU patch can append a zero-context new-file hunk to an existing
+        # file even with --fuzz=0. Enforce the whole-file creation contract.
+        sections = re.split(r'(?m)(?=^--- )', patch.read_text())
+        for section in sections:
+            lines = section.splitlines(True)
+            if len(lines) < 3 or not lines[0].startswith('--- '):
+                continue
+            if re.match(r'@@ -0,0 \+\d+(?:,\d+)? @@', lines[2]):
+                name = lines[1][6:].split('\t', 1)[0].strip()
+                target = tree / name
+                current = target.read_bytes() if target.is_file() else None
+                added = ''.join(line[1:] for line in lines[3:]
+                                if line.startswith('+')).encode('utf8')
+                valid = current in (None, b'') if direction == '--forward' else current == added
+                if not valid:
+                    return subprocess.CompletedProcess([], 1, b'', b'new-file patch conflicts with existing content')
+        return subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-i', str(patch), direction],
+                              cwd=tree, capture_output=True)
+
+    prefix = None
+    # A later patch can change an earlier hunk's context. Reverse the entire
+    # candidate prefix in an isolated tree, then reapply it and compare bytes.
+    for count in range(len(patches), -1, -1):
+        with tempfile.TemporaryDirectory(prefix='pearl-mesa-patches-') as scratch:
+            tree = Path(scratch)
+            for name, data in snapshot.items():
+                target = tree / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if data is not None:
+                    target.write_bytes(data)
+            if any(apply(tree, patch, '--reverse').returncode
+                   for patch in reversed(patches[:count])):
+                continue
+            if any(apply(tree, patch, '--forward').returncode for patch in patches[:count]):
+                continue
+            rebuilt = {name: (tree / name).read_bytes() if (tree / name).is_file() else None
+                       for name in paths}
+            if rebuilt != snapshot:
+                continue
+            if any(apply(tree, patch, '--forward').returncode for patch in patches[count:]):
+                continue
+            prefix = count
+            break
+    if prefix is None:
+        raise RuntimeError('Mesa source does not match an exact prefix of the local patch series')
+    for name, data in snapshot.items():
+        current = (source / name).read_bytes() if (source / name).is_file() else None
+        if current != data:
+            raise RuntimeError('Mesa source changed during patch validation: ' + name)
+    for patch in patches[prefix:]:
+        result = apply(source, patch, '--forward')
+        if result.returncode:
+            raise RuntimeError('Validated Mesa patch failed: ' + str(patch) + '\n' +
+                               result.stdout.decode('utf8', 'replace') + result.stderr.decode('utf8', 'replace'))
+    return [{'patch': str(patch.relative_to(ROOT)),
+             'sha256': hashlib.sha256(patch.read_bytes()).hexdigest()} for patch in patches]
 
 
 def main():
@@ -34,6 +111,8 @@ def main():
     env['CCACHE_DIR']=str(work/'ccache')
     def run(command):
         print('RUN',*map(str,command),flush=True);subprocess.run(list(map(str,command)),cwd=ROOT,env=env,check=True)
+    applied = prepare_local_patches(src, ROOT/'build/pearl-mesa')
+    (work/'mesa-local-patches.json').write_text(json.dumps(applied,indent=2)+'\n')
     abi=ROOT/'application/include/lk'
     target=['-target','arm64-apple-ios16.0','-isysroot',str(sdk)]
     run([cc,*target,'-O2','-Wall','-Wextra','-fPIC','-I'+str(shim/'include'),'-I'+str(src/'include'),'-I'+str(abi),'-c',shim/'drm_darwin.c','-o',shimout/'drm_darwin.o'])

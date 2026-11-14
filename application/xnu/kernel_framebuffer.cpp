@@ -156,6 +156,7 @@ enum {
 #define YUKINO_FB_VSYNC_US               16667
 
 #define YUKINO_FB_FORMAT_BGRA            0x42475241
+#define YUKINO_FB_FORMAT_B3A8            0x62336138
 static uint32_t get32(const uint8_t *,uint32_t);
 
 class IOMobileFramebuffer : public IOService {
@@ -196,6 +197,7 @@ public:
 	YukinoSurface *fPendingSurface[YUKINO_FB_LAYERS];
 	bool          fDirty;
     bool          fContentDirty;
+    uint64_t      fB3a8Frames;
 	bool          fTouchDebug;
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -483,6 +485,22 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
             uintptr_t address=surface->kernelAddress();
             enum lk_pixel_format format=surface->pixelFormat==0x42475241 ? LK_PIXEL_ARGB8888:
                 surface->pixelFormat==0x52474241 ? LK_PIXEL_ABGR8888:(enum lk_pixel_format)0;
+            /* GPU composition (mali-metal=1) hands backboardd's framebuffer over as
+             * Apple's two-plane 10-bit 'b3a8'. Plane 0 is the colour; a whole-screen
+             * layer is converted straight into the canvas (it is opaque). */
+            if(address && surface->pixelFormat==YUKINO_FB_FORMAT_B3A8 && surface->planeCount==2 &&
+               surface->width==fLogicalW && surface->height==fLogicalH){
+                const struct yukino_surface_plane *p0=&surface->planes[0];
+                uint32_t row=p0->bytesPerRow ? p0->bytesPerRow:surface->bytesPerRow;
+                uint64_t start=(uint64_t)surface->offset+p0->offset;
+                int ok=start<surface->allocSize ? lk_fb_convert_xr10(&dst,address+start,
+                    surface->allocSize-start,row,surface->width,surface->height):-1;
+                if(ok>0)changed=1;
+                if(fB3a8Frames++<3 || ok<0)
+                    IOLog("YUKINO FB: b3a8 layer %u %ux%u row %u offset %llu -> %d\n",layer,
+                        surface->width,surface->height,row,(unsigned long long)start,ok);
+                continue;
+            }
             if(address && format && surface->bytesPerElement==4 && surface->elementWidth==1 &&
                surface->elementHeight==1 && !surface->planeCount && surface->offset<surface->allocSize){
                 struct lk_framebuffer src={address+surface->offset,surface->allocSize-surface->offset,

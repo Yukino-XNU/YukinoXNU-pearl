@@ -1,6 +1,8 @@
 """Finite GPU app: actual memory policy, POSIX asset installer and signed bundle."""
 from pathlib import Path
 import importlib.util
+import hashlib
+import json
 import os
 import plistlib
 import subprocess
@@ -102,9 +104,14 @@ int main(void){
         self.assertIn('LS attempt=',installer)
         gfx=(ROOT/'out/pearl/gpu-usertest-src/vk_gfx.c').read_text()
         self.assertIn('pearl_gpu_present((const void *)px,W,H)',gfx)
-        # The launchd cache and PanVK library remain the accepted bytes.
+        # The launchd cache and helper library remain the accepted bytes.
         previous=ROOT/'out/pearl/gpu-userspace-before-xaga73'
-        for name in ['launchd-gpu.plist','org.pearl.gpu-test.plist','libvulkan_panfrost.dylib','libtiny.dylib']:
+        for name in ['launchd-gpu.plist','org.pearl.gpu-test.plist','libtiny.dylib']:
             self.assertEqual((p/name).read_bytes(),(previous/name).read_bytes(),name)
+        # PanVK was rebuilt with build/pearl-mesa patches (xaga126+); it must match the manifest.
+        manifest=json.loads((p/'manifest.json').read_text())
+        panvk=(p/'libvulkan_panfrost.dylib').read_bytes()
+        self.assertEqual(hashlib.sha256(panvk).hexdigest(),manifest['files']['libvulkan_panfrost.dylib']['sha256'])
+        self.assertEqual(len(panvk),manifest['files']['libvulkan_panfrost.dylib']['bytes'])
 
 if __name__=='__main__':unittest.main()

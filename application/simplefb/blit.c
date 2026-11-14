@@ -107,3 +107,29 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer
     }
     return changed;
 }
+
+static unsigned xr10_to_8(lk_u32 code)
+{
+    if(code<=384U)return 0;
+    code=(code-384U+1U)/2U;
+    return code>255U ? 255U:code;
+}
+int lk_fb_convert_xr10(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size,
+                       lk_u32 src_stride,lk_u32 width,lk_u32 height)
+{
+    if(!valid(d) || !src || !width || !height || width>d->width || height>d->height ||
+       (d->format!=LK_PIXEL_XRGB8888 && d->format!=LK_PIXEL_ARGB8888) ||
+       src_stride<(lk_u64)width*4 || src_size>~(lk_u64)0-src ||
+       (lk_u64)src_stride*(height-1)+(lk_u64)width*4>src_size)return -1;
+    if(d->base<src+src_size && src<d->base+d->size)return -1;
+    for(lk_u32 y=0;y<height;++y){
+        const lk_u32 *in=(const lk_u32 *)(lk_uptr)(src+(lk_u64)y*src_stride);
+        lk_u32 *out=(lk_u32 *)(lk_uptr)(d->base+(lk_u64)y*d->stride);
+        for(lk_u32 x=0;x<width;++x){
+            lk_u32 w=in[x];
+            out[x]=0xff000000U|(xr10_to_8((w>>20)&1023U)<<16)|
+                   (xr10_to_8((w>>10)&1023U)<<8)|xr10_to_8(w&1023U);
+        }
+    }
+    return 1;
+}

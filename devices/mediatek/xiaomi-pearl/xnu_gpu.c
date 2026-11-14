@@ -161,7 +161,7 @@ pearl_gpu_probe_start(void)
     int wifi=0;
     PE_parse_boot_argn("yukino-gpu-probe", &enabled, sizeof(enabled));
     PE_parse_boot_argn("yukino-wifi-probe", &wifi, sizeof(wifi));
-    if (enabled<0 || enabled>9 || (!enabled && (wifi<2 || wifi>8)) || !pearl_board()) return;
+    if (enabled<0 || enabled>9 || (!enabled && (wifi<2 || wifi>10)) || !pearl_board()) return;
     if (__atomic_exchange_n(&probe_started, 1, __ATOMIC_ACQ_REL)) return;
     probe_level = enabled;
     wifi_level = wifi;

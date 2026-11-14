@@ -1,0 +1,66 @@
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -322,6 +322,17 @@
+                      uint64_t preload_live, unsigned node_count, bool is_blend,
+                      bool split_file, bool aligned_sr)
+ {
++   /* A shader may have thousands of SSA names but only a few live ones at
++    * each instruction. Avoid re-scanning every dead name for every write.
++    * The bitset preserves ascending node order and the component live masks
++    * remain the source of truth for interference and move coalescing. */
++   BITSET_WORD *live_nodes = calloc(BITSET_WORDS(node_count), sizeof(BITSET_WORD));
++   unsigned i;
++   for (i = 0; i < node_count; ++i) {
++      if (live[i])
++         BITSET_SET(live_nodes, i);
++   }
++
+    bi_foreach_instr_in_block_rev(block, ins) {
+       /* Mark all registers live after the instruction as
+        * interfering with the destination */
+@@ -345,7 +356,7 @@
+ 
+          l->affinity[node] &= affinity;
+ 
+-         for (unsigned i = 0; i < node_count; ++i) {
++         BITSET_FOREACH_SET(i, live_nodes, node_count) {
+             uint8_t r = live[i];
+ 
+             /* Nodes only interfere if they occupy
+@@ -385,16 +396,31 @@
+          /* Blend shaders might clobber r0-r15, r48. */
+          uint64_t clobber = BITFIELD64_MASK(16) | BITFIELD64_BIT(48);
+ 
+-         for (unsigned i = 0; i < node_count; ++i) {
+-            if (live[i])
+-               l->affinity[i] &= ~clobber;
+-         }
++         BITSET_FOREACH_SET(i, live_nodes, node_count)
++            l->affinity[i] &= ~clobber;
+       }
+ 
+       /* Update live_in */
+       preload_live = bi_postra_liveness_ins(preload_live, ins);
+       bi_liveness_ins_update_ra(live, ins);
+-   }
++      /* Only the written and read nodes can have changed their liveness. */
++      bi_foreach_dest(ins, d) {
++         unsigned node = ins->dest[d].value;
++         if (live[node])
++            BITSET_SET(live_nodes, node);
++         else
++            BITSET_CLEAR(live_nodes, node);
++      }
++      bi_foreach_ssa_src(ins, src) {
++         unsigned node = ins->src[src].value;
++         if (live[node])
++            BITSET_SET(live_nodes, node);
++         else
++            BITSET_CLEAR(live_nodes, node);
++      }
++   }
++
++   free(live_nodes);
+ 
+    block->reg_live_in = preload_live;
+ }

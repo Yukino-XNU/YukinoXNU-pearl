@@ -1,0 +1,481 @@
+--- a/src/util/pearl_compiler_capture.h
++++ b/src/util/pearl_compiler_capture.h
+@@ -0,0 +1,165 @@
++/* SPDX-License-Identifier: MIT
++ * Temporary, bounded Pearl compiler capture. Never changes shader semantics.
++ */
++#ifndef PEARL_COMPILER_CAPTURE_H
++#define PEARL_COMPILER_CAPTURE_H
++
++#include <errno.h>
++#include <fcntl.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "util/os_time.h"
++#include "util/u_atomic.h"
++
++#define PEARL_CAPTURE_BLOB_LIMIT (8u * 1024u * 1024u)
++#define PEARL_CAPTURE_TOTAL_LIMIT (32u * 1024u * 1024u)
++#define PEARL_CAPTURE_COUNT_LIMIT 32u
++
++struct pearl_capture_ticket {
++   unsigned sequence;
++   uint64_t stamp;
++};
++
++/* Each translation unit has its own budget: SPIR-V and lowered NIR together
++ * are bounded to 64 MiB per process, with at most 32 compute shaders each. */
++static unsigned pearl_capture_sequence;
++static uint64_t pearl_capture_reserved;
++
++static inline bool
++pearl_capture_enabled(void)
++{
++#if defined(PEARL_CAPTURE_TEST_ROOT)
++   return true;
++#elif defined(__APPLE__)
++   return geteuid() == 0 || geteuid() == 501;
++#else
++   return false;
++#endif
++}
++
++static inline struct pearl_capture_ticket
++pearl_capture_begin(void)
++{
++   struct pearl_capture_ticket ticket = {0};
++   if (pearl_capture_enabled()) {
++      ticket.sequence = p_atomic_inc_return(&pearl_capture_sequence);
++      ticket.stamp = os_time_get_nano();
++   }
++   return ticket;
++}
++
++static inline bool
++pearl_capture_allowed(struct pearl_capture_ticket ticket)
++{
++   return ticket.sequence && ticket.sequence <= PEARL_CAPTURE_COUNT_LIMIT;
++}
++
++static inline bool
++pearl_capture_reserve(size_t bytes)
++{
++   if (!bytes || bytes > PEARL_CAPTURE_BLOB_LIMIT)
++      return false;
++   uint64_t used = p_atomic_read(&pearl_capture_reserved);
++   while (bytes <= PEARL_CAPTURE_TOTAL_LIMIT - used) {
++      uint64_t previous = p_atomic_cmpxchg(&pearl_capture_reserved, used,
++                                         used + bytes);
++      if (previous == used)
++         return true;
++      used = previous;
++   }
++   return false;
++}
++
++static inline void
++pearl_capture_name(char name[97], const char *source)
++{
++   unsigned i = 0;
++   if (source) {
++      for (; i < 96 && source[i]; ++i) {
++         unsigned char c = source[i];
++         name[i] = c >= 32 && c < 127 && c != '"' && c != '\\' ? c : '_';
++      }
++   }
++   name[i] = 0;
++}
++
++static inline bool
++pearl_capture_save(struct pearl_capture_ticket ticket, const char *kind,
++                   const void *data, size_t bytes, char path[512])
++{
++   path[0] = 0;
++   if (!pearl_capture_allowed(ticket) || !data || !pearl_capture_reserve(bytes))
++      return false;
++
++   const char *directory;
++#if defined(PEARL_CAPTURE_TEST_ROOT)
++   directory = PEARL_CAPTURE_TEST_ROOT;
++#else
++   directory = geteuid() == 0
++      ? "/var/root/Library/Caches/org.pearl.metal/panvk-capture-v1"
++      : "/var/mobile/Library/Caches/org.pearl.metal/panvk-capture-v1";
++#endif
++   if (mkdir(directory, 0700) && errno != EEXIST)
++      goto failed;
++
++   int directory_fd = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
++   if (directory_fd < 0)
++      goto failed;
++   struct stat status;
++   if (fstat(directory_fd, &status) || !S_ISDIR(status.st_mode) ||
++       status.st_uid != geteuid() || (status.st_mode & 07777) != 0700) {
++      close(directory_fd);
++      errno = EPERM;
++      goto failed;
++   }
++
++   char leaf[128];
++   int length = snprintf(leaf, sizeof(leaf), "%d-%u-%016" PRIx64 ".%s",
++                         getpid(), ticket.sequence, ticket.stamp, kind);
++   if (length < 0 || (size_t)length >= sizeof(leaf) ||
++       snprintf(path, 512, "%s/%s", directory, leaf) >= 512) {
++      close(directory_fd);
++      errno = ENAMETOOLONG;
++      goto failed;
++   }
++
++   int fd = openat(directory_fd, leaf,
++                   O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++   if (fd < 0) {
++      close(directory_fd);
++      goto failed;
++   }
++   size_t offset = 0;
++   bool success = true;
++   while (offset < bytes) {
++      ssize_t written = write(fd, (const char *)data + offset, bytes - offset);
++      if (written < 0 && errno == EINTR)
++         continue;
++      if (written <= 0) {
++         success = false;
++         break;
++      }
++      offset += written;
++   }
++   if (success && fsync(fd))
++      success = false;
++   if (close(fd))
++      success = false;
++   if (!success)
++      unlinkat(directory_fd, leaf, 0);
++   close(directory_fd);
++   if (success)
++      return true;
++failed:
++   path[0] = 0;
++   fprintf(stderr, "Pearl compiler capture failed pid=%d id=%u kind=%s errno=%d\n",
++           getpid(), ticket.sequence, kind, errno);
++   return false;
++}
++
++#endif
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -44,6 +44,7 @@
+ #include "shader_enums.h"
+ 
+ #include "util/mesa-sha1.h"
++#include "util/pearl_compiler_capture.h"
+ 
+ struct vk_pipeline_binary {
+    struct vk_object_base base;
+@@ -160,6 +161,70 @@
+    assert(shader->info.max_subgroup_size >= shader->info.min_subgroup_size);
+ }
+ 
++
++/* Capture every Vulkan compute source, including runtime-owned kernels which
++ * never enter the Metal pipeline cache. Failure only disables diagnostics. */
++static void
++pearl_capture_compute_spirv(const uint32_t *words, size_t size,
++                            VkPipelineCreateFlags2KHR flags,
++                            const VkPipelineShaderStageCreateInfo *info)
++{
++   struct pearl_capture_ticket ticket = pearl_capture_begin();
++   if (!pearl_capture_allowed(ticket))
++      return;
++
++   char name[97], path[512], spec_path[512];
++   pearl_capture_name(name, info->pName);
++   const VkSpecializationInfo *spec = info->pSpecializationInfo;
++   bool complete = !spec || (spec->mapEntryCount <= 1024 && spec->dataSize <= 65536);
++   size_t spec_size = complete ? 16 + (spec ? 16 * spec->mapEntryCount + spec->dataSize : 0) : 0;
++   uint8_t *spec_bytes = complete ? calloc(1, spec_size) : NULL;
++   if (spec_bytes) {
++      /* Little endian PPS1: magic, presence, entry count, data size, followed
++       * by (constantID:u32, offset:u32, size:u64) and the original data. */
++      uint32_t header[4] = {0x31535050, spec != NULL,
++                           spec ? spec->mapEntryCount : 0,
++                           spec ? spec->dataSize : 0};
++      memcpy(spec_bytes, header, sizeof(header));
++      if (spec) {
++         for (unsigned i = 0; i < spec->mapEntryCount; ++i) {
++            uint32_t entry[2] = {spec->pMapEntries[i].constantID, spec->pMapEntries[i].offset};
++            uint64_t bytes = spec->pMapEntries[i].size;
++            memcpy(spec_bytes + 16 + i * 16, entry, 8);
++            memcpy(spec_bytes + 24 + i * 16, &bytes, 8);
++         }
++         if (spec->dataSize)
++            memcpy(spec_bytes + 16 + 16 * spec->mapEntryCount, spec->pData, spec->dataSize);
++      }
++      complete = pearl_capture_save(ticket, "spv.spec", spec_bytes, spec_size, spec_path);
++      free(spec_bytes);
++   } else {
++      complete = false;
++   }
++
++   bool saved = pearl_capture_save(ticket, "spv", words, size, path);
++   if (!saved)
++      return;
++   unsigned char digest[20];
++   _mesa_sha1_compute(words, size, digest);
++   char hash[41];
++   for (unsigned i = 0; i < 20; ++i)
++      snprintf(hash + 2 * i, 3, "%02x", digest[i]);
++
++   char metadata[1024], metadata_path[512];
++   int length = snprintf(metadata, sizeof(metadata),
++      "{\"capture_version\":1,\"kind\":\"compute_spirv\",\"pid\":%d,\"sequence\":%u,"
++      "\"entrypoint\":\"%s\",\"bytes\":%zu,\"sha1\":\"%s\","
++      "\"pipeline_flags\":%" PRIu64 ",\"stage_flags\":%u,\"required_subgroup_size\":%u,"
++      "\"specialization_complete\":%s,\"specialization_bytes\":%zu}\n",
++      getpid(), ticket.sequence, name, size, hash, (uint64_t)flags, info->flags,
++      get_required_subgroup_size(info->pNext), complete ? "true" : "false", spec_size);
++   if (length > 0 && (size_t)length < sizeof(metadata))
++      pearl_capture_save(ticket, "spv.json", metadata, length, metadata_path);
++   fprintf(stderr, "Pearl PanVK compute SPIR-V pid=%d id=%u bytes=%zu sha1=%s entry=%s spec=%u path=%s\n",
++           getpid(), ticket.sequence, size, hash, name, complete, path);
++}
++
+ VkResult
+ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
+                                 VkPipelineCreateFlags2KHR pipeline_flags,
+@@ -203,6 +268,9 @@
+       spirv_data = minfo->pCode;
+       spirv_size = minfo->codeSize;
+    }
++
++   if (stage == MESA_SHADER_COMPUTE && pearl_capture_enabled())
++      pearl_capture_compute_spirv(spirv_data, spirv_size, pipeline_flags, info);
+ 
+    nir_shader *nir = vk_spirv_to_nir(device, spirv_data, spirv_size, stage,
+                                      info->pName,
+--- a/src/panfrost/vulkan/panvk_vX_shader.c
++++ b/src/panfrost/vulkan/panvk_vX_shader.c
+@@ -27,6 +27,8 @@
+ #include "util/mesa-sha1.h"
+ #include "util/shader_stats.h"
+ #include "util/u_dynarray.h"
++#include "util/pearl_compiler_capture.h"
++#include "nir_serialize.h"
+ #include "nir_builder.h"
+ #include "nir_conversion_builder.h"
+ #include "nir_deref.h"
+@@ -882,6 +884,57 @@
+    NIR_PASS(_, nir, nir_opt_constant_folding);
+ }
+ 
++
++/* This NIR already has the pipeline's descriptor/sysval/FAU lowering. Along
++ * with pointer-free inputs it can be sent straight to the host backend. */
++static struct pearl_capture_ticket
++pearl_capture_lowered_compute(nir_shader *nir, const struct pan_compile_inputs *input)
++{
++   struct pearl_capture_ticket ticket = {0};
++   if (nir->info.stage != MESA_SHADER_COMPUTE || !pearl_capture_enabled())
++      return ticket;
++   ticket = pearl_capture_begin();
++   if (!pearl_capture_allowed(ticket))
++      return ticket;
++
++   char name[97], path[512] = {0}, metadata_path[512];
++   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
++   pearl_capture_name(name, impl ? impl->function->name : NULL);
++   void *buffer = malloc(PEARL_CAPTURE_BLOB_LIMIT);
++   if (buffer) {
++      struct blob blob;
++      blob_init_fixed(&blob, buffer, PEARL_CAPTURE_BLOB_LIMIT);
++      nir_serialize(&blob, nir, false);
++      if (!blob.out_of_memory)
++         pearl_capture_save(ticket, "nir", blob.data, blob.size, path);
++      else
++         fprintf(stderr, "Pearl PanVK NIR capture exceeds bound pid=%d id=%u\n", getpid(), ticket.sequence);
++      free(buffer);
++   }
++
++   char metadata[1536];
++   int length = snprintf(metadata, sizeof(metadata),
++      "{\"capture_version\":1,\"kind\":\"lowered_compute_nir\",\"pid\":%d,\"sequence\":%u,"
++      "\"entrypoint\":\"%s\",\"gpu_id\":%u,\"gpu_variant\":%u,"
++      "\"is_blend\":%u,\"is_blit\":%u,\"no_idvs\":%u,\"view_mask\":%u,"
++      "\"robust2_modes\":%u,\"robust_descriptors\":%u,\"pushable_ubos\":%u,"
++      "\"has_varying_layout\":%u,\"trust_varying_flat_highp_types\":%u,"
++      "\"fau_max_amount\":%u,\"fau_offset\":%u,\"use_ld_var_buf\":%u,"
++      "\"workgroup_size\":[%u,%u,%u],\"nir_saved\":%s}\n",
++      getpid(), ticket.sequence, name, input->gpu_id, input->gpu_variant,
++      input->is_blend, input->is_blit, input->no_idvs, input->view_mask,
++      (unsigned)input->robust2_modes, input->robust_descriptors, input->pushable_ubos,
++      input->varying_layout != NULL, input->trust_varying_flat_highp_types,
++      input->fau_consts.max_amount, input->fau_consts.offset, input->valhall.use_ld_var_buf,
++      nir->info.workgroup_size[0], nir->info.workgroup_size[1], nir->info.workgroup_size[2],
++      path[0] ? "true" : "false");
++   if (length > 0 && (size_t)length < sizeof(metadata))
++      pearl_capture_save(ticket, "nir.json", metadata, length, metadata_path);
++   fprintf(stderr, "Pearl PanVK compute backend begin pid=%d id=%u nir=%p gpu=%x entry=%s path=%s\n",
++           getpid(), ticket.sequence, (void *)nir, input->gpu_id, name, path);
++   return ticket;
++}
++
+ static VkResult
+ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
+                   VkShaderCreateFlagsEXT shader_flags,
+@@ -937,8 +990,14 @@
+    input.fau_consts.values = &shader->info.fau_consts[0];
+    assert(input.fau_consts.max_amount <= ARRAY_SIZE(shader->info.fau_consts));
+ 
++   struct pearl_capture_ticket capture = pearl_capture_lowered_compute(nir, &input);
++   uint64_t compile_start = os_time_get_nano();
+    struct util_dynarray binary = UTIL_DYNARRAY_INIT;
+    pan_shader_compile(nir, &input, &binary, &shader->info);
++   if (pearl_capture_allowed(capture))
++      fprintf(stderr, "Pearl PanVK compute backend end pid=%d id=%u nir=%p us=%" PRIu64 " binary=%zu tls=%u\n",
++              getpid(), capture.sequence, (void *)nir,
++              (os_time_get_nano() - compile_start) / 1000, (size_t)binary.size, shader->info.tls_size);
+ 
+    /* Propagate potential additional FAU values into the panvk info struct. */
+    /* FAU consts are pushed as 32bit values, but total_count is for 64bit
+--- a/src/panfrost/compiler/bifrost/bi_ra.c
++++ b/src/panfrost/compiler/bifrost/bi_ra.c
+@@ -7,6 +7,7 @@
+ #include "bi_builder.h"
+ #include "compiler.h"
+ #include "nodearray.h"
++#include "util/pearl_compiler_capture.h"
+ 
+ struct lcra_state {
+    unsigned node_count;
+@@ -29,6 +30,9 @@
+ 
+    /** Node which caused register allocation to fail */
+    unsigned spill_node;
++
++   bool trace;
++   uint64_t interference_updates;
+ };
+ 
+ /* This module is an implementation of "Linearly Constrained
+@@ -71,6 +75,8 @@
+ {
+    if (i == j)
+       return;
++   if (l->trace)
++      l->interference_updates++;
+ 
+    nodearray_value constraint_fw = 0;
+    nodearray_value constraint_bw = 0;
+@@ -442,9 +448,10 @@
+ }
+ 
+ static struct lcra_state *
+-bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs)
++bi_allocate_registers(bi_context *ctx, bool *success, bool full_regs, bool trace)
+ {
+    struct lcra_state *l = lcra_alloc_equations(ctx->ssa_alloc);
++   l->trace = trace;
+ 
+    /* Blend shaders are restricted to R0-R15. Other shaders at full
+     * occupancy also can access R48-R63. At half occupancy they can access
+@@ -496,7 +503,15 @@
+       }
+    }
+ 
++   uint64_t graph_start = os_time_get_nano();
++   if (trace)
++      fprintf(stderr, "PearlRA graph begin pid=%d nir=%p nodes=%u full=%u\n",
++              getpid(), (void *)ctx->nir, ctx->ssa_alloc, full_regs);
+    bi_compute_interference(ctx, l, full_regs);
++   uint64_t solve_start = os_time_get_nano();
++   if (trace)
++      fprintf(stderr, "PearlRA graph end pid=%d nir=%p updates=%" PRIu64 " us=%" PRIu64 "\n",
++              getpid(), (void *)ctx->nir, l->interference_updates, (solve_start - graph_start) / 1000);
+ 
+    /* Coalesce register moves if we're allowed. We need to be careful due
+     * to the restricted affinity induced by the blend shader ABI.
+@@ -531,6 +546,9 @@
+    }
+ 
+    *success = lcra_solve(l);
++   if (trace)
++      fprintf(stderr, "PearlRA solve end pid=%d nir=%p success=%u spill_node=%u us=%" PRIu64 "\n",
++              getpid(), (void *)ctx->nir, *success, l->spill_node, (os_time_get_nano() - solve_start) / 1000);
+ 
+    return l;
+ }
+@@ -1212,6 +1230,19 @@
+    struct lcra_state *l = NULL;
+    bool success = false;
+ 
++   struct pearl_capture_ticket capture = {0};
++   if (ctx->stage == MESA_SHADER_COMPUTE)
++      capture = pearl_capture_begin();
++   bool trace = pearl_capture_allowed(capture);
++   uint64_t ra_start = os_time_get_nano();
++   if (trace) {
++      unsigned instructions = 0;
++      bi_foreach_instr_global(ctx, ins)
++         instructions++;
++      fprintf(stderr, "PearlRA begin pid=%d nir=%p arch=%u ssa=%u blocks=%u ins=%u tls=%u\n",
++              getpid(), (void *)ctx->nir, ctx->arch, ctx->ssa_alloc, ctx->num_blocks, instructions, ctx->info.tls_size);
++   }
++
+    unsigned iter_count = 0;
+    unsigned max_iters = 2000;
+    /* Number of bytes of memory we've spilled into */
+@@ -1235,6 +1266,9 @@
+          bi_print_shader(ctx, stdout);
+       }
+       unsigned register_demand = bi_calc_register_demand(ctx);
++      if (trace)
++         fprintf(stderr, "PearlRA SSA demand pid=%d nir=%p demand=%u limit=%u\n",
++                 getpid(), (void *)ctx->nir, register_demand, regs_to_use);
+       if (register_demand > regs_to_use) {
+          /* spill registers if we can */
+          if (ctx->inputs->is_blend)
+@@ -1265,7 +1299,7 @@
+ 
+    /* Try with reduced register pressure to improve thread count */
+    if (ctx->arch >= 7) {
+-      l = bi_allocate_registers(ctx, &success, false);
++      l = bi_allocate_registers(ctx, &success, false, trace);
+ 
+       if (success) {
+          ctx->info.work_reg_count = 32;
+@@ -1277,13 +1311,20 @@
+ 
+    /* Otherwise, use the register file and spill until we succeed */
+    while (!success && ((iter_count++) < max_iters)) {
+-      l = bi_allocate_registers(ctx, &success, true);
++      bool report = trace && (iter_count <= 4 || util_is_power_of_two_nonzero(iter_count));
++      if (report)
++         fprintf(stderr, "PearlRA attempt pid=%d nir=%p attempt=%u ssa=%u tls=%u\n",
++                 getpid(), (void *)ctx->nir, iter_count, ctx->ssa_alloc, spill_count);
++      l = bi_allocate_registers(ctx, &success, true, report);
+ 
+       if (success) {
+          ctx->info.work_reg_count = BI_MAX_REGS;
+       } else {
+          signed spill_node = bi_choose_spill_node(ctx, l);
+ 
++         if (report)
++            fprintf(stderr, "PearlRA spill pid=%d nir=%p attempt=%u chosen=%d failed=%u\n",
++                    getpid(), (void *)ctx->nir, iter_count, spill_node, l->spill_node);
+          if (spill_node == -1)
+             UNREACHABLE("Failed to choose spill node\n");
+ 
+@@ -1312,6 +1353,9 @@
+       spill_count = ALIGN_POT(spill_count, 16);
+    ctx->info.tls_size = spill_count;
+    bi_install_registers(ctx, l);
++   if (trace)
++      fprintf(stderr, "PearlRA end pid=%d nir=%p attempts=%u ssa=%u tls=%u us=%" PRIu64 "\n",
++              getpid(), (void *)ctx->nir, iter_count, ctx->ssa_alloc, spill_count, (os_time_get_nano() - ra_start) / 1000);
+ 
+    lcra_free(l);
+ }
