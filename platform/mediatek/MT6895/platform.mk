@@ -17,6 +17,8 @@ XNU_PLATFORM_SOURCES += platform/mediatek/MT6895/ufs.c
 XNU_PLATFORM_SOURCES += platform/mediatek/MT6895/xnu_storage.c
 XNU_PLATFORM_SOURCES += platform/mediatek/MT6895/kernel_i2c.c
 XNU_PLATFORM_SOURCES += application/i2c/mediatek.c
+# MTK GPIO set/clear-alias helpers used by the opt-in speaker probe.
+XNU_PLATFORM_SOURCES += application/gpio/mediatek.c
 XNU_PLATFORM_SOURCES += application/spi/mediatek.c
 XNU_PLATFORM_SOURCES += application/spmi/pmif.c
 XNU_PLATFORM_SOURCES += application/spmi/kernel_pmif.c

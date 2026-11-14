@@ -40,6 +40,12 @@ int main(void){
     assert((gpio_regs[0x330/4]&0x0ff00000U)==0x01100000U);
     assert(!yukino_i2c_open(2,0x11281000,0,0,31,32,1,&lcd));
     assert(clock_regs[0xe00/4]==0xa0&&buses[2].clock==0&&lcd_regs[0x20/4]==123&&!buses[2].chip.poll_mask&&!buses[2].chip.timeout_us);
+    /* The speaker probe shares the already-open I2C6 bus and its lock. */
+    struct lk_power_bus lcd2;
+    assert(!yukino_i2c_open(2,0x11281000,0,0,31,32,1,&lcd2)&&lcd2.context==lcd.context);
+    assert(yukino_i2c_open(2,0x11281000,0,0,31,33,1,&lcd2));
+    assert(yukino_i2c_open(2,0x11d04000,0,0,31,32,1,&lcd2));
+    assert(clock_regs[0xe00/4]==0xa0);
     unsigned char t=0x2c,r[2];assert(!bus.transfer(bus.context,0x55,&t,1,r,2)&&transfers==1&&r[0]==99);
     yukino_i2c_diagnostic(&bus);
     reset_model();hold_clock=1;assert(yukino_i2c_open(1,0x11d04000,0x11d07000,4,29,30,1,&bus)&&!transfers);

@@ -1086,6 +1086,8 @@ bsdinit_task(void)
 	/* Mounted VFS installs the opt-in finite GPU test before job discovery. */
 	extern void pearl_gpu_install(void);
 	pearl_gpu_install();
+	extern void pearl_audio_devfs_init(void);
+	pearl_audio_devfs_init();
 #endif
 	vm_init_before_launchd();
 

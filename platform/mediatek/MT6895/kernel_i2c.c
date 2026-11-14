@@ -20,7 +20,9 @@ static struct native_bus {
     IOLock *lock;
     lk_uptr clock;
     unsigned clock_gate;
-} buses[3]; /* charger,gauge,and Pearl LCD backlight have separate buses. */
+    lk_u64 base;
+    unsigned scl, sda, mode;
+} buses[3]; /* charger,gauge,and the shared Pearl I2C6 bus. */
 static lk_uptr gpio;
 
 static lk_u64 usec(void *context)
@@ -88,8 +90,17 @@ int yukino_i2c_open(unsigned slot, lk_u64 base, lk_u64 clock, unsigned gate,
      * or parent clock. LCD/charger callers with clock=0 keep inheritance. */
     if(clock && (slot!=1 || base!=0x11d04000 || clock!=0x11d07000 || gate!=4))return -1;
     struct native_bus *b = &buses[slot];
-    if (b->lock)
-        return -1;
+    if (b->lock) {
+        /* I2C6 carries the LCD bias and both speaker amplifiers. Return the
+         * existing bus only for the identical controller and pins so every
+         * client shares one IOLock; never alias a different configuration. */
+        if (b->base != base || b->clock != clock ||
+            (clock && b->clock_gate != gate) || b->scl != scl ||
+            b->sda != sda || b->mode != function)
+            return -1;
+        *out = (struct lk_power_bus){.context = b, .transfer = transfer};
+        return 0;
+    }
     b->lock = IOLockAlloc();
     if (!b->lock)
         return -1;
@@ -143,6 +154,8 @@ int yukino_i2c_open(unsigned slot, lk_u64 base, lk_u64 clock, unsigned gate,
         .poll_mask = slot==1 && base==0x11d04000?0x0fU:0U,
         .timeout_us = slot==1 && base==0x11d04000?100000U:0U,
     };
+    b->base = base; b->scl = scl; b->sda = sda; b->mode = function;
+    b->clock_gate = clock ? gate : 0;
     *out = (struct lk_power_bus){.context = b, .transfer = transfer};
     return 0;
 }
