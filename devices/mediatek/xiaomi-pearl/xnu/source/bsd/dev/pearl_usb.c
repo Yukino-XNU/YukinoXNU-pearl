@@ -204,6 +204,8 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define U3D_TXQSAR(n)           (U3D_TXQSAR1 + ((n) - 1) * 0x10)
 #define U3D_QISAR0              0x0700
 #define U3D_QIER0               0x0704
+#define U3D_QIESR0              0x0708
+#define U3D_QIECR0              0x070c
 #define U3D_QISAR1              0x0710
 #define U3D_QIER1               0x0714
 #define U3D_TQERRIR0            0x0780
@@ -213,6 +215,7 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define U3D_CAP_EPNRXFFSZ       0x0c0c
 #define U3D_CAP_EPINFO          0x0c10
 #define U3D_MISC_CTRL           0x0c84
+#define U3D_QFCR                0x0428
 
 /* EPCTL block */
 #define U3D_DEVICE_CONF         0x0800
@@ -316,6 +319,8 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define QMU_RX_DONE_INT(x)      (1U << (16 + (x)))
 #define QMU_TX_ZLP(x)           (1U << (x))
 #define QMU_RX_COZ(x)           (1U << (16 + (x)))
+#define QMU_TX_LEN_ERR(x)       (1U << (16 + (x)))
+#define QMU_TX_CS_ERR(x)        (1U << (x))
 
 #define GPD_HWO                 (1U << 0)
 #define GPD_IOC                 (1U << 7)
@@ -346,7 +351,7 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define DMA_SIZE                0x4000
 #define GPD_COUNT               8
 #define GPD_SIZE                16
-#define TX_BUF_SIZE             64
+#define TX_BUF_SIZE             1024
 
 struct qmu_gpd {
 	uint32_t dw0_info;
@@ -370,6 +375,7 @@ struct usb_softc {
 	uint32_t hw_version;
 	uint32_t epinfo;
 	uint32_t gen2cp;
+	uint32_t u3_ip;
 	uint32_t configured;
 	uint32_t connected;
 	uint32_t tx_busy;
@@ -442,6 +448,11 @@ static boolean_t usb_started;
 static inline uint32_t rd(volatile uint32_t *base, uint32_t off)
 {
 	return base[off >> 2];
+}
+
+static inline uint8_t rd8(volatile uint32_t *base, uint32_t off)
+{
+	return *(volatile uint8_t *)((volatile uint8_t *)base + off);
 }
 
 static inline void wr(volatile uint32_t *base, uint32_t off, uint32_t value)
@@ -560,45 +571,60 @@ usb_ui_status(void)
 	if (!usb.mac)
 		return;
 	snprintf(b, sizeof(b),
-	    "USB st=%u cfg=%u ep0=%u dev=%08x csr=%04x phy=%08x",
-	    usb.ui_stage, usb.configured, usb.ep0_state,
-	    rd(usb.mac, U3D_DEVICE_CONF),
-	    rd(usb.mac, U3D_EP0CSR) & 0xffffU,
-	    usb.phy ? rd(usb.phy, PHY_U2PHYDTM1) : 0);
+	    "USB st=%u cfg=%u tx=%u q=%04x qi=%08x n=%u pa=%llx",
+	    usb.ui_stage, usb.configured, usb.tx_ready,
+	    rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & 0xffffU,
+	    rd(usb.mac, U3D_QISAR0), usb.tx_packets,
+	    (unsigned long long)usb.gpd_pa);
 	yukino_ui_wifi(b);
+}
+
+/* TX GPD address extension bits.  The QMU only sees 32-bit buffer and
+ * next_gpd fields; the upper address nibbles live in dw0_info (bits 27:24 and
+ * 31:28 in the gen2/"EL" format, 19:16 and 23:20 in the old format).  A
+ * 36-bit DMA address above 4 GiB is silently truncated without these. */
+static uint32_t
+usb_gpd_tx_ext(uint64_t buf_pa, uint64_t next_pa)
+{
+	uint32_t buf_hi = (uint32_t)((buf_pa >> 32) & 0xf);
+	uint32_t next_hi = (uint32_t)((next_pa >> 32) & 0xf);
+
+	if (usb.gen2cp)
+		return (buf_hi << 24) | (next_hi << 28);
+	return (buf_hi << 16) | (next_hi << 20);
 }
 
 static void
 usb_gpd_init_ring(void)
 {
 	for (unsigned i = 0; i < GPD_COUNT; i++) {
-		usb.gpd[i].dw0_info = 0;
-		usb.gpd[i].next_gpd = (uint32_t)
-		    (usb.gpd_pa + ((i + 1) % GPD_COUNT) * GPD_SIZE);
-		usb.gpd[i].buffer = (uint32_t)
-		    (usb.txbuf_pa + (i % GPD_COUNT) * TX_BUF_SIZE);
+		uint64_t buf = usb.txbuf_pa + (uint64_t)i * TX_BUF_SIZE;
+		uint64_t next = usb.gpd_pa +
+		    (uint64_t)((i + 1) % GPD_COUNT) * GPD_SIZE;
+
+		usb.gpd[i].dw0_info = usb_gpd_tx_ext(buf, next);
+		usb.gpd[i].next_gpd = (uint32_t)next;
+		usb.gpd[i].buffer = (uint32_t)buf;
 		usb.gpd[i].dw3_info = 0;
 	}
 	usb_cache_clean(usb.gpd_pa, GPD_COUNT * GPD_SIZE);
 }
 
+/* Endpoint FIFO layout.  The u5 layout is kept here because it is the one
+ * that enumerated successfully; the vendor-style sizing depends on
+ * IPPC_DEV_CAP, which is not reliably readable before the IPPC block is
+ * powered in usb_hw_start().  The caps are printed so the next iteration can
+ * switch layouts with real values instead of a guess. */
+
 static void
-usb_tx_start(void)
+usb_tx_start(unsigned fifo, unsigned segsz, unsigned slot)
 {
 	uint32_t csr0, csr1, csr2;
 
 	usb_gpd_init_ring();
-	uint32_t cap = rd(usb.mac, U3D_CAP_EPNTXFFSZ);
-	if (!cap)
-		cap = 0x1000;
-	uint32_t tx_limit = (cap / 512) >> 1;
-	if (!tx_limit)
-		tx_limit = 4;
-	uint32_t fifo = 64 + 512; /* EP1 took the first 512 bytes */
-
 	csr0 = 64 | TX_DMAREQEN;
-	csr1 = TX_TYPE(TYPE_BULK) | TX_SLOT(1) | TX_MAX_PKT_OG(0);
-	csr2 = TX_FIFOADDR(fifo >> 4) | TX_FIFOSEGSIZE(9);
+	csr1 = TX_TYPE(TYPE_BULK) | TX_SLOT(slot) | TX_MAX_PKT_OG(0);
+	csr2 = TX_FIFOADDR(fifo >> 4) | TX_FIFOSEGSIZE(segsz);
 	wr(usb.mac, U3D_TX1CSR0 + (USB_EP_BULK_IN_NUM - 1) * 0x10, csr0);
 	wr(usb.mac, U3D_TX1CSR1 + (USB_EP_BULK_IN_NUM - 1) * 0x10, csr1);
 	wr(usb.mac, U3D_TX1CSR2 + (USB_EP_BULK_IN_NUM - 1) * 0x10, csr2);
@@ -606,10 +632,17 @@ usb_tx_start(void)
 	wr(usb.mac, U3D_TXQSAR(USB_EP_BULK_IN_NUM), (uint32_t)usb.gpd_pa);
 	wr(usb.mac, U3D_TXQHIAR(USB_EP_BULK_IN_NUM), (uint32_t)(usb.gpd_pa >> 32));
 	usb_setbits(usb.mac, U3D_QCR1, QMU_TX_ZLP(USB_EP_BULK_IN_NUM));
+	usb_setbits(usb.mac, U3D_QIESR0, QMU_TX_DONE_INT(USB_EP_BULK_IN_NUM));
 	wr(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM), QMU_Q_START);
 	usb.tx_enq = 0;
 	usb.tx_busy = 0;
+	usb.tx_packets = 0;
+	usb.tx_errors = 0;
 	usb.tx_ready = 1;
+	printf("PEARL USB: tx start gpd=%llx buf=%llx fifo=%x seg=%u slot=%u q=%04x\n",
+	    (unsigned long long)usb.gpd_pa, (unsigned long long)usb.txbuf_pa,
+	    fifo, segsz, slot,
+	    rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & 0xffffU);
 }
 
 void
@@ -626,28 +659,24 @@ pearl_usb_status_line(char *out, unsigned size)
 		return;
 	}
 	snprintf(out, size,
-	    "USB st=%u cfg=%u ep0=%u csr=%04x n=%u rxc=%u "
-	    "S=%02x%02x%02x%02x%02x%02x%02x%02x",
-	    usb.ui_stage, usb.configured, usb.ep0_state,
-	    rd(usb.mac, U3D_EP0CSR) & 0xffffU,
-	    usb.setup_count, usb.last_rxcount,
-	    usb.last_setup[0], usb.last_setup[1], usb.last_setup[2],
-	    usb.last_setup[3], usb.last_setup[4], usb.last_setup[5],
-	    usb.last_setup[6], usb.last_setup[7]);
+	    "USB st=%u cfg=%u tx=%u q=%04x qi=%08x n=%u e=%u pa=%llx",
+	    usb.ui_stage, usb.configured, usb.tx_ready,
+	    rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & 0xffffU,
+	    rd(usb.mac, U3D_QISAR0), usb.tx_packets, usb.tx_errors,
+	    (unsigned long long)usb.gpd_pa);
 }
 
 static int
 usb_ep_config(unsigned epnum, int in, unsigned type, unsigned maxp,
-    unsigned interval, unsigned fifo)
+    unsigned interval, unsigned fifo, unsigned segsz, unsigned slot)
 {
 	uint32_t csr0, csr1, csr2;
 	unsigned idx = epnum - 1;
 
 	if (in) {
-		csr0 = RX_RXMAXPKTSZ(maxp) | 0;
 		csr0 = TX_TXMAXPKTSZ(maxp) | TX_DMAREQEN;
-		csr1 = TX_TYPE(type) | TX_SLOT(1) | TX_MAX_PKT_OG(0);
-		csr2 = TX_FIFOADDR(fifo >> 4) | TX_FIFOSEGSIZE(9);
+		csr1 = TX_TYPE(type) | TX_SLOT(slot) | TX_MAX_PKT_OG(0);
+		csr2 = TX_FIFOADDR(fifo >> 4) | TX_FIFOSEGSIZE(segsz);
 		if (type == TYPE_INT)
 			csr2 |= TX_BINTERVAL(interval);
 		wr(usb.mac, U3D_TX1CSR0 + idx * 0x10, csr0);
@@ -655,8 +684,8 @@ usb_ep_config(unsigned epnum, int in, unsigned type, unsigned maxp,
 		wr(usb.mac, U3D_TX1CSR2 + idx * 0x10, csr2);
 	} else {
 		csr0 = RX_RXMAXPKTSZ(maxp) | RX_DMAREQEN;
-		csr1 = RX_TYPE(type) | RX_SLOT(1) | RX_MAX_PKT_OG(0);
-		csr2 = RX_FIFOADDR(fifo >> 4) | RX_FIFOSEGSIZE(9);
+		csr1 = RX_TYPE(type) | RX_SLOT(slot) | RX_MAX_PKT_OG(0);
+		csr2 = RX_FIFOADDR(fifo >> 4) | RX_FIFOSEGSIZE(segsz);
 		wr(usb.mac, U3D_RX1CSR0 + idx * 0x10, csr0);
 		wr(usb.mac, U3D_RX1CSR1 + idx * 0x10, csr1);
 		wr(usb.mac, U3D_RX1CSR2 + idx * 0x10, csr2);
@@ -674,16 +703,13 @@ usb_ep_configure_all(void)
 	if (!tx_limit)
 		tx_limit = 4;
 	uint32_t rx_base = 64 + tx_limit * 512;
-	uint32_t rx_size = (cap / 512) - tx_limit;
-	if (!rx_size)
-		rx_size = tx_limit;
 
 	/* EP1 IN interrupt, 16 bytes; first TX FIFO segment after EP0. */
-	usb_ep_config(1, 1, TYPE_INT, 16, 10, 64);
-	/* EP2 OUT bulk, 64 bytes; first RX FIFO segment. */
-	usb_ep_config(2, 0, TYPE_BULK, 64, 0, rx_base);
+	usb_ep_config(1, 1, TYPE_INT, 16, 10, 64, 9, 1);
+	/* EP2 OUT bulk; first RX FIFO segment. */
+	usb_ep_config(2, 0, TYPE_BULK, 64, 0, rx_base, 9, 1);
 	/* EP3 IN bulk, 64 bytes; second TX FIFO segment. */
-	usb_tx_start();
+	usb_tx_start(64 + 512, 9, 1);
 	/* EP1 has no QMU transfer pending; EP2 is left NAKing until used. */
 	usb.configured = 1;
 }
@@ -695,14 +721,13 @@ usb_ep_configure_all(void)
  * EP0 FIFO access.
  *
  * The MTU3 EP0 FIFO auto-increments on every 32-bit access at U3D_FIFO0,
- * exactly like the vendor driver's readl()/writel() loop.  The reason the
- * second setup word kept coming back duplicated is the missing barrier:
- * Linux's readl()/writel() issue dma_rmb()/dma_wmb() around each access,
- * while a plain volatile load may be merged or reordered when the register
- * window is mapped Normal Non-cacheable.  Put an explicit dsb around every
- * FIFO access so each one reaches the controller separately.
+ * exactly like the vendor driver's readl()/writel() loop.  Linux's readl()
+ * issues dma_rmb() (dmb oshld) after the load and writel() issues dma_wmb()
+ * (dmb oshst) before the store; the FIFO needs those, but a full dsb sy
+ * between words is too strong and was observed to leave the read pointer on
+ * the first word instead of advancing.
  */
-#define USB_FIFO_BARRIER() __asm__ volatile("dsb sy" ::: "memory")
+#define USB_FIFO_READ_BARRIER() __asm__ volatile("dmb oshld" ::: "memory")
 
 static void
 usb_ep0_fifo_write(const uint8_t *src, unsigned len)
@@ -713,7 +738,6 @@ usb_ep0_fifo_write(const uint8_t *src, unsigned len)
 		uint32_t w = (uint32_t)src[i] | ((uint32_t)src[i + 1] << 8) |
 		    ((uint32_t)src[i + 2] << 16) | ((uint32_t)src[i + 3] << 24);
 		wr(usb.mac, U3D_FIFO0, w);
-		USB_FIFO_BARRIER();
 		i += 4;
 	}
 	/* The hardware derives the packet length from the access width, so the
@@ -722,13 +746,10 @@ usb_ep0_fifo_write(const uint8_t *src, unsigned len)
 	if (len - i >= 2) {
 		wr16(usb.mac, U3D_FIFO0,
 		    (uint16_t)(src[i] | (src[i + 1] << 8)));
-		USB_FIFO_BARRIER();
 		i += 2;
 	}
-	if (i < len) {
+	if (i < len)
 		wr8(usb.mac, U3D_FIFO0, src[i]);
-		USB_FIFO_BARRIER();
-	}
 }
 
 static void
@@ -736,18 +757,26 @@ usb_ep0_fifo_read(uint8_t *dst, unsigned len)
 {
 	unsigned i = 0;
 
+	/* The controller may still be loading the second FIFO word when the
+	 * polling thread first sees SETUPPKTRDY. Give it time and touch EP0CSR
+	 * between words, matching the delay the vendor ISR gets for free. */
+	delay(1);
 	while (i + 4 <= len) {
 		uint32_t w = rd(usb.mac, U3D_FIFO0);
-		USB_FIFO_BARRIER();
+		USB_FIFO_READ_BARRIER();
 		dst[i] = (uint8_t)w;
 		dst[i + 1] = (uint8_t)(w >> 8);
 		dst[i + 2] = (uint8_t)(w >> 16);
 		dst[i + 3] = (uint8_t)(w >> 24);
 		i += 4;
+		if (i + 4 <= len) {
+			(void)rd(usb.mac, U3D_EP0CSR);
+			delay(1);
+		}
 	}
 	if (i < len) {
 		uint32_t w = rd(usb.mac, U3D_FIFO0);
-		USB_FIFO_BARRIER();
+		USB_FIFO_READ_BARRIER();
 		for (unsigned j = 0; i + j < len; j++)
 			dst[i + j] = (uint8_t)(w >> (8 * j));
 	}
@@ -1072,18 +1101,28 @@ usb_ep0_poll(void)
 			return;
 		}
 		usb_ep0_fifo_read(setup, 8);
+		uint8_t tail[4], win[8];
+		for (unsigned k = 0; k < 4; ++k) {
+			tail[k] = rd8(usb.mac, U3D_FIFO0);
+			USB_FIFO_READ_BARRIER();
+		}
+		for (unsigned k = 0; k < 8; ++k)
+			win[k] = rd8(usb.mac, U3D_FIFO0 + k);
 		for (unsigned k = 0; k < 8; ++k)
 			usb.last_setup[k] = setup[k];
 		/* The FIFO fix above makes the second setup word real; the old
 		 * duplicate-word workaround that zeroed wIndex/wLength is gone. */
 		if (usb.setup_count++ < 16)
-			printf("PEARL USB: setup %02x.%02x v=%04x i=%04x l=%04x raw=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+			printf("PEARL USB: setup %02x.%02x v=%04x i=%04x l=%04x raw=%02x%02x%02x%02x%02x%02x%02x%02x tail8=%02x%02x%02x%02x win=%02x%02x%02x%02x%02x%02x%02x%02x\n",
 			    setup[0], setup[1],
 			    (uint32_t)setup[2] | ((uint32_t)setup[3] << 8),
 			    (uint32_t)setup[4] | ((uint32_t)setup[5] << 8),
 			    (uint32_t)setup[6] | ((uint32_t)setup[7] << 8),
 			    setup[0], setup[1], setup[2], setup[3],
-			    setup[4], setup[5], setup[6], setup[7]);
+			    setup[4], setup[5], setup[6], setup[7],
+			    tail[0], tail[1], tail[2], tail[3],
+			    win[0], win[1], win[2], win[3],
+			    win[4], win[5], win[6], win[7]);
 		usb_handle_setup(setup);
 	}
 }
@@ -1094,15 +1133,27 @@ usb_ep0_poll(void)
 static void
 usb_tx_poll(void)
 {
-	uint32_t status;
+	uint32_t status, err;
 
 	if (!usb.tx_ready)
 		return;
 	status = rd(usb.mac, U3D_QISAR0);
-	if (!(status & QMU_TX_DONE_INT(USB_EP_BULK_IN_NUM)))
-		return;
-	wr(usb.mac, U3D_QISAR0, status);
-	usb.tx_busy = 0;
+	if (status & QMU_TX_DONE_INT(USB_EP_BULK_IN_NUM)) {
+		wr(usb.mac, U3D_QISAR0, status);
+		usb.tx_busy = 0;
+		usb.tx_packets++;
+	}
+	err = rd(usb.mac, U3D_TQERRIR0);
+	err &= QMU_TX_LEN_ERR(USB_EP_BULK_IN_NUM) |
+	    QMU_TX_CS_ERR(USB_EP_BULK_IN_NUM);
+	if (err) {
+		wr(usb.mac, U3D_TQERRIR0, err);
+		if (!usb.tx_errors)
+			printf("PEARL USB: tx err=%08x q=%04x qi=%08x q1=%08x\n",
+			    err, rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)),
+			    rd(usb.mac, U3D_QISAR0), rd(usb.mac, U3D_QISAR1));
+		usb.tx_errors++;
+	}
 }
 
 static int
@@ -1119,23 +1170,31 @@ usb_tx_queue(const uint8_t *data, unsigned len)
 
 	idx = usb.tx_enq;
 	g = &usb.gpd[idx];
-	pa = usb.txbuf_pa + idx * TX_BUF_SIZE;
+	pa = usb.txbuf_pa + (uint64_t)idx * TX_BUF_SIZE;
 	memcpy(usb.txbuf + idx * TX_BUF_SIZE, data, len);
 	usb_cache_clean(pa, TX_BUF_SIZE);
 
+	uint64_t next = usb.gpd_pa +
+	    (uint64_t)((idx + 1) % GPD_COUNT) * GPD_SIZE;
 	g->dw0_info = 0;
-	g->next_gpd = (uint32_t)
-	    (usb.gpd_pa + ((idx + 1) % GPD_COUNT) * GPD_SIZE);
+	g->next_gpd = (uint32_t)next;
 	g->buffer = (uint32_t)pa;
 	g->dw3_info = len;
 	usb_cache_clean(usb.gpd_pa + idx * GPD_SIZE, GPD_SIZE);
-	g->dw0_info = GPD_HWO | GPD_IOC;
+	g->dw0_info = usb_gpd_tx_ext(pa, next) | GPD_HWO | GPD_IOC;
 	usb_cache_clean(usb.gpd_pa + idx * GPD_SIZE, GPD_SIZE);
 
 	usb.tx_enq = (idx + 1) % GPD_COUNT;
 	usb.tx_busy = 1;
-	wr(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM),
-	    QMU_Q_RESUME);
+	wr(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM), QMU_Q_RESUME);
+	/* Vendor mtu3_qmu_resume(): the doorbell can be lost if the queue was
+	 * not yet active, so check and re-issue it once. */
+	if (!(rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & QMU_Q_ACTIVE))
+		wr(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM), QMU_Q_RESUME);
+	if (usb.tx_packets == 0 && usb.tx_errors == 0)
+		printf("PEARL USB: tx0 gpd=%llx buf=%llx len=%u q=%04x\n",
+		    (unsigned long long)usb.gpd_pa, (unsigned long long)pa, len,
+		    rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & 0xffffU);
 	return 1;
 }
 
@@ -1385,8 +1444,10 @@ usb_poll_link(void)
 		 * Re-apply them before re-arming EP0, so the host's reset/address
 		 * sequence sees a high-speed peripheral again. */
 		usb_clrbits(usb.mac, U3D_POWER_MANAGEMENT, (1U << 5));
-		usb_setbits(usb.mac, U3D_USB2_TEST_MODE,
-		    (1U << 5) | (1U << 6));
+		/* Full write, not setbits: the bootloader may have left the
+		 * FIFO_ACCESS test bit set, which stops the EP0 FIFO pointer from
+		 * advancing. Clear every test bit except FORCE_FS. */
+		wr(usb.mac, U3D_USB2_TEST_MODE, (1U << 5));
 		usb_setbits(usb.mac, U3D_POWER_MANAGEMENT,
 		    (1U << 6) | (1U << 0));
 		{
@@ -1469,11 +1530,16 @@ usb_hw_start(void)
 	wr(usb.mac, U3D_DEV_LINK_INTR, ~0U);
 	wr(usb.mac, U3D_QISAR0, ~0U);
 	wr(usb.mac, U3D_DEVICE_CONF, 0);
+	/* Vendor mtu3_regs_init: new QMU format for HW >= 0x1003. Missing this
+	 * leaves the FIFO/QMU in the old format and can stall EP0 FIFO reads. */
+	if (usb.gen2cp)
+		wr(usb.mac, U3D_QFCR, ~0U);
 	usb_clrbits(usb.mac, U3D_MISC_CTRL, MISC_VBUS_ON | MISC_VBUS_FRC_EN);
 	usb_clrbits(usb.mac, U3D_USB3_CONFIG, 1);
 	usb_clrbits(usb.mac, U3D_POWER_MANAGEMENT, (1U << 5)); /* HS_ENABLE */
-	usb_setbits(usb.mac, U3D_USB2_TEST_MODE,
-	    (1U << 5) | (1U << 6)); /* FORCE_FS | FIFO_ACCESS */
+	/* Full write to clear an inherited FIFO_ACCESS (bit 6), which keeps the
+	 * EP0 FIFO returning the first word instead of advancing. */
+	wr(usb.mac, U3D_USB2_TEST_MODE, (1U << 5)); /* FORCE_FS */
 	/* Disable the bootloader's long chirp delay and enable LPM HWRW. */
 	usb_clrbits(usb.mac, U3D_LINK_RESET_INFO, 0xf0000U);
 	usb_setbits(usb.mac, U3D_POWER_MANAGEMENT, (1U << 10));
@@ -1481,8 +1547,15 @@ usb_hw_start(void)
 	/* EP0 max packet 64 and setup/complete status latches. */
 	usb_ep0_arm();
 
+	/* IPPC is powered now, so the capability registers are valid. */
+	usb.u3_ip = (rd(usb.ippc, IPPC_DEV_CAP) & 0xff) != 0;
+	printf("PEARL USB: caps ep0=%x tx=%x rx=%x devcap=%08x u3=%u\n",
+	    rd(usb.mac, U3D_CAP_EP0FFSZ), rd(usb.mac, U3D_CAP_EPNTXFFSZ),
+	    rd(usb.mac, U3D_CAP_EPNRXFFSZ),
+	    rd(usb.ippc, IPPC_DEV_CAP), usb.u3_ip);
+
 	/* EP1 TX FIFO allocation must be visible before EP3 uses its slot. */
-	usb_ep_config(1, 1, TYPE_INT, 16, 10, 64);
+	usb_ep_config(1, 1, TYPE_INT, 16, 10, 64, 9, 1);
 
 	/* Force VBUS valid. */
 	u2 = rd(usb.ippc, IPPC_U2_CTRL0);
@@ -1497,10 +1570,14 @@ usb_hw_start(void)
 	    (1U << 6) | (1U << 0));
 
 	usb.connected = 1;
-	printf("PEARL USB: start dev=%08x pwr=%08x misc=%08x u2=%08x phy=%08x\n",
+	extern uint64_t gDramBase, gDramSize;
+	printf("PEARL USB: dram=%llx+%llx mac_in_dram=%u\n",
+	    (unsigned long long)gDramBase, (unsigned long long)gDramSize,
+	    (unsigned)(((uint64_t)USB_MAC_PA - gDramBase) < gDramSize));
+	printf("PEARL USB: start dev=%08x pwr=%08x misc=%08x test=%08x u2=%08x phy=%08x\n",
 	    rd(usb.mac, U3D_DEVICE_CONF), rd(usb.mac, U3D_POWER_MANAGEMENT),
-	    rd(usb.mac, U3D_MISC_CTRL), rd(usb.ippc, IPPC_U2_CTRL0),
-	    rd(usb.phy, PHY_U2PHYDTM1));
+	    rd(usb.mac, U3D_MISC_CTRL), rd(usb.mac, U3D_USB2_TEST_MODE),
+	    rd(usb.ippc, IPPC_U2_CTRL0), rd(usb.phy, PHY_U2PHYDTM1));
 }
 
 static void
