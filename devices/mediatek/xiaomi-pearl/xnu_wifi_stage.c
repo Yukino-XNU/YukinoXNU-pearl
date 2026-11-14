@@ -21,6 +21,9 @@ struct stage_context {
     volatile unsigned char *emi;
     lk_u32 window_offset;
     int verified;
+    lk_u64 source_base;
+    lk_u32 source_bytes,ram_offset;
+    struct lk_wifi_image ram;
 };
 static struct stage_context context;
 int pearl_wifi_stage_firmware(void *,int (*)(void *));
@@ -29,6 +32,24 @@ lk_u64 pearl_wifi_staged_emi_base(void *owner)
 {
     return context.verified && context.owner==owner && context.gate &&
         context.gate(owner)?context.memory.emi.base:0;
+}
+/* The DMA and RAM accessors are consumed by the ROM extension, which runs
+ * after the WFSYS CPU is released; the reset-held ready gate used at staging
+ * time no longer applies there. Ownership plus the ROM's live gate (checked
+ * before entering the extension and before every I/O) protect these paths. */
+int pearl_wifi_staged_dma(void *owner,lk_u64 *base,lk_u32 *size)
+{
+    if(!context.verified||context.owner!=owner||
+       !base||!size||!context.memory.dma.base||!context.memory.dma.size)return -1;
+    *base=context.memory.dma.base;*size=(lk_u32)context.memory.dma.size;return 0;
+}
+int pearl_wifi_staged_ram(void *owner,lk_u64 *source,lk_u32 *source_size,
+                          struct lk_wifi_image *ram,lk_u32 *ram_offset)
+{
+    if(!context.verified||context.owner!=owner||
+       !source||!source_size||!ram||!ram_offset||!context.source_bytes)return -1;
+    *source=context.source_base;*source_size=context.source_bytes;
+    *ram=context.ram;*ram_offset=context.ram_offset;return 0;
 }
 static int checkpoint(const char *phase)
 {
@@ -172,6 +193,12 @@ int pearl_wifi_stage_firmware(void *owner,int (*gate)(void *))
         error,result.segments,result.bytes,result.failed_segment,result.failed_offset,gate(owner));
     printf("%s",result_line);(void)pearl_usb_log_checkpoint_line(result_line);
     pass=error?0:1;
+    if(pass){
+        c->source_base=source_base;
+        c->source_bytes=(lk_u32)source_size;
+        c->ram_offset=(lk_u32)((const unsigned char *)files.ram-(const unsigned char *)source);
+        c->ram=plan.ram;
+    }
 out:
     if(c->emi){ml_io_unmap((vm_offset_t)c->emi,WIFI_MAP_PAGE);c->emi=NULL;}
     ml_io_unmap(source,source_size);

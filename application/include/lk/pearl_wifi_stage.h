@@ -20,3 +20,10 @@ struct pearl_wifi_stage_result { unsigned segments,bytes,failed_segment,failed_o
  * Never access SCP/DMA, initialize rings, remap EMI or release a CPU. */
 int pearl_wifi_emi_stage(const struct pearl_wifi_emi_plan *,const struct pearl_wifi_memory *,
     const struct lk_memory_map *,const struct pearl_wifi_stage_io *,struct pearl_wifi_stage_result *);
+/* Owned DMA reservation for the host WFDMA rings. Valid only after a
+ * successful staging pass in the same CONN lifetime. */
+int pearl_wifi_staged_dma(void *,lk_u64 *,lk_u32 *);
+/* Pinned owner-image mapping plus the parsed non-EMI RAM regions. The
+ * caller must remap [*source,*source+*source_size) before dereferencing
+ * region data at *ram_offset+region.offset. */
+int pearl_wifi_staged_ram(void *,lk_u64 *,lk_u32 *,struct lk_wifi_image *,lk_u32 *);

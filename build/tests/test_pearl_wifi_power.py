@@ -54,6 +54,8 @@ int pearl_wifi_stage_firmware(void *arg,int (*ready)(void *)){
     assert(ready(arg));++stage_calls;return !is("stage_rejected");
 }
 int pearl_wifi_start_rom_hif_owned(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom_hif(arg,ready);}
+int pearl_wifi_start_rom_n9(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
+int pearl_wifi_start_rom_ring(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
 static int deferred(void){return is("recorded_clock_deferred")||is("deferred_primary_timeout");}
 static int test_printf(const char *f,...){va_list ap;va_start(ap,f);int n=vsnprintf(text+used,sizeof(text)-used,f,ap);va_end(ap);assert(n>=0&&(unsigned)n<sizeof(text)-used);used+=n;return n;}
 static int PE_parse_boot_argn(const char *n,void *v,unsigned z){assert(!strcmp(n,"yukino-wifi-probe")&&z==sizeof(int));*(int *)v=is("disabled")?1:2;return !is("missing_arg");}

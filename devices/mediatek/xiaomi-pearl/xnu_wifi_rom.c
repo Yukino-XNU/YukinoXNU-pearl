@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include <lk/pearl_wifi_rom.h>
 #include <lk/pearl_wifi_hif.h>
+#include <lk/pearl_wifi_wfdma.h>
+#include <lk/pearl_wifi_stage.h>
 #include <lk/pearl_wifi_checkpoint.h>
 #include <libkern/libkern.h>
 #include <vm/memory_types.h>
@@ -11,13 +13,19 @@ extern lk_u64 pearl_wifi_staged_emi_base(void *);
 int pearl_wifi_start_rom(void *,int (*)(void *));
 int pearl_wifi_start_rom_hif(void *,int (*)(void *));
 int pearl_wifi_start_rom_hif_owned(void *,int (*)(void *));
+int pearl_wifi_start_rom_n9(void *,int (*)(void *));
+int pearl_wifi_start_rom_ring(void *,int (*)(void *));
 #define PAGE_BYTES 16384U
+#define WFDMA_MAP_BYTES ((PEARL_WFDMA_LAYOUT_SIZE+PAGE_BYTES-1U)&~(PAGE_BYTES-1U))
 struct rom_context {
     void *owner;
     int (*gate)(void *);
     struct {lk_u32 pa;vm_offset_t va;} page[12];
     unsigned pages;
     int acquire_owner;
+    vm_offset_t dma_va;
+    lk_u64 dma_base;
+    lk_u32 dma_size;
 };
 static int ready(void *arg)
 {struct rom_context *c=arg;return c->gate(c->owner);}
@@ -27,9 +35,12 @@ static volatile lk_u32 *reg(struct rom_context *c,lk_u32 address)
     if((address&3)||!ready(c))return NULL;
     /* Only the audited digital ROM path. Never map RF-SPI, AFE, PMIC,
      * analog controls or an arbitrary address supplied by firmware. */
+    const int dyn_window=page>=PEARL_WFDMA_DYN_WINDOW&&
+        page-PEARL_WFDMA_DYN_WINDOW<PEARL_WFDMA_DYN_LIMIT;
     if(page!=0x18000000U&&page!=0x18010000U&&page!=0x18048000U&&
        page!=0x18050000U&&page!=0x18054000U&&page!=0x18060000U&&
-       page!=0x18024000U&&page!=0x18400000U&&page!=0x184c0000U&&page!=0x184f0000U&&page!=0x18500000U)return NULL;
+       page!=0x18024000U&&page!=0x18400000U&&page!=0x184c0000U&&
+       page!=0x184f0000U&&!dyn_window)return NULL;
     unsigned i;
     for(i=0;i<c->pages;++i)if(c->page[i].pa==page)break;
     if(i==c->pages){
@@ -93,16 +104,156 @@ static int observe_hif(void *arg)
     return error;
 }
 
-static int start_rom(void *owner,int (*gate)(void *),int hif)
+static int dma_read(void *arg,lk_u32 pa,lk_u32 *value)
+{
+    struct rom_context *c=arg;
+    if(!c->dma_va||pa<c->dma_base||(lk_u64)pa+4>c->dma_base+c->dma_size)return -1;
+    *value=*(volatile lk_u32 *)(c->dma_va+(pa-(lk_u32)c->dma_base));return 0;
+}
+static int dma_write(void *arg,lk_u32 pa,lk_u32 value)
+{
+    struct rom_context *c=arg;
+    if(!c->dma_va||pa<c->dma_base||(lk_u64)pa+4>c->dma_base+c->dma_size)return -1;
+    *(volatile lk_u32 *)(c->dma_va+(pa-(lk_u32)c->dma_base))=value;barrier();return 0;
+}
+static int set_remap(void *arg,lk_u32 value)
+{return write_reg(arg,0x18400120U,value);}
+/* W9: acquire driver ownership, program WFDMA0, optionally copy the plain
+ * N9 regions through the AP2WF dyn window and send FW_START, then restore
+ * the firmware owner. -2 retains WFSYS/CONN when the handoff is uncertain. */
+static int n9_common(void *arg,int ring_only)
+{
+    struct rom_context *c=arg;char line[256];
+    if(!c->gate(c->owner))return -1;
+    lk_u64 dma_base;lk_u32 dma_size;
+    if(pearl_wifi_staged_dma(c->owner,&dma_base,&dma_size)||
+       dma_size<PEARL_WFDMA_LAYOUT_SIZE){
+        printf("YukinoXNU: WiFi W9 no validated DMA reservation; no WFDMA access\n");return -1;
+    }
+    lk_u32 control;int requested=0;
+    if(read_reg(c,0x18060010U,&control))return -1;
+    if(control&4){
+        requested=1;
+        if(write_reg(c,0x18060010U,2))return -2;
+        int ack=0;
+        for(unsigned i=0;i<101;++i){
+            if(read_reg(c,0x18060010U,&control))return -2;
+            if(!(control&4)){ack=1;break;}
+            delay(1000);
+        }
+        if(!ack)return -2;
+    }
+    int status=-1;
+    vm_offset_t dma=ml_io_map_unmappable((vm_offset_t)dma_base,
+        WFDMA_MAP_BYTES,VM_WIMG_IO);
+    if(!dma)goto ownership;
+    c->dma_va=dma;c->dma_base=dma_base;c->dma_size=WFDMA_MAP_BYTES;
+    {
+        struct pearl_wfdma_io io={c,ready,read_reg,write_reg,dma_read,dma_write,
+            set_remap,wait_us,checkpoint};
+        struct pearl_wfdma_report report={0};
+        int result=0;
+        if(ring_only){
+            result=pearl_wfdma_ring_test(&io,dma_base,dma_size,&report);
+        }else{
+            lk_u64 source=0;lk_u32 source_size=0,ram_offset=0;
+            struct lk_wifi_image ram;
+            if(!pearl_wifi_staged_ram(c->owner,&source,&source_size,&ram,&ram_offset)&&
+               source_size){
+                vm_offset_t image=ml_io_map_unmappable((vm_offset_t)source,
+                    source_size,VM_WIMG_IO);
+                if(image){
+                    const unsigned char *bytes=(const unsigned char *)image+ram_offset;
+                    struct pearl_wfdma_dyn_region regions[PEARL_WFDMA_MAX_DYN_REGIONS];
+                    unsigned count=0;
+                    for(unsigned i=0;i<ram.count&&count<PEARL_WFDMA_MAX_DYN_REGIONS;++i){
+                        const struct lk_wifi_region *r=&ram.regions[i];
+                        lk_u32 begin=ram_offset+r->offset;
+                        if((r->features&(0x80U|0x40U|0x01U))||!r->size)continue;
+                        if(begin>source_size||r->size>source_size-begin)continue;
+                        regions[count++]=(struct pearl_wfdma_dyn_region){bytes+r->offset,
+                            r->address,r->size};
+                    }
+                    if(count)result=pearl_wfdma_start_n9(&io,dma_base,dma_size,
+                        regions,count,&report);
+                    ml_io_unmap(image,source_size);
+                }
+            }
+        }
+        if(!ring_only){
+            snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 dyn rfail=%u mismatch=%u at=%u/%x %08x>%08x\n",
+                report.dyn_read_failed,report.dyn_mismatch,report.dyn_region,
+                report.dyn_offset,report.dyn_expected,report.dyn_actual);
+            printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+            if(report.cmd_result_seen){
+                snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 cmd-result status=%u cid=%u seq=%u\n",
+                    report.cmd_status,report.cmd_cid,report.cmd_seq);
+                printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+            }
+            if(report.query_seen){
+                snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 query eid=%u seq=%u data=%08x/%08x\n",
+                    report.query_eid,report.query_seq,report.query_payload0,
+                    report.query_payload1);
+                printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+            }
+            if(report.event_seen){
+                snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 event match=%u words=%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x\n",
+                    report.event_match,
+                    report.event_header[0],report.event_header[1],report.event_header[2],report.event_header[3],
+                    report.event_header[4],report.event_header[5],report.event_header[6],report.event_header[7]);
+                printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+            }
+            if(report.rx_event_count){
+                int at=0;at+=snprintf(line+at,sizeof(line)-at,"YukinoXNU: WiFi W9 rx n=%u",report.rx_event_count);
+                for(unsigned i=0;i<report.rx_event_count&&at<(int)sizeof(line)-32;++i)
+                    at+=snprintf(line+at,sizeof(line)-at," %08x/%08x/%08x/%08x",
+                        report.rx_event[i][0],report.rx_event[i][1],
+                        report.rx_event[i][2],report.rx_event[i][3]);
+                snprintf(line+at,sizeof(line)-at,"\n");printf("%s",line);
+                (void)pearl_usb_log_checkpoint_line(line);
+            }
+        }
+        snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 %s result=%d dma=%llx/%x glo=%08x TX15=%08x/%u/%u/%u RX2=%08x/%u/%u/%u cmd=%u txdone=%u ready=%u/%08x polls=%u event=%u/%08x query=%u/%u/%08x/%08x failed=%08x restored=%u\n",
+            ring_only?"ring":"n9",result,(unsigned long long)dma_base,dma_size,
+            report.global_config,
+            report.tx_base,report.tx_count,report.tx_cidx,report.tx_didx,
+            report.rx_base,report.rx_count,report.rx_cidx,report.rx_didx,
+            report.cmd_sent,report.tx_done,report.ready,report.ready_value,report.polls,
+            report.event_seen,report.event_header[0],
+            report.query_seen,report.query_eid,report.query_payload0,
+            report.query_payload1,report.failed_register,report.restored);
+        printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+        status=result==1?0:result<0?-2:-1;
+    }
+    c->dma_va=0;ml_io_unmap(dma,WFDMA_MAP_BYTES);
+ownership:
+    if(requested){
+        if(write_reg(c,0x18060010U,1))return -2;
+        int ack=0;
+        for(unsigned i=0;i<101;++i){
+            if(read_reg(c,0x18060010U,&control))return -2;
+            if(control&4){ack=1;break;}
+            delay(1000);
+        }
+        if(!ack)return -2;
+    }
+    return status;
+}
+static int n9_bringup(void *arg){return n9_common(arg,0);}
+static int ring_bringup(void *arg){return n9_common(arg,1);}
+
+static int start_rom(void *owner,int (*gate)(void *),int mode)
 {
     lk_u64 emi=pearl_wifi_staged_emi_base(owner);
     if(!emi||!gate||!gate(owner))return 0;
-    struct rom_context c={.owner=owner,.gate=gate,.acquire_owner=hif>1};
-    struct pearl_wifi_rom_io io={&c,ready,read_reg,write_reg,wait_us,checkpoint,hif?observe_hif:NULL};
+    struct rom_context c={.owner=owner,.gate=gate,.acquire_owner=mode==2};
+    int (*extension)(void *)=mode==3?n9_bringup:mode>=4?ring_bringup:
+        mode?observe_hif:NULL;
+    struct pearl_wifi_rom_io io={&c,ready,read_reg,write_reg,wait_us,checkpoint,extension};
     struct pearl_wifi_rom_result r;
     int result=pearl_wifi_rom_probe(&io,emi,&r);
     char line[240];
-    snprintf(line,sizeof(line),"YukinoXNU: WiFi W5 ROM result=%d released=%u idle=%u polls=%u mailbox=%08x index=%08x remap=%08x reset-restored=%u config-restored=%u extension=%u/%d; no N9/RF/DMA\n",
+    snprintf(line,sizeof(line),"YukinoXNU: WiFi W5 ROM result=%d released=%u idle=%u polls=%u mailbox=%08x index=%08x remap=%08x reset-restored=%u config-restored=%u extension=%u/%d; no RF/calibration\n",
         result,r.released,r.ready,r.polls,r.mailbox,r.rom_index,r.emi_remap,r.reset_restored,r.config_restored,r.extension_called,r.extension_status);
     printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
     while(c.pages){--c.pages;ml_io_unmap(c.page[c.pages].va,PAGE_BYTES);}
@@ -114,3 +265,7 @@ int pearl_wifi_start_rom_hif(void *owner,int (*gate)(void *))
 {return start_rom(owner,gate,1);}
 int pearl_wifi_start_rom_hif_owned(void *owner,int (*gate)(void *))
 {return start_rom(owner,gate,2);}
+int pearl_wifi_start_rom_n9(void *owner,int (*gate)(void *))
+{return start_rom(owner,gate,3);}
+int pearl_wifi_start_rom_ring(void *owner,int (*gate)(void *))
+{return start_rom(owner,gate,4);}

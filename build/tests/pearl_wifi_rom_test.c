@@ -5,18 +5,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <lk/pearl_wifi_rom.h>
+#include <lk/pearl_wifi_stage.h>
+#include <lk/pearl_wifi_wfdma.h>
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 static const uint32_t bases[]={0x18000000,0x18010000,0x18048000,0x18050000,
-    0x18054000,0x18060000,0x18400000,0x184c0000,0x184f0000,0x18500000};
-static uint32_t pages[11][4096],original[11][4096],dma_page[4096];
+    0x18054000,0x18060000,0x18400000,0x184c0000,0x184f0000,0x18500000,
+    0x18504000};
+#define BASE_COUNT (sizeof(bases)/sizeof(*bases))
+static uint32_t pages[BASE_COUNT][4096],original[BASE_COUNT][4096],dma_page[4096];
 static unsigned events,fail_event,gate_calls,lose_at,waits,checkpoints,fail_checkpoint;
 static unsigned released,release_event,restore_event,restore_fail,timeout_mode;
-static unsigned map_calls,fail_map,live_maps,peak_maps,live[11],verified;
+static unsigned map_calls,fail_map,live_maps,peak_maps,live[BASE_COUNT+1],verified;
 static unsigned extension_calls,extension_mode;
 static int cb_ready(void *arg){assert(arg==(void *)0x1234);++gate_calls;return !lose_at||gate_calls<lose_at;}
 static uint32_t *ptr(uint32_t a){
-    for(unsigned i=0;i<10;++i)if((a&~16383U)==bases[i])return &pages[i][(a&16383U)/4];
+    for(unsigned i=0;i<BASE_COUNT;++i)if((a&~16383U)==bases[i])return &pages[i][(a&16383U)/4];
     fprintf(stderr,"unexpected register %08x\n",a);abort();
 }
 static void release_check(void){
@@ -58,7 +62,7 @@ static int cb_checkpoint(void *arg,const char *phase){
     return checkpoints==fail_checkpoint?-1:0;
 }
 static void reset_model(void){
-    for(unsigned i=0;i<10;++i)for(unsigned j=0;j<4096;++j)pages[i][j]=0xa4000020;
+    for(unsigned i=0;i<BASE_COUNT;++i)for(unsigned j=0;j<4096;++j)pages[i][j]=0xa4000020;
     *ptr(0x18000120)=0x20;*ptr(0x18011020)=0x12345678;
     *ptr(0x18060b10)=0;*ptr(0x184c1604)=0x3344;
     memcpy(original,pages,sizeof(pages));
@@ -78,7 +82,7 @@ static void restored(void){
         0x18000050,0x18000054,0x18000070,0x18000074,0x184f0440,0x18400120,
         0x18500000,0x1850000c,0x18060b00,0x18060b04};
     for(unsigned k=0;k<sizeof(regs)/sizeof(*regs);++k){unsigned a=regs[k];
-        for(unsigned i=0;i<10;++i)if((a&~16383U)==bases[i])assert(*ptr(a)==original[i][(a&16383U)/4]);}
+        for(unsigned i=0;i<BASE_COUNT;++i)if((a&~16383U)==bases[i])assert(*ptr(a)==original[i][(a&16383U)/4]);}
 }
 #ifdef NATIVE_ADAPTER
 #define __atomic_thread_fence(order) native_tick()
@@ -87,24 +91,55 @@ static void restored(void){
 vm_offset_t ml_io_map_unmappable(vm_offset_t pa,vm_size_t n,unsigned flags){
     assert(n==16384&&flags==7&&!(pa&16383));
     if(++map_calls==fail_map)return 0;
-    if(pa==0x18024000){assert(!live[10]);live[10]=1;if(++live_maps>peak_maps)peak_maps=live_maps;return (uintptr_t)dma_page;}
-    for(unsigned i=0;i<10;++i)if(bases[i]==pa){assert(!live[i]);live[i]=1;
+    if(pa==0x18024000){assert(!live[BASE_COUNT]);live[BASE_COUNT]=1;if(++live_maps>peak_maps)peak_maps=live_maps;return (uintptr_t)dma_page;}
+    for(unsigned i=0;i<BASE_COUNT;++i)if(bases[i]==pa){assert(!live[i]);live[i]=1;
         if(++live_maps>peak_maps)peak_maps=live_maps;return (uintptr_t)pages[i];}
     abort();
 }
 void ml_io_unmap(vm_offset_t va,vm_size_t n){
     assert(n==16384);
-    if(va==(uintptr_t)dma_page){assert(live[10]&&live_maps);live[10]=0;--live_maps;return;}
-    for(unsigned i=0;i<10;++i)if((uintptr_t)pages[i]==va){assert(live[i]&&live_maps);live[i]=0;--live_maps;return;}
+    if(va==(uintptr_t)dma_page){assert(live[BASE_COUNT]&&live_maps);live[BASE_COUNT]=0;--live_maps;return;}
+    for(unsigned i=0;i<BASE_COUNT;++i)if((uintptr_t)pages[i]==va){assert(live[i]&&live_maps);live[i]=0;--live_maps;return;}
     abort();
 }
 void delay(int us){cb_wait_us((void *)0x1234,us);}
 lk_u64 pearl_wifi_staged_emi_base(void *owner){assert(owner==(void *)0x1234);return verified?0x8e500000:0;}
+int pearl_wifi_staged_dma(void *owner,lk_u64 *base,lk_u32 *size)
+{(void)owner;(void)base;(void)size;return -1;}
+int pearl_wifi_staged_ram(void *owner,lk_u64 *source,lk_u32 *source_size,
+                          struct lk_wifi_image *ram,lk_u32 *ram_offset)
+{(void)owner;(void)source;(void)source_size;(void)ram;(void)ram_offset;return -1;}
+int pearl_wfdma_ring_test(const struct pearl_wfdma_io *io,lk_u64 base,
+                          lk_u32 size,struct pearl_wfdma_report *report)
+{(void)io;(void)base;(void)size;(void)report;return 0;}
+int pearl_wfdma_start_n9(const struct pearl_wfdma_io *io,lk_u64 base,
+                         lk_u32 size,const struct pearl_wfdma_dyn_region *regions,
+                         unsigned count,struct pearl_wfdma_report *report)
+{(void)io;(void)base;(void)size;(void)regions;(void)count;(void)report;return 0;}
 int pearl_usb_log_checkpoint_line(const char *line){
     if(strstr(line,"result="))return 0;
     return cb_checkpoint((void *)0x1234,line);
 }
 int main(void){
+    /* Exercise the actual native reg/read/write mapper across both 16KiB
+     * pages. The previous mapper rejects the third N9 region at offset4000. */
+    reset_model();struct rom_context window={.owner=(void *)0x1234,.gate=cb_ready};
+    const uint32_t edges[]={0x18500000,0x18503ffc,0x18504000,0x18507ffc};
+    for(unsigned i=0;i<sizeof(edges)/sizeof(*edges);++i){uint32_t value;
+        assert(!write_reg(&window,edges[i],0x12345600+i));
+        assert(!read_reg(&window,edges[i],&value)&&value==0x12345600+i);
+    }
+    assert(window.pages==2&&map_calls==2&&live_maps==2);
+    assert(write_reg(&window,0x18508000,1)<0&&!reg(&window,0x18500002));
+    assert(!reg(&window,0x184ffffc)&&!reg(&window,0x18041000)&&map_calls==2);
+    while(window.pages){--window.pages;ml_io_unmap(window.page[window.pages].va,16384);}
+    assert(!live_maps);
+    reset_model();window=(struct rom_context){.owner=(void *)0x1234,.gate=cb_ready};
+    lose_at=2;assert(write_reg(&window,0x18504000,1)<0&&window.pages==1&&map_calls==1);
+    assert(*ptr(0x18504000)==0xa4000020); /* gate closes after mapping, before write */
+    ml_io_unmap(window.page[0].va,16384);assert(!live_maps);
+    reset_model();window=(struct rom_context){.owner=(void *)0x1234,.gate=cb_ready};
+    fail_map=1;assert(!reg(&window,0x18504000)&&!window.pages&&!live_maps);
     reset_model();assert(pearl_wifi_start_rom((void *)0x1234,cb_ready)==1);restored();
     assert(released==1&&peak_maps==10&&!live_maps);unsigned total=map_calls;
     for(unsigned i=1;i<=total;++i){reset_model();fail_map=i;
@@ -117,7 +152,7 @@ int main(void){
     restored();assert(!live_maps&&peak_maps==10); /* FW owns: no WFDMA page */
     reset_model();fail_map=11;assert(!pearl_wifi_start_rom_hif((void *)0x1234,cb_ready));restored();assert(!live_maps);
     reset_model();*ptr(0x18060010)=4;assert(pearl_wifi_start_rom_hif_owned((void *)0x1234,cb_ready)==1);restored();assert(*ptr(0x18060010)==4&&!live_maps&&peak_maps==11);
-    puts("PASS: native ROM adapter,10 temporary16KiB mappings, mapping faults/timeout/no staged image/lost ownership and paired unmap");
+    puts("PASS: native ROM adapter, full32KiB dyn-window boundaries/owner gate,10 temporary16KiB ROM mappings, mapping faults/timeout/no staged image/lost ownership and paired unmap");
 }
 #else
 int main(void){
