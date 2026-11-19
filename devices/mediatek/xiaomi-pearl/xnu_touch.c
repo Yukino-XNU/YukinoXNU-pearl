@@ -838,12 +838,13 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
                    reads, goods, bad, edges, highs, stuck,
                    touch.last_vx, touch.last_vy);
         }
-        /* Two hundred milliseconds between reads, not fifty microseconds:
-         * a read of an empty event buffer advances the chip past a report
-         * that has not arrived.  While a finger is down a report is ready
-         * every scan (about 6.5 ms), so the next read can come sooner and
-         * a drag follows instead of freezing on the first point. */
-        IOSleep(points ? 10 : 200);
+        /* Let the next GPIO assertion wake the poll loop after a release.
+         * Back off if the line is still high without an active contact so
+         * repeated reads cannot consume reports before the next scan. */
+        if (points)
+            IOSleep(10);
+        else if (pin_in(pin))
+            IOSleep(200);
     }
 }
 
@@ -1155,14 +1156,21 @@ static void nvt_display_reinit(void)
 
     __atomic_store_n(&touch.busy, 1, __ATOMIC_RELEASE);
     touch.stage = 8;
+    lk_u64 started = time_us(NULL);
     unsigned char probe[24] = {0};
-    if (!nvt_read_info(probe)) {
-        printf("YukinoXNU: NVT display-on: image still running fw=%u\n",
-               probe[1]);
-        (void)nvt_set_page(touch.event_base);
-        touch.ready = 1;
-        __atomic_store_n(&touch.busy, 0, __ATOMIC_RELEASE);
-        return;
+    /* FWINFO can be briefly unreadable while the panel settles. Retry
+     * before starting the much longer GPIO firmware download. */
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (attempt)
+            touch.delay_ms(20);
+        if (!nvt_read_info(probe)) {
+            printf("YukinoXNU: NVT display-on: image still running fw=%u probe-us=%llu\n",
+                   probe[1], (unsigned long long)(time_us(NULL) - started));
+            (void)nvt_set_page(touch.event_base);
+            touch.ready = 1;
+            __atomic_store_n(&touch.busy, 0, __ATOMIC_RELEASE);
+            return;
+        }
     }
     printf("YukinoXNU: NVT display-on reinit\n");
     int ret = nvt_fw_update();
@@ -1188,6 +1196,8 @@ static void nvt_display_reinit(void)
         touch.delay_ms(20);
     if (!ret)
         touch.ready = 1;
+    printf("YukinoXNU: NVT display-on recovery-us=%llu ready=%u\n",
+           (unsigned long long)(time_us(NULL) - started), touch.ready);
     __atomic_store_n(&touch.busy, 0, __ATOMIC_RELEASE);
 }
 

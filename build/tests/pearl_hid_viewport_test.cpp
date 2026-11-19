@@ -27,6 +27,7 @@ struct IOHIDEvent {
 struct YukinoHIDTouch {
  void *fLock=nullptr;bool fDown[10]={},fEdge[10]={};IOFixed fX[10]={},fY[10]={};
  uint32_t fCanvasW=1125,fCanvasH=2436,fSent=0;IOHIDEvent delivered;
+ bool fFullCanvas=false;
  void dispatchEvent(IOHIDEvent *e){delivered=*e;}
  void frame(const lk_touch_frame &,UInt32,UInt32);
 };
@@ -53,4 +54,22 @@ int main(){
  t.frame(r,0,2460);assert(t.fSent==3);
  t.fCanvasW=1080;t.fCanvasH=2460;r.mask=1;r.x[0]=540;r.y[0]=1230;
  t.frame(r,1080,2460);assert(t.fSent==4&&t.fX[0]==32768&&t.fY[0]==32768);
+ t.fCanvasW=1125;t.fCanvasH=2436;t.fFullCanvas=true;
+ for(unsigned x=0;x<1080;++x){
+  r.x[0]=x;r.y[0]=1230;t.frame(r,1080,2460);
+  assert(t.fX[0]==(IOFixed)((uint64_t)x*65536/1080));
+  assert(t.fY[0]==32768);
+ }
+ r.x[0]=0;r.y[0]=0;t.frame(r,1080,2460);
+ assert(t.fX[0]==0&&t.fY[0]==0);
+ r.x[0]=1079;r.y[0]=2459;t.frame(r,1080,2460);
+ assert(t.fX[0]==(IOFixed)(1079ULL*65536/1080));
+ assert(t.fY[0]==(IOFixed)(2459ULL*65536/2460));
+ // Increasing the logical height must preserve the physical input span.
+ t.fCanvasH=2562;
+ for(unsigned y=0;y<2460;++y){
+  r.x[0]=540;r.y[0]=y;t.frame(r,1080,2460);
+  assert(t.fX[0]==32768);
+  assert(t.fY[0]==(IOFixed)((uint64_t)y*65536/2460));
+ }
 }

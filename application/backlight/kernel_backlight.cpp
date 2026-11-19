@@ -17,7 +17,7 @@ class AppleARMBacklight : public IOService {
     IOLock *fLock;
     IOWorkLoop *fLoop;
     IOTimerEventSource *fTimer;
-    unsigned fUser, fActual, fFrom, fTarget, fDuration;
+    unsigned fUser, fLastLit, fActual, fFrom, fTarget, fDuration;
     uint64_t fStart, fGeneration;
     bool fOff, fFailed, fStopping;
     bool publishLevel(unsigned value);
@@ -60,7 +60,7 @@ bool AppleARMBacklight::start(IOService *provider)
 {
     if (!IOService::start(provider)) return false;
     if (pearl_backlight_open(&fHardware)) return false;
-    fUser = fActual = fFrom = fTarget = fHardware.level;
+    fUser = fLastLit = fActual = fFrom = fTarget = fHardware.level;
     fLock = IOLockAlloc();
     fLoop = IOWorkLoop::workLoop();
     fTimer = IOTimerEventSource::timerEventSource(this, &AppleARMBacklight::tick);
@@ -82,8 +82,18 @@ void AppleARMBacklight::request(unsigned level, unsigned duration, bool power, b
 {
     IOLockLock(fLock);
     if (fFailed || fStopping) { IOLockUnlock(fLock); return; }
-    if (power) fOff = !on;
-    else fUser = level;
+    if (power) {
+        /* CoreBrightness can fade to zero before the framebuffer goes off.
+         * Restore the last requested lit level on the next wake. */
+        if (on && fOff && !fUser) {
+            fUser = fLastLit;
+            IOLog("YukinoXNU: BL wake restore=%u\n", fUser);
+        }
+        fOff = !on;
+    } else {
+        fUser = level;
+        if (level) fLastLit = level;
+    }
     fFrom = fActual;
     fTarget = fOff ? 0 : fUser;
     fDuration = duration > 5000 ? 5000 : duration;

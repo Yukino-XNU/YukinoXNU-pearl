@@ -414,6 +414,7 @@ private:
     bool fQemuTest;
 	lk_u32 fSent;
     lk_u32 fCanvasW, fCanvasH;
+    bool fFullCanvas;
 	IOFixed fX[YUKINO_TOUCH_FINGERS];
 	IOFixed fY[YUKINO_TOUCH_FINGERS];
 };
@@ -512,6 +513,9 @@ YukinoHIDButtons::testFired(OSObject *owner, IOTimerEventSource *sender)
 bool
 YukinoHIDTouch::start(IOService *provider)
 {
+	int fullCanvas=0;
+	PE_parse_boot_argn("yukino-ui-fit",&fullCanvas,sizeof(fullCanvas));
+	fFullCanvas=fullCanvas==1;
 	fLock = IOLockAlloc();
 	if (!fLock || !IOHIDEventService::start(provider)) {
 		return false;
@@ -622,7 +626,8 @@ void YukinoHIDTouch::touch(int finger,bool down,int x,int y)
     struct lk_framebuffer fb;
     if(finger<0 || finger>=10 || yukino_console_framebuffer(&fb) || fb.width>65535 || fb.height>65535)return;
     struct lk_xnu_viewport viewport;
-    if(lk_xnu_viewport_fill(fb.width,fb.height,fCanvasW?fCanvasW:fb.width,fCanvasH?fCanvasH:fb.height,&viewport))return;
+    if((fFullCanvas ? lk_xnu_viewport_panel:lk_xnu_viewport_fill)
+        (fb.width,fb.height,fCanvasW?fCanvasW:fb.width,fCanvasH?fCanvasH:fb.height,&viewport))return;
     struct lk_touch_frame report={0};
     IOLockLock(fLock);
     for(unsigned i=0;i<10;++i){
@@ -652,7 +657,8 @@ void YukinoHIDTouch::frame(const struct lk_touch_frame &report,UInt32 max_x,UInt
         reject_fb++;return;
     }
     struct lk_xnu_viewport viewport;
-    if(lk_xnu_viewport_fill(fb.width,fb.height,fCanvasW?fCanvasW:fb.width,fCanvasH?fCanvasH:fb.height,&viewport))return;
+    if((fFullCanvas ? lk_xnu_viewport_panel:lk_xnu_viewport_fill)
+        (fb.width,fb.height,fCanvasW?fCanvasW:fb.width,fCanvasH?fCanvasH:fb.height,&viewport))return;
     IOFixed nx[10],ny[10];bool edge[10],changed=false;
     IOLockLock(fLock);
     for(unsigned i=0;i<10;++i){

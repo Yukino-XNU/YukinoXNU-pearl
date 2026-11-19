@@ -56,6 +56,10 @@ int main() {
     pearl_backlight_power(0); finishFade(); assert(published() == 0);
     assert(requestLevel(1234) == kIOReturnSuccess); finishFade(); assert(published() == 0);
     pearl_backlight_power(1); finishFade(); assert(published() == 1234);
+    /* CoreBrightness fades to zero before RequestPowerChange(0). */
+    assert(requestLevel(0, 65536) == kIOReturnSuccess); finishFade(); assert(published() == 0);
+    pearl_backlight_power(0); finishFade(); assert(published() == 0);
+    pearl_backlight_power(1); finishFade(); assert(published() == 1234);
     assert(requestLevel(0xffffffff) == kIOReturnSuccess); finishFade(); assert(published() == 0);
     assert(requestLevel(9000) == kIOReturnSuccess); finishFade(); assert(published() == 4095);
     assert(requestLevel(10, 0xffffffff) == kIOReturnSuccess); finishFade(); assert(published() == 10);
