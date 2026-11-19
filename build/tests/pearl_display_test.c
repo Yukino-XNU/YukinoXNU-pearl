@@ -21,12 +21,12 @@ static void serialize(void)
     struct lk_xnu_io io={.soc={0x0c000000,0x240000},.gicd={0x0c000000,0x40000},
         .gicr={0x0c040000,0x200000},.framebuffer=&panel,.display_dpi=407};
     unsigned char tree[4096];struct lk_adt_writer w;lk_u32 bytes;
-    for(unsigned mode=0;mode<2;++mode){
-        if(mode){io.canvas_width=1125;io.canvas_height=2436;io.canvas_dpi=458;}
+    for(unsigned mode=0;mode<3;++mode){
+        if(mode){io.canvas_width=1125;io.canvas_height=mode==1?2436:2562;io.canvas_dpi=458;}
         assert(!lk_adt_init(&w,tree,sizeof(tree))&&!lk_adt_begin(&w,"device-tree"));
         assert(!lk_xnu_write_io(&w,&io)&&!lk_adt_end(&w)&&!lk_adt_finish(&w,&bytes));
         assert(property(tree,bytes,"canvas-width")== (mode?1125U:1080U));
-        assert(property(tree,bytes,"canvas-height")== (mode?2436U:2460U));
+        assert(property(tree,bytes,"canvas-height")== (mode?io.canvas_height:2460U));
         assert(property(tree,bytes,"framebuffer-pitch")== (mode?4544U:4352U));
         assert(property(tree,bytes,"display-dpi")== (mode?458U:407U));
         assert(property(tree,bytes,"scanout-width")==1080&&property(tree,bytes,"scanout-height")==2460);
@@ -46,9 +46,9 @@ static void serialize(void)
         unsigned before=w.used;assert(lk_xnu_write_io(&w,&bad)<0&&w.used==before);
     }
 }
-static void pixels(void)
+static void pixels(int full_canvas, unsigned sh)
 {
-    const unsigned sw=1125,sh=2436,sp=4544,dw=1080,dh=2460,dp=4352,guard=64;
+    const unsigned sw=1125,sp=4544,dw=1080,dh=2460,dp=4352,guard=64;
     unsigned char *in=malloc((size_t)sp*sh),*out=malloc(guard+(size_t)dp*dh+guard);
     unsigned char *scaled=malloc((size_t)dp*dh);
     assert(in&&out&&scaled);memset(in,0xcc,(size_t)sp*sh);memset(out,0xa5,guard+(size_t)dp*dh+guard);
@@ -58,8 +58,9 @@ static void pixels(void)
     struct lk_framebuffer src={(lk_uptr)in,(lk_u64)sp*sh,sw,sh,sp,LK_PIXEL_XRGB8888};
     struct lk_framebuffer dst={(lk_uptr)scaled,(lk_u64)dp*dh,dw,dh,dp,LK_PIXEL_XRGB8888};
     struct lk_xnu_viewport v;
-    assert(!lk_xnu_viewport_fill(dw,dh,sw,sh,&v));
-    assert(v.width==1137&&v.height==2460&&v.x==-28&&!v.y);
+    assert(!(full_canvas ? lk_xnu_viewport_panel:lk_xnu_viewport_fill)(dw,dh,sw,sh,&v));
+    if(full_canvas)assert(v.width==dw&&v.height==dh&&!v.x&&!v.y);
+    else assert(v.width==1137&&v.height==2460&&v.x==-28&&!v.y);
     assert(lk_fb_blit_scaled(&dst,&src,0,0,sw,sh,v.x,v.y,v.width,v.height,0)==1);
     for(unsigned y=0;y<dh;++y)memcpy(out+guard+(size_t)y*dp,scaled+(size_t)y*dp,dw*4);
     for(unsigned y=0;y<dh;++y){
@@ -132,5 +133,5 @@ static void formats(void)
 }
 int main(void)
 {
-    serialize();pixels();formats();geometry();puts("Pearl display: aspect-fill no black bars, 2656800 cached pixels, inverse cropped input, formats, stride and guards PASS");
+    serialize();pixels(0,2436);pixels(1,2436);pixels(1,2562);formats();geometry();puts("Pearl display: original and panel-ratio canvas pixels, inverse input, formats, stride and guards PASS");
 }

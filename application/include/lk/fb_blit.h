@@ -15,5 +15,14 @@ int lk_fb_blit(const struct lk_framebuffer *dst,const struct lk_framebuffer *src
  * at least width x height; src rows must hold width 32-bit words). */
 int lk_fb_convert_xr10(const struct lk_framebuffer *dst,lk_u64 src,lk_u64 src_size,
                        lk_u32 src_stride,lk_u32 width,lk_u32 height);
+/* Native normal-thread SIMD implementation availability; other profiles use
+ * the original scalar conversion. This does not imply GPU/display readiness. */
+int lk_fb_xr10_vector_supported(void);
+/* Same decode while scaling into a destination viewport: one pass replaces
+ * the logical canvas plus a separate nearest-neighbour scale. The mapping
+ * matches lk_fb_blit_scaled() with sx=sy=0, sw=src width, sh=src height. */
+int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *dst,lk_u64 src,lk_u64 src_size,
+                              lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
+                              int dx,int dy,int dw,int dh);
 int lk_fb_blit_scaled(const struct lk_framebuffer *dst,const struct lk_framebuffer *src,
                      int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend);

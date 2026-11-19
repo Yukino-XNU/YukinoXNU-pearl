@@ -67,6 +67,7 @@ SOFTWARE.
 /* Optional board service. Other devices retain their existing display path. */
 extern "C" __attribute__((weak)) int pearl_backlight_start(void *) { return -1; }
 extern "C" __attribute__((weak)) void pearl_backlight_power(int) {}
+extern "C" __attribute__((weak)) int pearl_display_scanout_blank(void) { return -1; }
 
 extern "C" {
 #include <lk/xnu_console.h>
@@ -173,8 +174,19 @@ class AppleCLCD : public IOMobileFramebuffer {
 	IOWorkLoop         *fWorkLoop;
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount, fNextVsync, fVsyncInterval;
+    IOTimerEventSource *fScanoutTimer;
+    struct ScanoutFrame {
+        uintptr_t pixels;
+        uint32_t stride, id;
+        uint64_t begin, composed, scaled;
+    } fPrepared;
+    uint64_t fLastActive, fScanoutDeadline;
+    uint64_t fVblankEdgeWindow, fVblankWaitLimit, fVblankPollInterval;
+    uint64_t fVblankCopies, fVblankFallbacks, fVblankOverruns, fMaxVblankWait;
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+    static void scanoutFired(OSObject *owner, IOTimerEventSource *sender);
+    void copyToScanout(const ScanoutFrame &frame, bool atVblank);
 	void scheduleVsync(void);
 
 public:
@@ -198,6 +210,7 @@ public:
 	bool          fDirty;
     bool          fContentDirty;
     uint64_t      fB3a8Frames;
+    uint64_t      fBgraFrames;
 	bool          fTouchDebug;
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 	bool          fPowerOff;      /* RequestPowerChange(0) */
@@ -260,7 +273,11 @@ AppleCLCD::start(IOService *provider)
             memcpy(&fLogicalW,cw->getBytesNoCopy(),4);memcpy(&fLogicalH,ch->getBytesNoCopy(),4);
         }
         if(!fLogicalW || !fLogicalH || fLogicalW>16384 || fLogicalH>16384)return false;
-        if(lk_xnu_viewport_fill(fWidth,fHeight,fLogicalW,fLogicalH,&fViewport))return false;
+        int fullCanvas=0;
+        PE_parse_boot_argn("yukino-ui-fit",&fullCanvas,sizeof(fullCanvas));
+        if((fullCanvas==1 ? lk_xnu_viewport_panel:lk_xnu_viewport_fill)
+            (fWidth,fHeight,fLogicalW,fLogicalH,&fViewport))return false;
+        IOLog("YUKINO FB: canvas policy=%s\n",fullCanvas==1 ? "full-panel":"aspect-fill");
         fLogicalStride=(fLogicalW*4+63)&~63U;
         if(!uiCrashLock){IOLock *next=IOLockAlloc();
             if(next && !OSCompareAndSwapPtr(NULL,next,&uiCrashLock))IOLockFree(next);}
@@ -279,6 +296,8 @@ AppleCLCD::start(IOService *provider)
         fScaled=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,
             (uint64_t)fRowBytes*fHeight,page_size);
 	fWorkLoop = IOWorkLoop::workLoop();
+	fB3a8Frames = 0;
+	fBgraFrames = 0;
 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fSurface == NULL || fWorkLoop == NULL || fComposition == NULL ||
             ((fLogicalW!=fWidth || fLogicalH!=fHeight) && !fScaled)) {
 		IOLog("YUKINO FB: setup failed\n");
@@ -298,8 +317,21 @@ AppleCLCD::start(IOService *provider)
 	PE_parse_boot_argn("yukino-fb-hz", &hz, sizeof(hz));
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
     clock_interval_to_absolutetime_interval(YUKINO_FB_VSYNC_US,NSEC_PER_USEC,&fVsyncInterval);
+    int synchronizeScanout = 0;
+    if (fPhys == 0xfe14f000 && fWidth == 1080 && fHeight == 2460 && fRowBytes == 4352 &&
+        PE_parse_boot_argn("fb-vblank", &synchronizeScanout, sizeof(synchronizeScanout)) &&
+        synchronizeScanout == 1) {
+        fScanoutTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::scanoutFired);
+        if (fScanoutTimer && fWorkLoop->addEventSource(fScanoutTimer) != kIOReturnSuccess)
+            OSSafeReleaseNULL(fScanoutTimer);
+        clock_interval_to_absolutetime_interval(1250, NSEC_PER_USEC, &fVblankEdgeWindow);
+        clock_interval_to_absolutetime_interval(22000, NSEC_PER_USEC, &fVblankWaitLimit);
+        clock_interval_to_absolutetime_interval(500, NSEC_PER_USEC, &fVblankPollInterval);
+        IOLog("YUKINO FB: vblank copy timer %s\n", fScanoutTimer ? "on" : "unavailable");
+    }
     fNextVsync=mach_absolute_time();scheduleVsync();
     IOLog("YUKINO FB: target-hz=%u cached-scale=%u\n",60/fFlushTicks,fScaled!=NULL);
+    IOLog("YUKINO FB: xr10-vector=%u\n",lk_fb_xr10_vector_supported());
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	setProperty("external", false);
@@ -309,13 +341,18 @@ AppleCLCD::start(IOService *provider)
 	registerService();
 	IOLog("YUKINO FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
-    IOLog("YUKINO FB: aspect-fill %ux%u origin=%d,%d touch-debug=%u\n",
+    IOLog("YUKINO FB: viewport %ux%u origin=%d,%d touch-debug=%u\n",
         fViewport.width,fViewport.height,fViewport.x,fViewport.y,fTouchDebug);
 	return true;
 }
 
 void AppleCLCD::free(void)
 {
+    if (fScanoutTimer) {
+        fScanoutTimer->cancelTimeout();
+        fWorkLoop->removeEventSource(fScanoutTimer);
+        OSSafeReleaseNULL(fScanoutTimer);
+    }
     if(fVsync){fVsync->cancelTimeout();if(fWorkLoop)fWorkLoop->removeEventSource(fVsync);}
     OSSafeReleaseNULL(fVsync);OSSafeReleaseNULL(fWorkLoop);
     YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> retired;
@@ -354,6 +391,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		client->notify(YUKINO_FB_NOTIFY_VSYNC, values, 6);
 	}
 	if (fb->fPowerOff) {
+        if (fb->fScanoutTimer) {
+            fb->fScanoutTimer->cancelTimeout();
+            fb->fPrepared = {};
+            fb->fLastActive = 0;
+        }
 		/* Fade out: halve every channel each vsync, then black, then idle. */
         /* A display-off transaction is consumed without scanout. Do not
          * leave backboardd's fence waiting for a powered-on frame. Keep the
@@ -389,6 +431,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
         IOLockUnlock(fb->fLock);
         if(flush){
             if(redraw)fb->present(rec,frame);
+            else if (fb->fPrepared.pixels) fb->fPrepared.id = get32(rec,0x50);
             else fb->complete(get32(rec,0x50));
         }
         else if(fb->fConsolePaused && (count%fb->fFlushTicks)==0 && fb->touchOverlay())
@@ -473,9 +516,63 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
         uint32_t mask=get32(rec,0x104)&((1U<<YUKINO_FB_LAYERS)-1);int changed=0;
         uintptr_t staging=(uintptr_t)fComposition->getBytesNoCopy();
         struct lk_framebuffer dst={staging,(uint64_t)fLogicalStride*fLogicalH,fLogicalW,fLogicalH,fLogicalStride,LK_PIXEL_XRGB8888};
+        /* GPU composition's common case is one whole-screen b3a8 layer. Decode
+         * it straight into the scaled panel buffer: the logical canvas and a
+         * second full-frame scale each cost more than the decode itself. */
+        bool fused=false;
+        if(fScaled && mask==1U && get32(rec,0x54)!=0 && frame[0]){
+            YukinoSurface *surface=frame[0];
+            uintptr_t address=surface->kernelAddress();
+            if(address && surface->pixelFormat==YUKINO_FB_FORMAT_B3A8 && surface->planeCount==2 &&
+               surface->width==fLogicalW && surface->height==fLogicalH){
+                const struct yukino_surface_plane *p0=&surface->planes[0];
+                uint32_t row=p0->bytesPerRow ? p0->bytesPerRow:surface->bytesPerRow;
+                uint64_t start=(uint64_t)surface->offset+p0->offset;
+                if(start<surface->allocSize){
+                    struct lk_framebuffer scaled={(uintptr_t)fScaled->getBytesNoCopy(),
+                        (uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,LK_PIXEL_XRGB8888};
+                    fused=lk_fb_convert_xr10_scaled(&scaled,address+start,
+                        surface->allocSize-start,row,surface->width,surface->height,
+                        fViewport.x,fViewport.y,fViewport.width,fViewport.height)>0;
+                    if(fused && fB3a8Frames++<3)
+                        IOLog("YUKINO FB: b3a8 fused %ux%u row %u -> %ux%u viewport %dx%d%+d%+d\n",
+                            surface->width,surface->height,row,fWidth,fHeight,
+                            fViewport.width,fViewport.height,fViewport.x,fViewport.y);
+                }
+            }
+        }
+        /* The 8-bit CA framebuffer preference makes the render server hand
+         * back an opaque full-screen BGRA surface.  Scale it once into the
+         * panel-sized buffer; the generic path would first scale into the
+         * logical canvas and then scale again, and would blend the final
+         * opaque layer as if it carried meaningful alpha. */
+        if(!fused && fScaled && mask==1U && get32(rec,0x54)!=0 && frame[0]){
+            YukinoSurface *surface=frame[0];
+            uintptr_t address=surface->kernelAddress();
+            if(address && surface->pixelFormat==YUKINO_FB_FORMAT_BGRA &&
+               !surface->planeCount && surface->bytesPerElement==4 &&
+               surface->elementWidth==1 && surface->elementHeight==1 &&
+               surface->width==fLogicalW && surface->height==fLogicalH &&
+               surface->offset<surface->allocSize){
+                uint32_t row=surface->bytesPerRow;
+                struct lk_framebuffer src={address+surface->offset,
+                    surface->allocSize-surface->offset,surface->width,surface->height,
+                    row,(enum lk_pixel_format)LK_PIXEL_ARGB8888};
+                struct lk_framebuffer scaled={(uintptr_t)fScaled->getBytesNoCopy(),
+                    (uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
+                    (enum lk_pixel_format)LK_PIXEL_XRGB8888};
+                fused=lk_fb_blit_scaled(&scaled,&src,0,0,surface->width,surface->height,
+                    fViewport.x,fViewport.y,fViewport.width,fViewport.height,0)>0;
+                if(fused && fBgraFrames++<3)
+                    IOLog("YUKINO FB: bgra fused %ux%u row %u -> %ux%u viewport %dx%d%+d%+d\n",
+                        surface->width,surface->height,row,fWidth,fHeight,
+                        fViewport.width,fViewport.height,fViewport.x,fViewport.y);
+            }
+        }
         /* Compose against black, never the previous scanout. Removed/moving
          * layers must not leave stale pixels, and blending must not read WC RAM.
          * The cached default surface remains an independent input here. */
+        if(!fused){
         memset((void *)staging,0,dst.size);
         for(uint32_t layer=0;layer<YUKINO_FB_LAYERS;++layer){
             uint32_t id=get32(rec,0x54+4*layer);
@@ -515,26 +612,88 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
                 if(copied>0)changed=1;
             }
         }
+        }
         uint64_t composed=mach_absolute_time();
         uintptr_t output=staging;uint32_t outputStride=fLogicalStride;
         /* Aspect-fill: keep the ratio, fill the panel, crop the oversized
          * edges. HID applies this same viewport in the inverse direction. */
-        if(fScaled){
+        if(fused){
+            output=(uintptr_t)fScaled->getBytesNoCopy();outputStride=fRowBytes;
+        }else if(fScaled){
             output=(uintptr_t)fScaled->getBytesNoCopy();outputStride=fRowBytes;
             struct lk_framebuffer scaled={output,(uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,LK_PIXEL_XRGB8888};
             if(lk_fb_blit_scaled(&scaled,&dst,0,0,fLogicalW,fLogicalH,
                     fViewport.x,fViewport.y,fViewport.width,fViewport.height,0)<0){
+                fPrepared = {};
                 IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
             }
         }
         uint64_t scaledAt=mach_absolute_time();
+        ScanoutFrame next={output,outputStride,get32(rec,0x50),begin,composed,scaledAt};
+        if (fScanoutTimer) {
+            if (!fPrepared.pixels)
+                fScanoutDeadline = scaledAt + fVblankWaitLimit;
+            fPrepared = next;
+            scanoutFired(this,fScanoutTimer);
+        } else {
+            copyToScanout(next,false);
+        }
+}
+
+void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
+{
+    AppleCLCD *fb = (AppleCLCD *)owner;
+    if (!fb->fPrepared.pixels) return;
+    IOLockLock(fb->fLock);
+    bool off=fb->fPowerOff;
+    IOLockUnlock(fb->fLock);
+    if (off) return;  /* The power-off tick consumes the pending swap. */
+
+    uint64_t sampleStart = mach_absolute_time();
+    int blank = pearl_display_scanout_blank();
+    uint64_t now = mach_absolute_time();
+    if (blank == 0) fb->fLastActive = sampleStart;
+    /* A blank sample alone can land at the end of the porch. An active
+     * sample within the edge window bounds how long the porch has elapsed. */
+    bool early = blank > 0 && fb->fLastActive &&
+        now - fb->fLastActive <= fb->fVblankEdgeWindow;
+    if (!early && blank >= 0 && now < fb->fScanoutDeadline) {
+        sender->wakeAtTime(now+fb->fVblankPollInterval);
+        return;
+    }
+
+    ScanoutFrame frame=fb->fPrepared;
+    fb->fPrepared={};
+    fb->fLastActive=0;
+    fb->copyToScanout(frame,early);
+}
+
+void AppleCLCD::copyToScanout(const ScanoutFrame &frame, bool atVblank)
+{
         /* Only wide row copies touch the uncached live scanout. */
         yukino_console_set_graphics(1);
+        uint64_t copyStart=mach_absolute_time();
         for(uint32_t y=0;y<fHeight;++y)
-            memcpy((void *)(fPixels+(uint64_t)y*fRowBytes),(void *)(output+(uint64_t)y*outputStride),fWidth*4);
+            memcpy((void *)(fPixels+(uint64_t)y*fRowBytes),(void *)(frame.pixels+(uint64_t)y*frame.stride),fWidth*4);
         uint64_t copied=mach_absolute_time();
-        ++fFrames;fComposeTicks+=composed-begin;fScaleTicks+=scaledAt-composed;fCopyTicks+=copied-scaledAt;
-        if(copied-begin>fMaxFrameTicks)fMaxFrameTicks=copied-begin;
+        ++fFrames;
+        fComposeTicks+=frame.composed-frame.begin;
+        fScaleTicks+=frame.scaled-frame.composed;
+        fCopyTicks+=copied-copyStart;
+        uint64_t work=frame.scaled-frame.begin+copied-copyStart;
+        if(work>fMaxFrameTicks)fMaxFrameTicks=work;
+        touchOverlay();
+        int panelError=yukino_console_present();
+        if (fScanoutTimer) {
+            if (atVblank) {
+                ++fVblankCopies;
+                if (pearl_display_scanout_blank()!=1) ++fVblankOverruns;
+            } else {
+                ++fVblankFallbacks;
+            }
+            uint64_t waited=copyStart-frame.scaled;
+            if (waited>fMaxVblankWait) fMaxVblankWait=waited;
+        }
         if(fFrames==1 || (fFrames%120)==0){
             uint64_t composeNs,scaleNs,copyNs,maxNs;
             absolutetime_to_nanoseconds(fComposeTicks/fFrames,&composeNs);
@@ -543,15 +702,20 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
             absolutetime_to_nanoseconds(fMaxFrameTicks,&maxNs);
             IOLog("YUKINO FB: frames=%llu compose-us=%llu scale-us=%llu copy-us=%llu max-us=%llu\n",
                 fFrames,composeNs/1000,scaleNs/1000,copyNs/1000,maxNs/1000);
+            if (fScanoutTimer) {
+                uint64_t maxWaitNs;
+                absolutetime_to_nanoseconds(fMaxVblankWait,&maxWaitNs);
+                IOLog("YUKINO FB: vblank copies=%llu fallback=%llu overrun-or-unknown=%llu wait-max-us=%llu\n",
+                    fVblankCopies,fVblankFallbacks,fVblankOverruns,maxWaitNs/1000);
+            }
         }
-        touchOverlay();
-        if(yukino_console_present()){
+        if(panelError){
             IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
         }
         if(!fConsolePaused){fConsolePaused=true;IOLog("YukinoXNU: first iOS display frame presented\n");}
         /* Consuming a fully clipped/empty transaction still completes its
          * fence. Visibility is independent of resource lifetime/completion. */
-        complete(get32(rec,0x50));
+        complete(frame.id);
 }
 
 /* Debug-only, native framebuffer workloop owns these writes. No MMIO, HID

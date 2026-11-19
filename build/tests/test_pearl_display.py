@@ -6,10 +6,22 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import sys
 
 ROOT=Path(__file__).resolve().parents[2]
 
 class DisplayTests(unittest.TestCase):
+    def test_pearl_canvas_preserves_width_and_panel_proportions(self):
+        sys.path.insert(0,str(ROOT/'build'))
+        from config import configuration
+        values=configuration(ROOT/'devices/mediatek/xiaomi-pearl/device.mk')
+        width=int(values['DISPLAY_CANVAS_WIDTH'])
+        height=int(values['DISPLAY_CANVAS_HEIGHT'])
+        self.assertEqual(width,375*3)
+        self.assertEqual(height%3,0)
+        distortion=(2460/height)/(1080/width)-1
+        self.assertLess(abs(distortion),0.0002)
+
     def test_vsync_deadlines_do_not_accumulate_render_time(self):
         source=(ROOT/'application/xnu/kernel_framebuffer.cpp').read_text()
         body=source[source.index('void AppleCLCD::scheduleVsync(void)'):]
@@ -35,7 +47,7 @@ int main(){
             subprocess.run([os.environ.get('HOST_CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror',str(p/'timer.cpp'),'-o',str(p/'timer')],check=True)
             subprocess.run([str(p/'timer')],check=True)
 
-    def test_production_hid_frame_uses_cropped_viewport(self):
+    def test_production_hid_frame_uses_selected_viewport(self):
         source=(ROOT/'application/hid/kernel_hid.cpp').read_text()
         a=source.index('void YukinoHIDTouch::frame(');b=source.index('{',a)+1;depth=1
         while depth:

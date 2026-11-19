@@ -16,9 +16,19 @@ def arguments(args, root=ROOT):
     # normal exception handling are established. Ordinary structure copies
     # must not silently become FP/NEON instructions or unaligned wide accesses.
     sources = [Path(arg) for arg in args if arg.endswith(".c")]
+    # The framebuffer's audited SIMD leaf runs on an ordinary workloop after
+    # full exception state saving is established. Only this explicit native
+    # source/define pair may opt out; bootstrap, IRQ and sampler TUs cannot.
+    xr10_vector = (len(sources) == 1 and
+                   sources[0].parts[-3:] == ("libkern", "yukino", "blit.c") and
+                   "-DLK_XR10_NEON=1" in result)
     if any("/libkern/yukino/" in str(path) or
            ("/osfmk/arm64/" in str(path) and path.name.startswith("yukino_")) for path in sources):
-        result += ["-mgeneral-regs-only", "-mstrict-align"]
+        result += ["-mstrict-align"]
+        if xr10_vector:
+            result += ["-fno-vectorize", "-fno-slp-vectorize"]
+        else:
+            result += ["-mgeneral-regs-only"]
     # LLVM otherwise lowers Mach-O global destructors to userspace __cxa_atexit.
     # The kernel uses its own __mod_term_func lifecycle, including kext unload.
     if any(arg.endswith((".cpp", ".cc", ".cxx")) for arg in result):

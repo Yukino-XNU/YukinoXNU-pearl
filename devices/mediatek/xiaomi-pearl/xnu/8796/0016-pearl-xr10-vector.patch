@@ -1,0 +1,7 @@
+--- a/libkern/conf/Makefile.template
++++ b/libkern/conf/Makefile.template
+@@ -236,0 +237,4 @@
++
++# Normal framebuffer threads use the audited native SIMD exception context.
++# Samplers, IRQ handlers and loader code retain their integer-only profile.
++blit.o_CFLAGS_ADD += -DLK_XR10_NEON=1 -fno-vectorize -fno-slp-vectorize

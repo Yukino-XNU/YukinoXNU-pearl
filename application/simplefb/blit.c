@@ -41,6 +41,55 @@ int lk_fb_blit(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
     return 1;
 }
 
+struct opaque_run {
+    unsigned source;
+    unsigned length;
+};
+
+/* Near-unity scaling typically repeats or skips just a few columns. Build
+ * their boundaries once, then use consecutive source pixels on every row. */
+static unsigned build_opaque_runs(struct opaque_run *runs, unsigned capacity,
+                                  unsigned columns, unsigned source, unsigned carry,
+                                  unsigned step, unsigned fraction, unsigned denominator)
+{
+    unsigned count = 1;
+    runs[0] = (struct opaque_run){source, 1};
+    for (unsigned x = 1; x < columns; ++x) {
+        unsigned next = source + step;
+        carry += fraction;
+        if (carry >= denominator) {
+            ++next;
+            carry -= denominator;
+        }
+        if (next == source + 1) {
+            ++runs[count - 1].length;
+        } else {
+            if (count == capacity)
+                return 0;
+            runs[count++] = (struct opaque_run){next, 1};
+        }
+        source = next;
+    }
+    return count;
+}
+
+static void copy_opaque_run(lk_u32 *target, const lk_u32 *source, unsigned length)
+{
+    /* Independent adjacent words let the integer-only kernel use paired
+     * loads and stores. Each pixel still gets the expected opaque alpha. */
+    while (length >= 4) {
+        target[0] = source[0] | 0xff000000U;
+        target[1] = source[1] | 0xff000000U;
+        target[2] = source[2] | 0xff000000U;
+        target[3] = source[3] | 0xff000000U;
+        source += 4;
+        target += 4;
+        length -= 4;
+    }
+    for (unsigned x = 0; x < length; ++x)
+        target[x] = source[x] | 0xff000000U;
+}
+
 int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
                      int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend)
 {
@@ -61,6 +110,13 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer
     long long step=sw/dw,fraction=sw%dw;
     long long last=(long long)sx+(right-1-dx)*sw/dw;
     int opaque_span=words && !reverse && first>=0 && last<s->width;
+    struct opaque_run runs[64];
+    unsigned run_count = 0;
+    if (opaque_span && step <= 1)
+        run_count = build_opaque_runs(runs, sizeof(runs) / sizeof(runs[0]),
+                                      (unsigned)(right - left), (unsigned)first,
+                                      (unsigned)remainder, (unsigned)step,
+                                      (unsigned)fraction, (unsigned)dw);
     for(long long y=top;y<bottom;++y){
         long long iy=(long long)sy+(y-dy)*sh/dh;
         if(iy<0 || iy>=s->height)continue;
@@ -70,6 +126,14 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer
         if(opaque_span){
             const lk_u32 *pixels=(const void *)row;
             lk_u32 *target=(void *)out;
+            if (run_count) {
+                for (unsigned r = 0; r < run_count; ++r) {
+                    copy_opaque_run(target, pixels + runs[r].source, runs[r].length);
+                    target += runs[r].length;
+                }
+                changed = 1;
+                continue;
+            }
             unsigned index=(unsigned)first,carry=(unsigned)remainder;
             unsigned count=(unsigned)(right-left),advance=(unsigned)step;
             unsigned part=(unsigned)fraction,denominator=(unsigned)dw;
@@ -114,6 +178,80 @@ static unsigned xr10_to_8(lk_u32 code)
     code=(code-384U+1U)/2U;
     return code>255U ? 255U:code;
 }
+
+/* 10-bit code -> 8-bit is a pure function of the code, and a whole frame
+ * touches every channel of 2.7M pixels: build the 1 KiB table once instead of
+ * running the clamp/rounding arithmetic three times per pixel. */
+static unsigned char xr10_table[1024];
+static int xr10_table_ready;
+
+/* This leaf runs on a normal XNU thread after the native exception entry has
+ * saved SIMD state. Only caller-saved q0-q7 are used; FPSR is restored and
+ * FPCR/CPACR are untouched. Loader and other profiles retain the scalar path. */
+int lk_fb_xr10_vector_supported(void)
+{
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+static void xr10_vector_span(lk_u32 *out,const lk_u32 *in,lk_u32 blocks)
+{
+    lk_u64 saved,bias=384,mask=1023;
+    __asm__ volatile(
+        "mrs %[saved], fpsr\n"
+        "dup v4.4s, %w[bias]\n"
+        "dup v5.4s, %w[mask]\n"
+        "movi v6.4s, #0\n"
+        "movi v7.4s, #255\n"
+        "1:\n"
+        "ldr q0, [%[in]], #16\n"
+        "ushr v1.4s, v0.4s, #20\n"
+        "ushr v2.4s, v0.4s, #10\n"
+        "and v1.16b, v1.16b, v5.16b\n"
+        "and v2.16b, v2.16b, v5.16b\n"
+        "and v3.16b, v0.16b, v5.16b\n"
+        "sub v1.4s, v1.4s, v4.4s\n"
+        "sub v2.4s, v2.4s, v4.4s\n"
+        "sub v3.4s, v3.4s, v4.4s\n"
+        "smax v1.4s, v1.4s, v6.4s\n"
+        "smax v2.4s, v2.4s, v6.4s\n"
+        "smax v3.4s, v3.4s, v6.4s\n"
+        "urshr v1.4s, v1.4s, #1\n"
+        "urshr v2.4s, v2.4s, #1\n"
+        "urshr v3.4s, v3.4s, #1\n"
+        "umin v1.4s, v1.4s, v7.4s\n"
+        "umin v2.4s, v2.4s, v7.4s\n"
+        "umin v3.4s, v3.4s, v7.4s\n"
+        "shl v1.4s, v1.4s, #16\n"
+        "shl v2.4s, v2.4s, #8\n"
+        "orr v1.16b, v1.16b, v2.16b\n"
+        "orr v1.16b, v1.16b, v3.16b\n"
+        "movi v0.4s, #255, lsl #24\n"
+        "orr v1.16b, v1.16b, v0.16b\n"
+        "str q1, [%[out]], #16\n"
+        "subs %w[blocks], %w[blocks], #1\n"
+        "b.ne 1b\n"
+        "msr fpsr, %[saved]\n"
+        : [saved] "=&r"(saved), [in] "+r"(in), [out] "+r"(out),
+          [blocks] "+r"(blocks)
+        : [bias] "r"(bias), [mask] "r"(mask)
+        : "v0","v1","v2","v3","v4","v5","v6","v7","cc","memory");
+}
+#endif
+
+static const unsigned char *xr10_lookup(void)
+{
+    if(!xr10_table_ready){
+        for(unsigned i=0;i<1024;++i)xr10_table[i]=(unsigned char)xr10_to_8(i);
+        xr10_table_ready=1;
+    }
+    return xr10_table;
+}
+
 int lk_fb_convert_xr10(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size,
                        lk_u32 src_stride,lk_u32 width,lk_u32 height)
 {
@@ -122,14 +260,135 @@ int lk_fb_convert_xr10(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size
        src_stride<(lk_u64)width*4 || src_size>~(lk_u64)0-src ||
        (lk_u64)src_stride*(height-1)+(lk_u64)width*4>src_size)return -1;
     if(d->base<src+src_size && src<d->base+d->size)return -1;
+    const unsigned char *lut=xr10_lookup();
     for(lk_u32 y=0;y<height;++y){
         const lk_u32 *in=(const lk_u32 *)(lk_uptr)(src+(lk_u64)y*src_stride);
         lk_u32 *out=(lk_u32 *)(lk_uptr)(d->base+(lk_u64)y*d->stride);
         for(lk_u32 x=0;x<width;++x){
             lk_u32 w=in[x];
-            out[x]=0xff000000U|(xr10_to_8((w>>20)&1023U)<<16)|
-                   (xr10_to_8((w>>10)&1023U)<<8)|xr10_to_8(w&1023U);
+            out[x]=0xff000000U|((lk_u32)lut[(w>>20)&1023U]<<16)|
+                   ((lk_u32)lut[(w>>10)&1023U]<<8)|(lk_u32)lut[w&1023U];
         }
     }
     return 1;
+}
+
+/* Whole-panel aspect-fill geometry does not change between frames, and every
+ * destination pixel then maps inside the source. Cache the source index for
+ * each column/row so the hot loop has no per-pixel coordinate math or bounds
+ * test. A letterboxed or oversized viewport falls back to the checked loop. */
+#define XR10_MAP_MAX 4096
+static lk_u32 xr10_xmap[XR10_MAP_MAX];
+static lk_u32 xr10_ymap[XR10_MAP_MAX];
+static int xr10_map_dx,xr10_map_dy,xr10_map_dw,xr10_map_dh,xr10_map_valid;
+static lk_u32 xr10_map_sw,xr10_map_sh,xr10_map_width,xr10_map_height;
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+static struct { lk_u32 first,source,count; } xr10_runs[XR10_MAP_MAX];
+static lk_u32 xr10_run_count;
+#endif
+
+static int
+xr10_build_maps(lk_u32 sw,lk_u32 sh,int dx,int dy,int dw,int dh,
+                lk_u32 width,lk_u32 height)
+{
+    if(width>XR10_MAP_MAX || height>XR10_MAP_MAX)return 0;
+    if(xr10_map_valid && xr10_map_dx==dx && xr10_map_dy==dy &&
+       xr10_map_dw==dw && xr10_map_dh==dh && xr10_map_sw==sw &&
+       xr10_map_sh==sh && xr10_map_width==width && xr10_map_height==height)
+        return 1;
+    xr10_map_valid=0;
+    for(lk_u32 x=0;x<width;++x){
+        long long ix=((long long)x-dx)*sw/dw;
+        if(ix<0 || ix>=(long long)sw)return 0;
+        xr10_xmap[x]=(lk_u32)ix;
+    }
+    for(lk_u32 y=0;y<height;++y){
+        long long iy=((long long)y-dy)*sh/dh;
+        if(iy<0 || iy>=(long long)sh)return 0;
+        xr10_ymap[y]=(lk_u32)iy;
+    }
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+    xr10_run_count=0;
+    for(lk_u32 first=0;first<width;){
+        lk_u32 end=first+1;
+        while(end<width && xr10_xmap[end]==xr10_xmap[end-1]+1)++end;
+        xr10_runs[xr10_run_count].first=first;
+        xr10_runs[xr10_run_count].source=xr10_xmap[first];
+        xr10_runs[xr10_run_count++].count=end-first;
+        first=end;
+    }
+#endif
+    xr10_map_dx=dx;xr10_map_dy=dy;xr10_map_dw=dw;xr10_map_dh=dh;
+    xr10_map_sw=sw;xr10_map_sh=sh;xr10_map_width=width;xr10_map_height=height;
+    xr10_map_valid=1;
+    return 1;
+}
+
+int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size,
+                              lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
+                              int dx,int dy,int dw,int dh)
+{
+    if(!valid(d) || !src || !sw || !sh || sw>16384 || sh>16384 ||
+       (d->format!=LK_PIXEL_XRGB8888 && d->format!=LK_PIXEL_ARGB8888) ||
+       src_stride<(lk_u64)sw*4 || src_size>~(lk_u64)0-src ||
+       (lk_u64)src_stride*(sh-1)+(lk_u64)sw*4>src_size || dw<=0 || dh<=0)return -1;
+    if(d->base<src+src_size && src<d->base+d->size)return -1;
+    long long left=dx<0 ? 0:dx,top=dy<0 ? 0:dy;
+    long long right=(long long)dx+dw,bottom=(long long)dy+dh;
+    if(right>d->width)right=d->width;
+    if(bottom>d->height)bottom=d->height;
+    if(right<=left || bottom<=top)return 0;
+    const unsigned char *lut=xr10_lookup();
+    if(left==0 && top==0 && right==(long long)d->width && bottom==(long long)d->height &&
+       xr10_build_maps(sw,sh,dx,dy,dw,dh,d->width,d->height)){
+        for(lk_u32 y=0;y<d->height;++y){
+            const lk_u32 *in=(const void *)(lk_uptr)(src+(lk_u64)xr10_ymap[y]*src_stride);
+            lk_u32 *out=(void *)(lk_uptr)(d->base+(lk_u64)y*d->stride);
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+            /* Upscale/crop consists mostly of long contiguous spans. Small
+             * spans and irregular downscales keep the original scalar path. */
+            if(xr10_run_count<=d->width/4){
+                for(lk_u32 run=0;run<xr10_run_count;++run){
+                    lk_u32 first=xr10_runs[run].first;
+                    lk_u32 source=xr10_runs[run].source;
+                    lk_u32 count=xr10_runs[run].count;
+                    lk_u32 vector=count&~3U;
+                    if(vector)xr10_vector_span(out+first,in+source,vector/4);
+                    for(lk_u32 i=vector;i<count;++i){
+                        lk_u32 w=in[source+i];
+                        out[first+i]=0xff000000U|((lk_u32)lut[(w>>20)&1023U]<<16)|
+                            ((lk_u32)lut[(w>>10)&1023U]<<8)|(lk_u32)lut[w&1023U];
+                    }
+                }
+                continue;
+            }
+#endif
+            for(lk_u32 x=0;x<d->width;++x){
+                lk_u32 w=in[xr10_xmap[x]];
+                out[x]=0xff000000U|((lk_u32)lut[(w>>20)&1023U]<<16)|
+                       ((lk_u32)lut[(w>>10)&1023U]<<8)|(lk_u32)lut[w&1023U];
+            }
+        }
+        return 1;
+    }
+    long long step=sw/dw,fraction=sw%dw,changed=0;
+    for(long long y=top;y<bottom;++y){
+        long long iy=((long long)y-dy)*sh/dh;
+        if(iy<0 || iy>=sh)continue;
+        const lk_u32 *in=(const void *)(lk_uptr)(src+(lk_u64)iy*src_stride);
+        lk_u32 *out=(void *)(lk_uptr)(d->base+(lk_u64)y*d->stride);
+        long long start=((long long)left-dx)*sw;
+        long long ix=start/dw,error=start%dw;
+        for(long long x=left;x<right;++x){
+            if(ix>=0 && ix<sw){
+                lk_u32 w=in[ix];
+                out[x]=0xff000000U|((lk_u32)lut[(w>>20)&1023U]<<16)|
+                       ((lk_u32)lut[(w>>10)&1023U]<<8)|(lk_u32)lut[w&1023U];
+                changed=1;
+            }
+            ix+=step;error+=fraction;
+            if(error>=dw){++ix;error-=dw;}
+        }
+    }
+    return (int)changed;
 }

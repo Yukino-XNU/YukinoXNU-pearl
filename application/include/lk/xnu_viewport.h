@@ -2,8 +2,8 @@
 #pragma once
 #include <lk/types.h>
 
-/* Shared display/input transform. A negative origin crops the oversized
- * aspect-fill canvas; neither axis is stretched independently. */
+/* Shared display/input transform. A negative origin crops an aspect-fill
+ * canvas; a panel-sized rectangle maps the complete canvas to the panel. */
 struct lk_xnu_viewport {
     int x, y;
     lk_u32 width, height;
@@ -19,6 +19,17 @@ static inline int lk_xnu_viewport_fill(lk_u32 pw, lk_u32 ph, lk_u32 cw,
         v->height=ph;v->width=(lk_u32)(((lk_u64)cw*ph+ch-1)/ch);
     }
     v->x=-(int)(v->width-pw)/2;v->y=-(int)(v->height-ph)/2;
+    return 0;
+}
+
+/* Map the complete UIKit canvas to the complete panel. This keeps edge
+ * controls visible when the emulated iPhone and physical panel ratios differ.
+ * The inverse HID transform uses the same physical rectangle. */
+static inline int lk_xnu_viewport_panel(lk_u32 pw, lk_u32 ph, lk_u32 cw,
+                                       lk_u32 ch, struct lk_xnu_viewport *v)
+{
+    if(lk_xnu_viewport_fill(pw,ph,cw,ch,v))return -1;
+    v->x=0;v->y=0;v->width=pw;v->height=ph;
     return 0;
 }
 

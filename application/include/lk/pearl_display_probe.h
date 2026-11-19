@@ -27,4 +27,19 @@ struct pearl_display_snapshot {
 typedef int (*pearl_display_read32)(void *, lk_u64, lk_u32, lk_u32 *);
 int pearl_display_snapshot_capture(pearl_display_read32, void *,
     struct pearl_display_snapshot *);
+
+/* Short, passive timing observations. Valid masks mean registers were read,
+ * never that a surface is ready or that a new frame completed. */
+#define PEARL_DISPLAY_TIMING_OVLS 4U
+struct pearl_display_timing {
+    lk_u32 prerequisites_valid, stable, pipe_readable[2];
+    lk_u32 dsi_state, dsi_control, dsi_mode, dsi_vfp, dsi_vfp_valid;
+    lk_u32 ovl_state[PEARL_DISPLAY_TIMING_OVLS];
+    lk_u32 ovl_enable[PEARL_DISPLAY_TIMING_OVLS];
+    lk_u32 ovl_roi[PEARL_DISPLAY_TIMING_OVLS], ovl_roi_valid_mask;
+    lk_u32 rdma_state[2], rdma_global[2], rdma_in_line[2], rdma_out_line[2];
+    lk_u32 rdma_line_valid_mask;
+};
+int pearl_display_timing_capture(pearl_display_read32, void *,
+    struct pearl_display_timing *);
 void pearl_display_probe_present(void);

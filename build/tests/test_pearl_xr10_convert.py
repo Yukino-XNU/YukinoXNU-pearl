@@ -40,6 +40,25 @@ int main(void){
  struct lk_framebuffer bgr=d;bgr.format=LK_PIXEL_XBGR8888;
  assert(lk_fb_convert_xr10(&bgr,(uint64_t)(uintptr_t)src,sizeof src,20,4,3)==-1);
  assert(lk_fb_convert_xr10(&d,(uint64_t)(uintptr_t)dst,sizeof dst,24,4,3)==-1);  /* overlap */
+ /* Fused decode+scale: 2x2 source -> 4x4 destination, each pixel doubled. */
+ static uint32_t s2[4],d2[4*4];
+ s2[0]=px(894,384,1023);s2[1]=px(384,894,385);
+ s2[2]=px(0,0,0);s2[3]=px(1023,1023,1023);
+ memset(d2,0xaa,sizeof d2);
+ struct lk_framebuffer d2f={(uint64_t)(uintptr_t)d2,sizeof d2,4,4,16,LK_PIXEL_XRGB8888};
+ assert(lk_fb_convert_xr10_scaled(&d2f,(uint64_t)(uintptr_t)s2,sizeof s2,8,2,2,0,0,4,4)==1);
+ assert(d2[0]==0xffff00ffu && d2[1]==0xffff00ffu);
+ assert(d2[2]==0xff00ff01u && d2[3]==0xff00ff01u);
+ assert(d2[4]==0xffff00ffu && d2[5]==0xffff00ffu);
+ assert(d2[8]==0xff000000u && d2[9]==0xff000000u);
+ assert(d2[10]==0xffffffffu && d2[11]==0xffffffffu);
+ /* Clipped viewport: the destination column past its width stays untouched. */
+ struct lk_framebuffer d3=d2f;d3.width=3;memset(d2,0xaa,sizeof d2);
+ assert(lk_fb_convert_xr10_scaled(&d3,(uint64_t)(uintptr_t)s2,sizeof s2,8,2,2,0,0,6,4)==1);
+ assert(d2[1]!=0xaaaaaaaau && d2[3]==0xaaaaaaaau && d2[7]==0xaaaaaaaau);
+ /* bad metadata */
+ assert(lk_fb_convert_xr10_scaled(&d2f,(uint64_t)(uintptr_t)s2,sizeof s2,4,2,2,0,0,4,4)==-1);
+ assert(lk_fb_convert_xr10_scaled(&d2f,(uint64_t)(uintptr_t)s2,sizeof s2,8,2,2,0,0,0,4)==-1);
  puts("xr10 convert PASS");return 0;
 }
 '''
@@ -63,6 +82,7 @@ class Xr10ConvertTests(unittest.TestCase):
         self.assertIn('#define YUKINO_FB_FORMAT_B3A8            0x62336138', fb)
         self.assertIn('surface->pixelFormat==YUKINO_FB_FORMAT_B3A8 && surface->planeCount==2', body)
         self.assertIn('lk_fb_convert_xr10(&dst,address+start', body)
+        self.assertIn('lk_fb_convert_xr10_scaled(&scaled,address+start', body)
         # Checked before the BGRA path, which skips planar surfaces.
         self.assertLess(body.index('YUKINO_FB_FORMAT_B3A8'), body.index('!surface->planeCount'))
 

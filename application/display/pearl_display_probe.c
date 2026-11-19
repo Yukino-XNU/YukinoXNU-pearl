@@ -101,18 +101,20 @@ static int sample_block(pearl_display_read32 read, void *ctx,
 }
 #undef SAMPLE
 
-int pearl_display_snapshot_capture(pearl_display_read32 read, void *ctx,
-    struct pearl_display_snapshot *s)
+struct prerequisites {
+    lk_u32 power[3], protect_enable[2], protect_ready[2];
+    lk_u32 clocks[2][3], readable[2];
+};
+static int prerequisites_capture(pearl_display_read32 read, void *ctx,
+    struct prerequisites *s)
 {
-    if (!read || !s) return -1;
-    *s = (struct pearl_display_snapshot){0};
+    *s = (struct prerequisites){0};
     for (lk_u32 i=0;i<3;++i)
         if (read(ctx,SPM,power_offsets[i],&s->power[i])) return -1;
     for (lk_u32 i=0;i<2;++i) {
         if (read(ctx,INFRA,0xc10+0x10*i,&s->protect_enable[i]) ||
             read(ctx,INFRA,0xc1c+0x10*i,&s->protect_ready[i])) return -1;
     }
-    s->prerequisites_valid=1;
     for (lk_u32 pipe=0;pipe<2;++pipe) {
         /* DISP0 crosses both protection banks. DISP1 adds its own bits. */
         lk_u32 mask0=0xc0000355U,mask1=0xe50U | (pipe ? 0x300fU : 0);
@@ -123,33 +125,118 @@ int pearl_display_snapshot_capture(pearl_display_read32 read, void *ctx,
         for (lk_u32 j=0;j<3;++j)
             if (read(ctx,config_base(pipe),cg_offsets[j],&s->clocks[pipe][j])) valid=0;
         /* APB_BUS gate is active-low, just like the block gates. */
-        if (valid && !(s->clocks[pipe][1] & 2U)) s->pipe_ready[pipe]=1;
+        if (valid && !(s->clocks[pipe][1] & 2U)) s->readable[pipe]=1;
+    }
+    return 0;
+}
+static int accessible(const struct prerequisites *s,
+    const struct block_description *d)
+{
+    return s->readable[d->pipe] &&
+        !(s->clocks[d->pipe][d->gate] & d->mask) &&
+        !(s->clocks[d->pipe][0] & d->extra_gate0);
+}
+static lk_u32 prerequisites_unchanged(pearl_display_read32 read, void *ctx,
+    const struct prerequisites *s)
+{
+    lk_u32 stable=1;
+    for (lk_u32 i=0;i<3;++i) {
+        lk_u32 after=0;
+        if (read(ctx,SPM,power_offsets[i],&after) || after!=s->power[i]) stable=0;
+    }
+    for (lk_u32 i=0;i<2;++i) {
+        lk_u32 enabled=0,ready=0;
+        if (read(ctx,INFRA,0xc10+0x10*i,&enabled) || enabled!=s->protect_enable[i] ||
+            read(ctx,INFRA,0xc1c+0x10*i,&ready) || ready!=s->protect_ready[i]) stable=0;
+        if (s->readable[i]) for (lk_u32 j=0;j<3;++j) {
+            lk_u32 after=0;
+            if (read(ctx,config_base(i),cg_offsets[j],&after) || after!=s->clocks[i][j]) stable=0;
+        }
+    }
+    return stable;
+}
+
+int pearl_display_snapshot_capture(pearl_display_read32 read, void *ctx,
+    struct pearl_display_snapshot *s)
+{
+    if (!read || !s) return -1;
+    *s = (struct pearl_display_snapshot){0};
+    struct prerequisites p;
+    if (prerequisites_capture(read,ctx,&p)) return -1;
+    s->prerequisites_valid=1;
+    for (lk_u32 i=0;i<3;++i) s->power[i]=p.power[i];
+    for (lk_u32 i=0;i<2;++i) {
+        s->protect_enable[i]=p.protect_enable[i];
+        s->protect_ready[i]=p.protect_ready[i];
+        s->pipe_ready[i]=p.readable[i];
+        for (lk_u32 j=0;j<3;++j) s->clocks[i][j]=p.clocks[i][j];
     }
     for (lk_u32 i=0;i<PEARL_DISPLAY_BLOCKS;++i) {
         const struct block_description *d=&descriptions[i];
         struct pearl_display_block *b=&s->blocks[i];
         b->base=config_base(d->pipe)+d->offset;
         b->kind=d->kind;b->pipe=d->pipe;b->layers=d->layers;
-        if (!s->pipe_ready[d->pipe] ||
-            (s->clocks[d->pipe][d->gate] & d->mask) ||
-            (s->clocks[d->pipe][0] & d->extra_gate0)) continue;
+        if (!accessible(&p,d)) continue;
         b->state=sample_block(read,ctx,b) ? PEARL_DISP_READ_FAILED : PEARL_DISP_COMPLETE;
     }
     /* Detect changed prerequisites; a non-atomic snapshot never proves the
      * displayed buffer, a fresh vblank, DMA ownership or IOMMU translation. */
-    s->stable=1;
-    for (lk_u32 i=0;i<3;++i) {
-        lk_u32 after=0;
-        if (read(ctx,SPM,power_offsets[i],&after) || after!=s->power[i]) s->stable=0;
-    }
-    for (lk_u32 i=0;i<2;++i) {
-        lk_u32 enabled=0,ready=0;
-        if (read(ctx,INFRA,0xc10+0x10*i,&enabled) || enabled!=s->protect_enable[i] ||
-            read(ctx,INFRA,0xc1c+0x10*i,&ready) || ready!=s->protect_ready[i]) s->stable=0;
-        if (s->pipe_ready[i]) for (lk_u32 j=0;j<3;++j) {
-            lk_u32 after=0;
-            if (read(ctx,config_base(i),cg_offsets[j],&after) || after!=s->clocks[i][j]) s->stable=0;
+    s->stable=prerequisites_unchanged(read,ctx,&p);
+    return 0;
+}
+
+int pearl_display_timing_capture(pearl_display_read32 read, void *ctx,
+    struct pearl_display_timing *s)
+{
+    if (!read || !s) return -1;
+    *s=(struct pearl_display_timing){0};
+    struct prerequisites p;
+    if (prerequisites_capture(read,ctx,&p)) return -1;
+    s->prerequisites_valid=1;
+    s->pipe_readable[0]=p.readable[0];s->pipe_readable[1]=p.readable[1];
+    const struct block_description *dsi=&descriptions[7];
+    if (accessible(&p,dsi)) {
+        lk_u64 base=config_base(0)+dsi->offset;
+        s->dsi_state=PEARL_DISP_READ_FAILED;
+        if (!read(ctx,base,0x10,&s->dsi_control) &&
+            !read(ctx,base,0x14,&s->dsi_mode)) {
+            s->dsi_state=PEARL_DISP_COMPLETE;
+            /* EN without core/PHY reset, awake video mode. The raw bit12
+             * state indicates VFP, not a monotonic frame counter. */
+            if ((s->dsi_control & 7U)==2U && s->dsi_control!=0xffffffffU &&
+                (s->dsi_mode & 3U) && !(s->dsi_mode & (1U<<20)) &&
+                s->dsi_mode!=0xffffffffU) {
+                if (read(ctx,base,0x164,&s->dsi_vfp)) s->dsi_state=PEARL_DISP_READ_FAILED;
+                else s->dsi_vfp_valid=1;
+            }
         }
     }
+    const lk_u32 ovls[]={0,2,8,10};
+    for (lk_u32 i=0;i<PEARL_DISPLAY_TIMING_OVLS;++i) {
+        const struct block_description *d=&descriptions[ovls[i]];
+        if (!accessible(&p,d)) continue;
+        lk_u64 base=config_base(d->pipe)+d->offset;
+        s->ovl_state[i]=PEARL_DISP_READ_FAILED;
+        if (read(ctx,base,0xc,&s->ovl_enable[i])) continue;
+        s->ovl_state[i]=PEARL_DISP_COMPLETE;
+        if ((s->ovl_enable[i]&1U) && s->ovl_enable[i]!=0xffffffffU) {
+            if (read(ctx,base,0x244,&s->ovl_roi[i])) s->ovl_state[i]=PEARL_DISP_READ_FAILED;
+            else s->ovl_roi_valid_mask|=1U<<i;
+        }
+    }
+    for (lk_u32 i=0;i<2;++i) {
+        const struct block_description *d=&descriptions[i ? 11:3];
+        if (!accessible(&p,d)) continue;
+        lk_u64 base=config_base(d->pipe)+d->offset;
+        s->rdma_state[i]=PEARL_DISP_READ_FAILED;
+        if (read(ctx,base,0x10,&s->rdma_global[i])) continue;
+        s->rdma_state[i]=PEARL_DISP_COMPLETE;
+        if ((s->rdma_global[i]&0x11U)==1U && s->rdma_global[i]!=0xffffffffU) {
+            if (read(ctx,base,0x124,&s->rdma_in_line[i]) ||
+                read(ctx,base,0x12c,&s->rdma_out_line[i])) s->rdma_state[i]=PEARL_DISP_READ_FAILED;
+            else s->rdma_line_valid_mask|=1U<<i;
+        }
+    }
+    s->stable=prerequisites_unchanged(read,ctx,&p);
     return 0;
 }

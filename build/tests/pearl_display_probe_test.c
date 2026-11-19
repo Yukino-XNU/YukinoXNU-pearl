@@ -9,6 +9,7 @@ struct fixture {
     lk_u64 fail_base;
     lk_u32 fail_offset, unstable, power_reads;
     unsigned reads, controller_reads, config_reads[2], visited[PEARL_DISPLAY_BLOCKS];
+    lk_u32 timing, dsi_control, dsi_mode, ovl_enable, rdma_global;
 };
 static int read32(void *ctx,lk_u64 base,lk_u32 offset,lk_u32 *v)
 {
@@ -33,11 +34,31 @@ static int read32(void *ctx,lk_u64 base,lk_u32 offset,lk_u32 *v)
     ++f->controller_reads;
     /* A disabled clock/domain must never reach this callback. */
     assert(f->power[pipe]==0xc000000d && f->power[2]==0xc000000d);
+    if(f->timing) {
+        if(base==0x14017000) {
+            if(offset==0x10)*v=f->dsi_control;
+            else if(offset==0x14)*v=f->dsi_mode;
+            else {assert(offset==0x164);*v=1U<<12;}
+        } else if(base==config+0x6000) {
+            if(offset==0x10)*v=f->rdma_global;
+            else {assert(offset==0x124 || offset==0x12c);*v=(lk_u32)(base^offset);}
+        } else {
+            assert(base==config+0x2000 || base==config+0x4000);
+            if(offset==0xc)*v=f->ovl_enable;
+            else {assert(offset==0x244);*v=(lk_u32)(base^offset);}
+        }
+        return 0;
+    }
     *v=(lk_u32)(base^offset);return 0;
 }
 static struct fixture active(void)
 {
     struct fixture f={0};for(unsigned i=0;i<3;++i)f.power[i]=0xc000000d;return f;
+}
+static struct fixture timing_active(void)
+{
+    struct fixture f=active();f.timing=1;f.dsi_control=2;f.dsi_mode=1;
+    f.ovl_enable=1;f.rdma_global=1;return f;
 }
 int main(void)
 {
@@ -99,5 +120,44 @@ int main(void)
     assert(s.blocks[0].state==PEARL_DISP_READ_FAILED && s.blocks[0].count==1);
     assert(s.blocks[1].state==PEARL_DISP_COMPLETE);
     f=active();f.unstable=1;assert(!pearl_display_snapshot_capture(read32,&f,&s));assert(!s.stable);
+    struct pearl_display_timing t;
+    assert(pearl_display_timing_capture(NULL,NULL,&t)==-1);
+    assert(pearl_display_timing_capture(read32,NULL,NULL)==-1);
+    f=timing_active();assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(t.prerequisites_valid && t.stable && t.pipe_readable[0] && t.pipe_readable[1]);
+    assert(t.dsi_vfp_valid && t.dsi_vfp==(1U<<12) && t.ovl_roi_valid_mask==15 && t.rdma_line_valid_mask==3);
+    assert(f.controller_reads==17 && f.reads<64);
+    for(unsigned n=0;n<sizeof(changed)/sizeof(changed[0]);++n){
+        f=timing_active();f.power[2]^=1U<<changed[n];
+        assert(!pearl_display_timing_capture(read32,&f,&t));
+        assert(!t.pipe_readable[0] && !t.pipe_readable[1] && !f.controller_reads);
+    }
+    f=timing_active();f.cg[0][1]=f.cg[1][1]=2;
+    assert(!pearl_display_timing_capture(read32,&f,&t) && !f.controller_reads);
+    f=timing_active();f.cg[0][0]=1U<<29;
+    assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(t.dsi_state==PEARL_DISP_SKIPPED && !t.dsi_vfp_valid);
+    f=timing_active();f.cg[0][1]=1U<<12;
+    assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(t.ovl_state[1]==PEARL_DISP_SKIPPED && t.ovl_roi_valid_mask==13);
+    f=timing_active();f.rdma_global=0;f.ovl_enable=0;
+    assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(!t.rdma_line_valid_mask && !t.ovl_roi_valid_mask && f.controller_reads==9);
+    f=timing_active();f.rdma_global=0x11;f.dsi_control=6;
+    assert(!pearl_display_timing_capture(read32,&f,&t) && !t.rdma_line_valid_mask && !t.dsi_vfp_valid);
+    f=timing_active();f.dsi_mode=0;
+    assert(!pearl_display_timing_capture(read32,&f,&t) && !t.dsi_vfp_valid);
+    f=timing_active();f.fail_base=0x14017000;f.fail_offset=0x164;
+    assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(t.dsi_state==PEARL_DISP_READ_FAILED && !t.dsi_vfp_valid);
+    f=timing_active();f.fail_base=0x14006000;f.fail_offset=0x12c;
+    assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(t.rdma_state[0]==PEARL_DISP_READ_FAILED && t.rdma_line_valid_mask==2);
+    f=timing_active();f.fail_base=0x14004000;f.fail_offset=0x244;
+    assert(!pearl_display_timing_capture(read32,&f,&t));
+    assert(t.ovl_state[1]==PEARL_DISP_READ_FAILED && t.ovl_roi_valid_mask==13);
+    f=timing_active();f.unstable=1;
+    assert(!pearl_display_timing_capture(read32,&f,&t) && !t.stable);
     puts("Display D0: bounds, clock/domain/protection exclusions, partial failures and changed prerequisites PASS");
+    puts("Display T1: passive timing, inactive/reset exclusions, valid masks and bounded read count PASS");
 }
