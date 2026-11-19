@@ -643,3 +643,14 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
 bsd/skywalk/packet/pbufpool.c			optional skywalk
 bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
 bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
+
+# Pinned APFS reader and preallocated store, plus writable RAM namespace.
+bsd/miscfs/apfs/apfs_deflate.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_zbitmap.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_lib.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_write.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_store.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_vfsops.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_vnops.c		optional yukino_apfs
+bsd/miscfs/apfs/apfs_pearl_store.c		optional yukino_apfs
+bsd/miscfs/ramfs/ramfs.c			optional yukino_ramfs

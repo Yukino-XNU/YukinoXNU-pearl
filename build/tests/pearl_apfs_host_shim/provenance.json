@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/oosexgang/hakios-xnu-kernel",
+  "revision": "63fc2b4633bac3af8e57dadab9f5a8d4cb940438",
+  "path": "tools/apfs/host-shim",
+  "sha256": {
+    "x86/decompress_impl.h": "92b7c48eef085849fb2cc05a266330fedb71a7ccf43c01f6c0e5f08a40df98c8",
+    "x86/adler32_impl.h": "92b7c48eef085849fb2cc05a266330fedb71a7ccf43c01f6c0e5f08a40df98c8"
+  }
+}

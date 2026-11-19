@@ -1,0 +1,50 @@
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1228,16 +1228,22 @@
+ 	OSMemoryBarrier();
+ 
+ 	KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_START);
++	printf("PearlRoot: vfs enter dev=0x%x\n", (unsigned)rootdev);
+ 	if (mountroot != NULL) {
+ 		/*
+ 		 * used for netboot which follows a different set of rules
+ 		 */
++		printf("PearlRoot: selected mountroot begin\n");
+ 		error = (*mountroot)();
++		printf("PearlRoot: selected mountroot end error=%d\n", error);
+ 
+ 		KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error, 0);
+ 		return error;
+ 	}
+-	if ((error = bdevvp(rootdev, &rootvp))) {
++	printf("PearlRoot: bdevvp begin\n");
++	error = bdevvp(rootdev, &rootvp);
++	printf("PearlRoot: bdevvp end error=%d\n", error);
++	if (error) {
+ 		printf("vfs_mountroot: can't setup bdevvp\n");
+ 
+ 		KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error, 1);
+@@ -1255,7 +1261,9 @@
+ 			continue;
+ 		}
+ 
++		printf("PearlRoot: root allocation begin fs=%s\n", vfsp->vfc_name);
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
++		printf("PearlRoot: root allocation end fs=%s allocated=%d\n", vfsp->vfc_name, mp != NULL);
+ 		mp->mnt_devvp = rootvp;
+ #if defined(YUKINO_EXPERIMENTAL_CLANG)
+ 		/* A writable prepared HFS root is explicit. The block adapter has
+@@ -1265,11 +1273,13 @@
+ 			mp->mnt_flag &= ~MNT_RDONLY;
+ #endif
+ 
++		printf("PearlRoot: filesystem mount begin fs=%s\n", vfsp->vfc_name);
+ 		if (vfsp->vfc_mountroot) {
+ 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
+ 		} else {
+ 			error = VFS_MOUNT(mp, rootvp, 0, ctx);
+ 		}
++		printf("PearlRoot: filesystem mount end fs=%s error=%d\n", vfsp->vfc_name, error);
+ 
+ 		if (!error) {
+ 			if (bdevvp_rootvp != rootvp) {

@@ -1,0 +1,33 @@
+{
+  "revision": "63fc2b4633bac3af8e57dadab9f5a8d4cb940438",
+  "files": [
+    {
+      "path": "LICENSE",
+      "git_blob": "8814a9d5691a1ad09170f6b05d89f71233ced9c4",
+      "bytes": 2105,
+      "sha256": "15c02b5b5f49938db79fbc85ff1905ece5d3da7a2c32db5de5b9897eb4fa5f4a",
+      "status": "cached"
+    },
+    {
+      "path": "NOTICE",
+      "git_blob": "14b67730bfda5de43dc7454d16e81091cf70a991",
+      "bytes": 3834,
+      "sha256": "eef6b873a6ae405a35cbbffbf1df0b97a28c8c604f3445106555f70c20a64ffb",
+      "status": "cached"
+    },
+    {
+      "path": "tools/apfs/apfs.py",
+      "git_blob": "8feb090bd6ef1c0ddd81a89b4f2c872eef6402f5",
+      "bytes": 43900,
+      "sha256": "a051520d0c1f4f9d783c484be3beaeb536a1b4364fd8ed2e6a9b5c2d98592588",
+      "status": "fetched"
+    },
+    {
+      "path": "tools/apfs/mkapfs.py",
+      "git_blob": "2628f4aa011d557f59a7c41c761e2ca721366c23",
+      "bytes": 44169,
+      "sha256": "b8afe3d1bb17466e4654dca4b8a5c9ec13a21f70dd6f01512b810da39c1ffc33",
+      "status": "fetched"
+    }
+  ]
+}

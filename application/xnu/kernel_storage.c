@@ -376,6 +376,8 @@ static int initialize_ufs(DTEntry node,const char *compatible,const uint64_t reg
     memcpy(&read_only,value,4);if(read_only>1)return EINVAL;
     int writable=0;char wanted[64]={0};
     PE_parse_boot_argn("yukino-root-rw",&writable,sizeof(writable));
+    /* APFS System remains read-only; this arms its bounded archive store. */
+    if(!writable)PE_parse_boot_argn("yukino-store-rw",&writable,sizeof(writable));
     if(writable==1){
         PE_parse_boot_argn("yukino-root-partition",wanted,sizeof(wanted));
         if(read_only || !wanted[0] || SecureDTGetProperty(node,"root-partition",&value,&size)!=kSuccess ||
