@@ -52,7 +52,12 @@ static int prepare_memory_limit(void){
 extern int pearl_check_sensors(void);
 int main(void){
  int fd=open("/dev/console",O_WRONLY);if(fd>=0)console=fd;
- alarm(240);say("Pearl Vulkan functional test start pid=%d",getpid());
+#ifdef PEARL_RESTORE_SYSTEM_APPS
+ alarm(600); /* Verified original bundles total about 511 MB. */
+#else
+ alarm(240);
+#endif
+ say("Pearl Vulkan functional test start pid=%d",getpid());
  if(prepare_memory_limit())return 125;
  if(pearl_check_sensors())say("Pearl sensor queue check incomplete; see per-service results");
  extern int pearl_install_app(void);
@@ -64,7 +69,15 @@ int main(void){
   sleep(1);
  }
  if(pearl_install_app()){say("Pearl GPU app installation/registration failed");return 126;}
+#ifdef PEARL_RESTORE_SYSTEM_APPS
+ extern int pearl_restore_system_apps(void);
+ int systemAppsResult=pearl_restore_system_apps();
+ if(systemAppsResult)say("Pearl original system-app registration incomplete; see per-app verification results");
+#endif
  if(!metalReady){say("Pearl Vulkan functional test result=124 (GPU service unavailable)");return 124;}
+#ifdef PEARL_RESTORE_SYSTEM_APPS
+ if(systemAppsResult)return 128;
+#endif
  say("Pearl GPU app ready: open Pearl GPU test from the desktop");if(fd>=0)close(fd);return 0;
 }
 '''
@@ -85,9 +98,10 @@ def augment_launchd_cache(original, job):
 
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--sdk',type=Path,required=True);ap.add_argument('--compiler',type=Path,default=Path('/usr/bin/clang-23'));ap.add_argument('--bundle',action='store_true',help='emit compressed opt-in XNU VFS installation assets');ap.add_argument('--launchd-cache',type=Path,help='merge finite test into a captured Version7 cache with immutable backup');ap.add_argument('--previous-test',type=Path,help='include exact previous test for backed-up atomic upgrade');ap.add_argument('--previous-registrar',type=Path,help='include exact prior registrar for versioned upgrade');ap.add_argument('--previous-app',type=Path,help='include exact prior GUI for safe atomic replacement');ap.add_argument('--metal-bundle',type=Path,help='install verified Metal bundle and run finite selftest;publication stays disabled');ap.add_argument('--metal-diagnostic',action='store_true',help='diagnose the already installed exact bundle with stderr routed to console');args=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__);ap.add_argument('--sdk',type=Path,required=True);ap.add_argument('--compiler',type=Path,default=Path('/usr/bin/clang-23'));ap.add_argument('--bundle',action='store_true',help='emit compressed opt-in XNU VFS installation assets');ap.add_argument('--launchd-cache',type=Path,help='merge finite test into a captured Version7 cache with immutable backup');ap.add_argument('--previous-test',type=Path,help='include exact previous test for backed-up atomic upgrade');ap.add_argument('--previous-registrar',type=Path,help='include exact prior registrar for versioned upgrade');ap.add_argument('--previous-app',type=Path,help='include exact prior GUI for safe atomic replacement');ap.add_argument('--metal-bundle',type=Path,help='install verified Metal bundle and run finite selftest;publication stays disabled');ap.add_argument('--metal-diagnostic',action='store_true',help='diagnose the already installed exact bundle with stderr routed to console');ap.add_argument('--restore-system-apps',action='store_true',help='register verified original 20H392 staged apps through the existing root job');args=ap.parse_args()
     if args.metal_bundle and not args.bundle:ap.error('--metal-bundle requires --bundle')
     if args.metal_diagnostic and not args.metal_bundle:ap.error('--metal-diagnostic requires --metal-bundle')
+    if args.restore_system_apps and args.metal_diagnostic:ap.error('--restore-system-apps uses the normal registrar, not --metal-diagnostic')
     if args.previous_test and not (args.bundle and args.launchd_cache):ap.error('--previous-test requires --bundle and --launchd-cache')
     if args.previous_registrar and not args.previous_test:ap.error('--previous-registrar requires --previous-test')
     work=ROOT/'out/pearl';ref=work/'malimetal-source/usertest';src=work/'gpu-usertest-src';out=work/'gpu-userspace';out.mkdir(exist_ok=True)
@@ -170,11 +184,19 @@ def main():
         assets.append('#define PEARL_METAL_HAS_BUNDLE 1')
     else:assets.append('#define PEARL_METAL_HAS_BUNDLE 0')
     (src/'pearl-app-assets.h').write_text('\n'.join(assets)+'\n')
+    system_apps_record=None
+    if args.restore_system_apps:
+        spec=importlib.util.spec_from_file_location('pearl_system_apps',ROOT/'build/pearl-system-apps/prepare.py')
+        system_apps=importlib.util.module_from_spec(spec);spec.loader.exec_module(system_apps)
+        system_apps_output=work/'system-apps-restore/linked'
+        system_apps_record=system_apps.prepare(work/'userland-audit/staged-app-inventory.json',system_apps_output,sdk,compile_tool=False)
     if args.metal_diagnostic:
         entry=record['plugin']['NativeMaliMetal'];expected=bytes.fromhex(entry['sha256'])
         (src/'pearl-metal-expected.h').write_text('#define PEARL_METAL_EXPECTED_BYTES '+str(entry['bytes'])+'\nstatic const unsigned char pearl_metal_expected_sha256[]={'+','.join(map(str,expected))+'};\n')
         root_sources=[str(ROOT/'build/pearl-metal/diagnose.c')]
     else:root_sources=['-fobjc-arc',str(src/'pearl-main.c'),str(ROOT/'build/pearl-gpu-app/install.m'),str(ROOT/'build/pearl-sensors/check.m'),str(ROOT/'build/pearl-sensors/audit-eventsystem.m')]
+    if args.restore_system_apps:
+        root_sources+=['-DPEARL_RESTORE_SYSTEM_APPS=1','-I'+str(system_apps_output),str(ROOT/'build/pearl-system-apps/register.m')]
     subprocess.run(common+include+root_sources+['-framework','IOKit','-framework','Foundation','-framework','MobileCoreServices','-framework','CoreMotion','-o',str(out/'gpu-test')],check=True)
     registrar_entitlements={'platform-application':True,'com.apple.private.mobileinstall.allowedSPI':['InstallForLaunchServices'],'com.apple.private.coreservices.can-register-install-results':True,'com.apple.private.coreservices.can-send-install-notifications':True,'com.apple.private.coreservices.canmapbundleidtouuid':True,'com.apple.private.coreservices.canmaplsdatabase':True,'com.apple.private.coreservices.lsaw':True}
     registrar_entitlements['com.apple.hid.system.user-access-service']=True
@@ -191,6 +213,8 @@ def main():
     manifest['compute_host_read_dependency']='compute shader writes -> host reads before fence, both normal and imported buffers'
     manifest['GUI_atomic_upgrade_previous_sha256']=hashlib.sha256(args.previous_app.read_bytes()).hexdigest() if args.previous_app else None
     manifest['graphics_modes']={'independent_2D':True,'independent_3D':True,'pyramid_duration_seconds':20,'pyramid_image':[1080,820],'physical_panel_area_fraction':1/3,'depth_format':'D32_SFLOAT','CPU_reference_validation':True,'target_pacing_hz':30,'stage_wall_timing':True,'hardware_verified':False}
+    if system_apps_record is not None:
+        manifest['system_apps_restore']={'firmware_version':system_apps_record['firmware_version'],'firmware_build':system_apps_record['firmware_build'],'apps':len(system_apps_record['apps']),'plugins':sum(len(a['plugins']) for a in system_apps_record['apps']),'header_sha256':system_apps_record['header_sha256'],'native_registration_only':True,'original_packages_modified':False,'user_data_moved':False,'existing_launchd_job_reused':True,'hardware_verified':False}
     if args.metal_bundle:manifest['metal_bundle']={'build':record,'finite_selftest_after_MaliService':True,'accelerator_publication':False,'registrar_archive_section':'__DATA,__pearl_install'}
     if args.bundle:
         job={'Label':'org.pearl.gpu-test','ProgramArguments':['/usr/libexec/gpu-test'],'RunAtLoad':True,'LaunchOnlyOnce':True,'UserName':'root','ProcessType':'Background','StandardOutPath':'/dev/console','StandardErrorPath':'/dev/console'}
@@ -230,7 +254,7 @@ def main():
         source.append('static const struct pearl_gpu_asset assets[] = {'+','.join(descriptors)+'};')
         source.append('unsigned pearl_gpu_bundle(const struct pearl_gpu_asset **out){*out=assets;return %d;}'%len(entries))
         (out/'pearl_gpu_bundle.c').write_text('\n'.join(source)+'\n')
-        manifest['vfs_bundle']=receipt;manifest['metal_diagnostic_existing_bundle']=args.metal_diagnostic;manifest['opt_in_bootarg']='mali-test=1';manifest['finite_timeout_seconds']=240
+        manifest['vfs_bundle']=receipt;manifest['metal_diagnostic_existing_bundle']=args.metal_diagnostic;manifest['opt_in_bootarg']='mali-test=1';manifest['finite_timeout_seconds']=600 if args.restore_system_apps else 240
         manifest['test_only_memory_limit_MiB']=512;manifest['fatal_memory_limit']=True;manifest['memory_limit_readback_required']=True
     with zipfile.ZipFile(out/'PearlGPUTest.ipa','w',zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(app.iterdir()):archive.write(path,'Payload/PearlGPUTest.app/'+path.name)

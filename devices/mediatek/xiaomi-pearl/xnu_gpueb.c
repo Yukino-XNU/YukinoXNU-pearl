@@ -2,9 +2,8 @@
 /* MT6895 GPUEB one-shot power/ID probe.
  * Adapted from mt6895-mainline 904c3ce, gpueb_power.c/gpufreq_ipi.h,
  * the downstream gpueb_ipi.c/mtk-mbox.c transport, and Panthor GPU_ID.
- * Only INIT(0) and POWER_CONTROL(6) are sent. No MT6993 magic/ACTIVE
- * messages, direct MTCMOS writes, OPP changes or CSF jobs are used. Level 3
- * adds a polled G610 soft reset and L2 cycle, with no external DMA memory.
+ * Normal bring-up sends INIT(0) and POWER_CONTROL(6). The gmax=1 diagnostic
+ * also uses the shipping firmware's GPUPPM APIBOOST floor for a short trial.
  */
 #include <libkern/libkern.h>
 #include <kern/clock.h>
@@ -12,8 +11,10 @@
 #include <kern/sched_prim.h>
 #include <mach/mach_time.h>
 #include <pexpert/device_tree.h>
+#include <pexpert/pexpert.h>
 #include <stddef.h>
 #include <lk/pearl_csf.h>
+#include <lk/pearl_clock.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 void pearl_gpueb_probe(unsigned);
@@ -32,12 +33,28 @@ void pearl_gpueb_probe(unsigned);
 #define SHARED_BYTES 16384U
 #define FREQ_BYTES 4096U
 #define STATUS_BYTES 1024U
+#define CMD_GET_FREQ_BY_IDX 1U
+#define CMD_SET_LIMIT 5U
+#define CMD_GET_LIMIT_TABLE 12U
+#define TARGET_GPU 1U
+#define TARGET_STACK 2U
+#define LIMIT_THERMAL_AP 2U
+#define LIMIT_THERMAL_EB 3U
+#define LIMIT_APIBOOST 9U
+#define OPP_KEEP (-3)
+#define OPP_RESET (-2)
+#define TOP_KHZ 950000U
+#define TRIAL_MS 90000U
 
 struct eb_message {
     uint32_t command, target;
     union {
         int32_t result;
         uint32_t power;
+        struct {
+            uint32_t limiter;
+            int32_t ceiling, floor;
+        } limit;
         struct {
             uint64_t status_base, debug_base;
             uint32_t status_size, debug_size;
@@ -51,8 +68,11 @@ _Static_assert(offsetof(struct eb_message, u.memory.status_size) == 24,
 
 struct eb_probe {
     vm_offset_t spm, rpc, eb, ctrl, shared;
-    uint64_t shared_pa;
-    int uncertain, firmware_profile;
+    uint64_t shared_pa, stock_pa;
+    int uncertain, firmware_profile, max_trial;
+    vm_offset_t clock_pll, clock_dvfsrc, clock_top;
+    uint64_t clock_next;
+    unsigned clock_trace, clock_samples, clock_busy;
 };
 
 static uint32_t rd(vm_offset_t base, unsigned offset)
@@ -163,7 +183,7 @@ static int handoff(struct eb_probe *p)
     DTEntry node, ram;
     const void *value;
     unsigned length;
-    uint64_t h[6], owner[2];
+    uint64_t h[6], owner[2], stock[2];
     static const char kind[] = "xiaomi,pearl-gpueb";
     if (SecureDTLookupEntry(NULL, "/yukino-gpu", &node) != kSuccess ||
         SecureDTGetProperty(node, "compatible", &value, &length) != kSuccess ||
@@ -176,6 +196,12 @@ static int handoff(struct eb_probe *p)
         !owner[1] || owner[0] > UINT64_MAX - owner[1] ||
         h[1] < owner[0] || h[1] + SHARED_BYTES > owner[0] + owner[1]) return 0;
 
+    if (p->max_trial && property(node, "stock-gpufreq", stock, sizeof(stock)) &&
+        stock[1] == 0x200000 && !(stock[0] & (SHARED_BYTES - 1)) &&
+        stock[0] >= 0x40000000ULL && stock[0] <= 0x100000000ULL - stock[1] &&
+        (stock[0] + stock[1] <= owner[0] || owner[0] + owner[1] <= stock[0])) {
+        p->stock_pa = stock[0];
+    }
     /* LK's materialized Image, including this isolated BSS page, is reserved
      * before XNU extents are chosen. Independently reject any usable alias. */
     if (SecureDTLookupEntry(NULL, "/yukino-memory", &ram) != kSuccess ||
@@ -186,6 +212,8 @@ static int handoff(struct eb_probe *p)
         memcpy(pair, (const unsigned char *)value + at, sizeof(pair));
         if (!pair[1] || pair[0] > UINT64_MAX - pair[1] ||
             (h[1] < pair[0] + pair[1] && pair[0] < h[1] + SHARED_BYTES)) return 0;
+        if (p->stock_pa && p->stock_pa < pair[0] + pair[1] && pair[0] < p->stock_pa + stock[1])
+            p->stock_pa = 0;
     }
     p->shared_pa = h[1];
     return 1;
@@ -222,14 +250,14 @@ static int exchange(struct eb_probe *p, struct eb_message *request, int32_t *res
     struct eb_message reply;
     uint32_t words[8];
     uint64_t end;
-    if (p->uncertain || !eb_powered(p) || !idle(p)) {
+    if (__atomic_load_n(&p->uncertain, __ATOMIC_ACQUIRE) || !eb_powered(p) || !idle(p)) {
         printf("YukinoXNU: GPU G1 command=%u unavailable/busy; no transmit\n", request->command);
         return 0;
     }
     memcpy(words, request, sizeof(words));
     for (unsigned i = 0; i < 8; ++i) wr(p->eb, TX_OFFSET + i * 4, words[i]);
     clock_interval_to_deadline(10000, NSEC_PER_MSEC, &end);
-    p->uncertain = 1;
+    __atomic_store_n(&p->uncertain, 1, __ATOMIC_RELEASE);
     wr(p->ctrl, 4, CHANNEL);
     printf("YukinoXNU: GPU G1 TX command=%u target=%u\n", request->command, request->target);
     dump_words(p, "mailbox-tx", TX_OFFSET, 8);
@@ -255,7 +283,7 @@ static int exchange(struct eb_probe *p, struct eb_message *request, int32_t *res
                 pause_ms(p);
             }
             if (!idle(p)) break;
-            p->uncertain = 0;
+            __atomic_store_n(&p->uncertain, 0, __ATOMIC_RELEASE);
             *result = reply.u.result;
             return 1;
         }
@@ -360,7 +388,43 @@ static int core_probe(struct eb_probe *p, vm_offset_t gpu, unsigned level)
     return ready && off;
 }
 
-static int csf_powered(void *cookie) { return gpu_powered(cookie); }
+/* This observes configured PLLs and the DDR controller's raw OPP state.
+ * No frequency-meter setup, IPI, regulator or clock write is issued. */
+static void observe_clocks(struct eb_probe *p)
+{
+    if(!p->clock_trace || __atomic_exchange_n(&p->clock_busy,1,__ATOMIC_ACQUIRE))return;
+    if(p->clock_samples>=256 || __atomic_load_n(&p->uncertain, __ATOMIC_ACQUIRE) ||
+        !gpu_powered(p) || mach_absolute_time()<p->clock_next)goto done;
+    clock_interval_to_deadline(2000,NSEC_PER_MSEC,&p->clock_next);
+    ++p->clock_samples;
+    if(!p->clock_pll)p->clock_pll=ml_io_map(PEARL_CLOCK_PLL_BASE,PEARL_CLOCK_PLL_BYTES);
+    if(!p->clock_dvfsrc)p->clock_dvfsrc=ml_io_map(PEARL_CLOCK_DVFSRC_BASE,PEARL_CLOCK_DVFSRC_BYTES);
+    if(!p->clock_pll || !p->clock_dvfsrc || !gpu_powered(p))goto done;
+    barrier();
+    uint32_t gpu_con0=rd(p->clock_pll,PEARL_CLOCK_GPU_CON0);
+    uint32_t gpu_con1=rd(p->clock_pll,PEARL_CLOCK_GPU_CON1);
+    if(!gpu_powered(p))goto done;
+    uint32_t stack_con0=rd(p->clock_pll,PEARL_CLOCK_STACK_CON0);
+    uint32_t stack_con1=rd(p->clock_pll,PEARL_CLOCK_STACK_CON1);
+    uint32_t dram=rd(p->clock_dvfsrc,PEARL_CLOCK_DVFSRC_CURRENT);
+    uint32_t mux4=p->clock_top ? rd(p->clock_top,0x50):UINT32_MAX;
+    uint32_t mux5=p->clock_top ? rd(p->clock_top,0x60):UINT32_MAX;
+    barrier();
+    if(!gpu_powered(p))goto done;
+    printf("PearlFreq: sample=%u pll-khz=%u/%u con0=%08x/%08x con1=%08x/%08x mux=%08x/%08x dvfsrc=%08x\n",
+        p->clock_samples,pearl_clock_pll_khz(gpu_con1),pearl_clock_pll_khz(stack_con1),
+        gpu_con0,stack_con0,gpu_con1,stack_con1,mux4,mux5,dram);
+done:
+    __atomic_store_n(&p->clock_busy,0,__ATOMIC_RELEASE);
+}
+static int csf_powered(void *cookie)
+{
+    struct eb_probe *p=cookie;
+    if(!gpu_powered(p))return 0;
+    if(!p->clock_trace)return 1;
+    observe_clocks(p);
+    return gpu_powered(p);
+}
 static void csf_pause(void *cookie) { pause_ms(cookie); }
 
 static int power_command(struct eb_probe *p, unsigned on, int32_t *result)
@@ -369,6 +433,113 @@ static int power_command(struct eb_probe *p, unsigned on, int32_t *result)
     msg.command = 6;
     msg.u.power = on;
     return exchange(p, &msg, result);
+}
+
+/* Match the vendor GPUPPM debug ABI, including the two enable fields. */
+struct limit_entry {
+    uint32_t id;
+    char name[20];
+    uint32_t priority;
+    int32_t ceiling;
+    uint32_t ceiling_enabled;
+    int32_t floor;
+    uint32_t floor_enabled;
+};
+_Static_assert(sizeof(struct limit_entry) == 44, "MT6895 GPUPPM limit ABI");
+_Static_assert(STATUS_BYTES + (LIMIT_APIBOOST + 1) * sizeof(struct limit_entry) <= FREQ_BYTES,
+    "GPUPPM limiter entries fit the debug buffer");
+
+static int max_freq_confirmed(struct eb_probe *p, unsigned target)
+{
+    struct eb_message request = {.command = CMD_GET_FREQ_BY_IDX, .target = target};
+    int32_t result;
+    return exchange(p, &request, &result) && result == TOP_KHZ;
+}
+
+static struct limit_entry load_limit_entry(struct eb_probe *p, unsigned index)
+{
+    uint32_t words[sizeof(struct limit_entry) / sizeof(uint32_t)];
+    unsigned offset = STATUS_BYTES + index * sizeof(struct limit_entry);
+    for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); ++i)
+        words[i] = rd(p->shared, offset + i * sizeof(words[0]));
+    struct limit_entry entry;
+    memcpy(&entry, words, sizeof(entry));
+    return entry;
+}
+
+static int read_boost_floor(struct eb_probe *p, int *floor, int preflight)
+{
+    struct eb_message request = {.command = CMD_GET_LIMIT_TABLE, .target = TARGET_STACK};
+    int32_t result;
+    if (!exchange(p, &request, &result) || result != 0) return 0;
+    struct limit_entry boost = load_limit_entry(p, LIMIT_APIBOOST);
+    if (boost.id != LIMIT_APIBOOST || memcmp(boost.name, "APIBOOST", sizeof("APIBOOST")) ||
+        boost.priority != 4 || boost.floor_enabled != 1 || boost.floor < -1 || boost.floor > 41)
+        return 0;
+    if (preflight) {
+        struct limit_entry ap = load_limit_entry(p, LIMIT_THERMAL_AP);
+        struct limit_entry eb = load_limit_entry(p, LIMIT_THERMAL_EB);
+        if (ap.id != LIMIT_THERMAL_AP || eb.id != LIMIT_THERMAL_EB || ap.priority <= boost.priority ||
+            eb.priority <= boost.priority || ap.ceiling_enabled != 1 || eb.ceiling_enabled != 1 ||
+            ap.ceiling < -1 || ap.ceiling > 0 || eb.ceiling < -1 || eb.ceiling > 0)
+            return 0;
+    }
+    *floor = boost.floor;
+    return 1;
+}
+
+static int set_boost_floor(struct eb_probe *p, int floor)
+{
+    struct eb_message request = {
+        .command = CMD_SET_LIMIT, .target = TARGET_STACK,
+        .u.limit = {LIMIT_APIBOOST, OPP_KEEP, floor},
+    };
+    int32_t result;
+    return exchange(p, &request, &result) && result == 0;
+}
+
+static void trial_wait(struct eb_probe *p, unsigned ms)
+{
+    uint64_t deadline;
+    clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+    (void)assert_wait_deadline((event_t)p, THREAD_UNINT, deadline);
+    thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void max_frequency_trial(struct eb_probe *p)
+{
+    int prior, current;
+    if (!gpu_powered(p) || !max_freq_confirmed(p, TARGET_GPU) ||
+        !max_freq_confirmed(p, TARGET_STACK) || !read_boost_floor(p, &prior, 1)) {
+        printf("PearlGMax: preflight unavailable; floor unchanged\n");
+        return;
+    }
+    if (prior == 0) {
+        printf("PearlGMax: boost floor already at top OPP; floor unchanged\n");
+        return;
+    }
+    if (set_boost_floor(p, 0) && read_boost_floor(p, &current, 0) && current == 0) {
+        printf("PearlGMax: top OPP floor confirmed; thermal limits retained; window-ms=%u\n", TRIAL_MS);
+        trial_wait(p, TRIAL_MS);
+    } else {
+        printf("PearlGMax: top OPP floor unconfirmed; ending trial\n");
+    }
+    if (set_boost_floor(p, prior < 0 ? OPP_RESET : prior) &&
+        read_boost_floor(p, &current, 0) && current == prior) {
+        printf("PearlGMax: original boost floor restored=%d\n", prior);
+    } else {
+        printf("PearlGMax: restore unconfirmed; inspect transport and reboot to end trial\n");
+    }
+}
+
+static vm_offset_t map_pristine_shared(uint64_t physical, unsigned bytes)
+{
+    vm_offset_t page = ml_io_map((vm_offset_t)physical, SHARED_BYTES);
+    if (!page) return 0;
+    for (unsigned off = 0; off < bytes; off += 4) {
+        if (rd(page, off)) return 0;
+    }
+    return page;
 }
 
 void pearl_gpueb_probe(unsigned level)
@@ -381,11 +552,16 @@ void pearl_gpueb_probe(unsigned level)
     uint32_t s[32];
     int32_t result;
     int acquired = 0;
+    PE_parse_boot_argn("gmax", &p.max_trial, sizeof(p.max_trial));
+    p.max_trial = p.max_trial == 1 && level == 9;
     printf("YukinoXNU: GPU G1 MT6895 level=%u INIT -> POWER_ON -> capabilities/G2 -> POWER_OFF\n", level);
     if (!handoff(&p)) {
         printf("YukinoXNU: GPU G1 LK-owned shared page missing/overlaps usable RAM; no writes\n");
         return;
     }
+    int trace=0;
+    PE_parse_boot_argn("hw-freq-log",&trace,sizeof(trace));
+    p.clock_trace=trace==1;
     p.spm = ml_io_map(SPM_BASE, 0x1000);
     if (!p.spm || !eb_powered(&p)) {
         printf("YukinoXNU: GPU G1 MFG0 not accessible; no RPC/GPUEB access\n");
@@ -408,20 +584,30 @@ void pearl_gpueb_probe(unsigned level)
     printf("YukinoXNU: GPU G1 shipping firmware code profile=%u code=%08x/%08x/%08x (SRAM decoding only)\n",
         p.firmware_profile, code0, code1, code2);
     vm_offset_t top = ml_io_map(TOP_BASE, 0x1000);
+    p.clock_top=top;
     if (top)
         printf("YukinoXNU: GPU G1 TOPCKGEN cfg4=%08x cfg5=%08x cfg30=%08x (read-only)\n",
             rd(top, 0x50), rd(top, 0x60), rd(top, 0x1f0));
     snapshot(&p, "before-init");
-    p.shared = ml_io_map((vm_offset_t)p.shared_pa, SHARED_BYTES);
-    if (!p.shared) return;
-    for (unsigned off = 0; off < SHARED_BYTES; off += 4) {
-        if (rd(p.shared, off)) {
-            printf("YukinoXNU: GPU G1 shared page not pristine; stopped\n");
-            return;
+    if (p.max_trial && p.stock_pa && p.firmware_profile) {
+        p.shared = map_pristine_shared(p.stock_pa, FREQ_BYTES);
+        if (p.shared) {
+            p.shared_pa = p.stock_pa;
+            printf("PearlGMax: using live DT firmware reservation pa=%llx\n",
+                (unsigned long long)p.stock_pa);
         }
     }
-    /* The isolated LK page starts zero, is mapped Device, and never reused.
-     * After INIT, even on timeout, firmware may still retain these pointers. */
+    if (p.max_trial && !p.shared) {
+        p.max_trial = 0;
+        printf("PearlGMax: stock reservation unavailable, nonempty or firmware unknown; floor unchanged\n");
+    }
+    if (!p.shared) p.shared = map_pristine_shared(p.shared_pa, SHARED_BYTES);
+    if (!p.shared) {
+        printf("YukinoXNU: GPU G1 shared page unavailable or not pristine; stopped\n");
+        return;
+    }
+    /* After INIT, even on timeout, firmware may still retain these pointers.
+     * Both backing ranges are excluded from XNU's usable RAM. */
     init.u.memory.status_base = p.shared_pa;
     init.u.memory.debug_base = p.shared_pa + STATUS_BYTES;
     init.u.memory.status_size = STATUS_BYTES;
@@ -468,18 +654,19 @@ void pearl_gpueb_probe(unsigned level)
                 printf("YukinoXNU: GPU G8 native result=%d (1 active;0 untouched;-1 retained)\n",native);
                 if (native) {
                     printf("YukinoXNU: GPU G8 GPUEB reference retained for native lifetime\n");
+                    if (native == 1 && p.max_trial) max_frequency_trial(&p);
                     return;
                 }
             } else if (level>=4 && ready) {
                 int csf=pearl_csf_probe(level,csf_powered,csf_pause,&p);
                 printf("YukinoXNU: GPU G%u result=%d (1 requested checks/cleanup pass;0 clean failure;-1 retained)\n",
                     level>=8?7U:level>=7?6U:level>=6?5U:level>=5?4U:3U,csf);
-                if (csf<0) p.uncertain=1;
+                if (csf<0) __atomic_store_n(&p.uncertain, 1, __ATOMIC_RELEASE);
             }
         }
     }
 cleanup:
-    if (acquired && !p.uncertain) {
+    if (acquired && !__atomic_load_n(&p.uncertain, __ATOMIC_ACQUIRE)) {
         if (!power_command(&p, 0, &result) || result != 0 || !wait_power(&p, 0, 0)) {
             printf("YukinoXNU: GPU G1 power-off unconfirmed; no retries\n");
             return;
@@ -488,7 +675,7 @@ cleanup:
             rd(p.spm, 0xebc), rd(p.spm, 0xf3c), rd(p.spm, 0xf40));
         snapshot(&p, "after-power-off");
     }
-    if (p.uncertain)
+    if (__atomic_load_n(&p.uncertain, __ATOMIC_ACQUIRE))
         printf("YukinoXNU: GPU G1 stopped with uncertain transport/CSF cleanup; reference retained\n");
     else if (level>=8)
         printf("YukinoXNU: GPU G1/G7 probe finished; see G7 result for offscreen clear verification\n");

@@ -51,5 +51,20 @@ int main(int argc,char **argv){
  uint64_t seq=99;unsigned bell=doorbells;assert(!groupSubmit(g,1,0,64,0,&seq));g.csg=kNoSlot;assert(!groupSubmit(g,0,0,64,0,&seq));g.csg=0;
  no_slot=true;assert(!groupSubmit(g,0,0,64,0,&seq));no_slot=false;no_cs=true;assert(!groupSubmit(g,0,0,64,0,&seq));no_cs=false;
  control.features=6|(8<<8);assert(!groupSubmit(g,0,0,64,0,&seq));control.features=95|(8<<8);out->extract=g.q[0].insert-256;assert(!groupSubmit(g,0,0,64,0,&seq));assert(seq==99&&doorbells==bell);
+ // A partially consumed wrapper leaves only 120 free bytes: distinguish
+ // genuine backpressure without modifying sequence, ring or doorbell state.
+ uint8_t before[sizeof ring];memcpy(before,ring,sizeof ring);unsigned prior_barriers=barriers;
+ bool full=false;out->extract=g.q[0].insert-136;
+ assert(!groupSubmit(g,0,0x20000000,64,0,&seq,&full)&&full&&seq==99);
+ assert(!memcmp(before,ring,sizeof ring)&&doorbells==bell&&barriers==prior_barriers);
+ out->extract+=8;
+ uint64_t prior_seq=g.q[0].seqno;
+ assert(groupSubmit(g,0,0x20000000,64,0,&seq,&full)&&!full&&seq==prior_seq+1&&doorbells==bell+1);
+ memcpy(before,ring,sizeof ring);bell=doorbells;prior_barriers=barriers;seq=99;full=true;
+ out->extract=g.q[0].insert+8;
+ assert(!groupSubmit(g,0,0x20000000,64,0,&seq,&full)&&!full&&seq==99);
+ assert(!memcmp(before,ring,sizeof ring)&&doorbells==bell&&barriers==prior_barriers);
+ out->extract=g.q[0].insert-256;control.features=6|(8<<8);full=true;
+ assert(!groupSubmit(g,0,0x20000000,64,0,&seq,&full)&&!full);
  puts("PASS: actual groupSubmit 60 wrapped jobs,8/16/96 registers, only last4 clobbered, cache clean+wait before system fence, increment restored1, no-flush control retains stale data; rejected paths/ring guards");
 }

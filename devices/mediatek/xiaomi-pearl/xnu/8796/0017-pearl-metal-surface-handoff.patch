@@ -1,0 +1,45 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5781,6 +5781,42 @@
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/*
++	 * QuartzCore can hand off an IOSurface when Metal calls its scheduled
++	 * handler. On Pearl, use the installed frontend's completion mode so
++	 * this handoff follows copyback and host cache maintenance.
++	 */
++	if (!(imgp->ip_flags & IMGPF_INTERPRET) &&
++	    !strcmp(imgp->ip_strings + strlen(EXECUTABLE_KEY), "/usr/libexec/backboardd")) {
++		int mode = 0;
++		bool requested = PE_parse_boot_argn("mali-sync", &mode, sizeof(mode)) && mode == 1;
++		printf("PearlMetalSync: backboardd exec flags=%#x caller=%d mode=%d\n",
++		    imgp->ip_flags, proc_getpid(current_proc()), requested);
++		if (requested) {
++			static const char key[] = "NATIVE_METAL_SCHED_WAIT=";
++			static const char setting[] = "NATIVE_METAL_SCHED_WAIT=2";
++			const char *env = imgp->ip_endargv;
++			while (env < imgp->ip_strendp && strncmp(env, key, sizeof(key) - 1)) {
++				env += strlen(env) + 1;
++			}
++			if (env < imgp->ip_strendp) {
++				printf("PearlMetalSync: using launchd's backboardd setting\n");
++			} else if (imgp->ip_argspace >= (int)sizeof(setting) + 3 * new_ptr_size - 1) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
++				if (error) {
++					goto bad;
++				}
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				printf("PearlMetalSync: backboardd IOSurface callbacks wait for completion\n");
++			} else {
++				printf("PearlMetalSync: backboardd environment has no spare argument space\n");
++			}
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

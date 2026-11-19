@@ -910,7 +910,7 @@ uint64_t ctxKernelVa(Ctx &c, size_t size) {   // one guard page after every obje
 uint64_t gBindPages[2];   // pages mapped for clients: [0] cached, [1] uncached
 uint64_t gBindBlocks;     // of those, the ones mapped as 2 MiB blocks (in units of blocks)
 // ---- what a client maps (Panthor's VM_BIND): the records say which buffer object backs which range, and keep that object alive
-bool mapAdd(Ctx &c, uint64_t va, uint64_t size, uint64_t boOffset, Bo *bo) {
+bool mapReserve(Ctx &c) {
   if (c.mapCount == c.mapCap) {
     const unsigned cap = c.mapCap ? c.mapCap * 2 : 64;
     MapRec *fresh = IONewZero(MapRec, cap);
@@ -918,6 +918,11 @@ bool mapAdd(Ctx &c, uint64_t va, uint64_t size, uint64_t boOffset, Bo *bo) {
     if (c.maps) { memcpy(fresh, c.maps, c.mapCount * sizeof(MapRec)); IODelete(c.maps, MapRec, c.mapCap); }
     c.maps = fresh; c.mapCap = cap;
   }
+  return true;
+}
+
+bool mapAdd(Ctx &c, uint64_t va, uint64_t size, uint64_t boOffset, Bo *bo) {
+  if (!mapReserve(c)) return false;
   c.maps[c.mapCount++] = MapRec{va, size, boOffset, bo};
   ++bo->refs;
   return true;
@@ -963,10 +968,23 @@ IOReturn ctxUnmap(Ctx &c, uint64_t va, uint64_t size) {
   if (!size || ((va | size) & 0xfff) || va >= c.userVaRange || size > c.userVaRange - va) return kIOReturnBadArgument;
   const uint64_t end = va + size;
   bool touched = false;
+  // Reserve a split record before changing page tables or references. The
+  // records do not overlap, so one contiguous removal can split at most one.
+  for (unsigned i = 0; i < c.mapCount; ++i) {
+    const MapRec &r = c.maps[i];
+    if (!(va < r.va + r.size && r.va < end)) continue;
+    touched = true;
+    if (r.va < va && r.va + r.size > end && !mapReserve(c)) return kIOReturnNoMemory;
+  }
+  if (!touched) return kIOReturnNotFound;
+  // A mapping can hold the last BO reference after BO_DESTROY. Retire its
+  // hardware translation before releasing those DMA pages to the allocator.
+  // A failed flush keeps every original record/reference for safe teardown.
+  vmUnmap(c.pt, va, size);
+  if (!ctxFlush(c)) return kIOReturnTimeout;
   for (unsigned i = 0; i < c.mapCount;) {
     MapRec r = c.maps[i];
     if (!(va < r.va + r.size && r.va < end)) { ++i; continue; }
-    touched = true;
     const bool left = r.va < va, right = r.va + r.size > end;
     if (right && !left) {            // only the right part stays
       c.maps[i] = MapRec{end, r.va + r.size - end, r.boOffset + (end - r.va), r.bo};
@@ -980,9 +998,7 @@ IOReturn ctxUnmap(Ctx &c, uint64_t va, uint64_t size) {
       c.maps[i] = c.maps[--c.mapCount];
     }
   }
-  if (!touched) return kIOReturnNotFound;
-  vmUnmap(c.pt, va, size);
-  return ctxFlush(c) ? kIOReturnSuccess : kIOReturnTimeout;
+  return kIOReturnSuccess;
 }
 
 // ---- tiler heaps (Panthor's panthor_heap.c): the firmware's tiler takes chunks from a chain whose head the heap context names, and each chunk
@@ -1426,7 +1442,8 @@ Group *groupCreate(Ctx &ctx, const GroupParams &gp, void *owner = nullptr, bool 
 
 // Panthor's prepare_job_instrs() without profiling: flush, CALL the user's stream, wait for everything, bump the syncobj, error barrier.
 // Returns the job's sequence number in *seqno, or false when the ring has no room (the caller waits and retries).
-bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t latestFlush, uint64_t *seqno) {
+bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t latestFlush, uint64_t *seqno, bool *ringFull = nullptr) {
+  if (ringFull) *ringFull = false;
   if (q >= g.queues) return false;
   Queue &qu = g.q[q];
   SlotView s;
@@ -1434,10 +1451,14 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
   if (g.csg == kNoSlot || !slotView(g.csg, s) || !csView(s, q, c)) return false;
   volatile RingInput *ri = reinterpret_cast<volatile RingInput *>(g.hw->iface[q].kva);
   volatile RingOutput *ro = reinterpret_cast<volatile RingOutput *>(g.hw->iface[q].kva + 0x1000);
-  if (qu.insert + kJobBytes - ro->extract > qu.ringSize) return false;
-
   const unsigned regs = (c.ctl->features & 0xff) + 1;
   if (regs < 8) return false;
+  const uint64_t extract = ro->extract;
+  if (qu.ringSize < kJobBytes || extract > qu.insert) return false;
+  if (qu.insert - extract > qu.ringSize - kJobBytes) {
+    if (ringFull) *ringFull = true;
+    return false;
+  }
   const uint64_t addrReg = regs - 4, valReg = addrReg + 2;
   const unsigned waitAll = (1u << ((c.ctl->features >> 8) & 0xff)) - 1;
   const uint64_t syncVa = g.syncVa + q * 16;
@@ -1742,6 +1763,7 @@ class MaliClient : public IOUserClient {
   bool readbackProbed = false;
   unsigned cpuViewReports = 0;
   char ownerName[17] = {};         // what the process is called, for the line the connection leaves when it closes
+  int ownerPid = 0;               // distinguish a restarted render server from another connection in the same process
   uint64_t boLiveBytes = 0, boPeakBytes = 0, boHostBytes = 0, boCreated = 0;   // what it asked for: a process under a memory limit is killed for its footprint
 
   Bo *boFor(uint32_t handle) { return (bos && handle && handle <= boCap) ? bos[handle - 1] : nullptr; }
@@ -1756,6 +1778,7 @@ class MaliClient : public IOUserClient {
   void cpuViewProbe(Group &g, const char *stage);
   IOReturn dispatch(uint32_t selector, const uint8_t *in, uint32_t inSize, uint8_t *out, uint32_t outCap, uint32_t *outSize);
   IOReturn fenceWait(const mali_fence_wait_in &i, mali_fence_wait_out *o);
+  IOReturn submitError(Group *g, const mali_group_submit_in &i, IOReturn status, bool ringFull = false);
   bool gopAllowed() const { return strcmp(ownerName, "backboardd") == 0; }
  public:
   const char *name() const { return ownerName; }
@@ -1819,6 +1842,7 @@ void fillInfo(mali_dev_info &i) {
 }  // namespace
 
 extern "C" void proc_selfname(char *buf, int size);
+extern "C" int proc_selfpid(void);
 
 IOReturn MaliService::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
   if (!handler) return kIOReturnBadArgument;
@@ -1826,7 +1850,8 @@ IOReturn MaliService::newUserClient(task_t owningTask, void *securityID, UInt32 
     static unsigned seen;   // who opens a connection (the first few dozen): which processes got past the sandbox
     char name[17] = {};
     proc_selfname(name, sizeof name);
-    if (seen < 64) { ++seen; printf("mali: connection opened by %s\n", name); }
+    const bool ui = !strcmp(name, "backboardd") || !strcmp(name, "SpringBoard");
+    if (ui || seen < 64) { if (!ui) ++seen; printf("mali: connection opened by %s pid=%d\n", name, proc_selfpid()); }
   }
   MaliClient *client = OSTypeAlloc(MaliClient);
   if (!client) return kIOReturnNoMemory;
@@ -1844,6 +1869,7 @@ bool MaliClient::initWithTask(task_t owningTask, void *securityToken, UInt32 typ
   if (!IOUserClient::initWithTask(owningTask, securityToken, type)) return false;
   ownerTask = owningTask;
   proc_selfname(ownerName, sizeof ownerName);
+  ownerPid = proc_selfpid();
   bos = IONewZero(Bo *, kBoHandlesStart);
   boCap = bos ? kBoHandlesStart : 0;
   return bos != nullptr;
@@ -1997,8 +2023,8 @@ void MaliClient::readbackProbe(Group &g) {
 
 void MaliClient::releaseAll() {
   IOLockLock(gLock);
-  if (!closed && boCreated)
-    printf("mali: %s closes its connection: %llu buffers made, %llu MB of them alive at the end, %llu MB at most, %llu MB over its own pages\n", ownerName,
+  if (!closed && (boCreated || !strcmp(ownerName, "backboardd")))
+    printf("mali: %s pid=%d closes its connection: %llu buffers made, %llu MB of them alive at the end, %llu MB at most, %llu MB host imports total\n", ownerName, ownerPid,
            (unsigned long long)boCreated, (unsigned long long)(boLiveBytes >> 20), (unsigned long long)(boPeakBytes >> 20), (unsigned long long)(boHostBytes >> 20));
   closed = true;
   for (unsigned g = 0; g < kMaxGroupObjs; ++g)
@@ -2072,19 +2098,33 @@ IOReturn MaliClient::gopCall(const mali_gop_in &in, union mali_gop_out *out, uin
 }
 
 IOReturn MaliClient::fenceWait(const mali_fence_wait_in &i, mali_fence_wait_out *o) {
-  volatile uint64_t *done = nullptr;
+  uint64_t done = 0, serial = 0;
   IOLockLock(gLock);
   Group *g = closed ? nullptr : groupFor(i.group);
-  if (g && i.queue < g->queues) done = reinterpret_cast<volatile uint64_t *>(g->sync.kva + i.queue * 16);
+  const bool valid = g && i.queue < g->queues && g->sync.kva;
+  if (valid) {
+    serial = g->serial;
+    done = *reinterpret_cast<volatile uint64_t *>(g->sync.kva + i.queue * 16);
+  }
   IOLockUnlock(gLock);
-  if (!done) return kIOReturnBadArgument;
+  if (!valid) return kIOReturnBadArgument;
   uint64_t waited = 0;
-  while (*done < i.seqno && waited < i.timeout_us) {
+  while (done < i.seqno && waited < i.timeout_us) {
     if (waited < 200) { IODelay(10); waited += 10; }
     else { IOSleep(1); waited += 1000; }
+    // GROUP_DESTROY/clientClose can release the sync mapping while this wait
+    // sleeps. Copy its value under the lock and reject a reused group ID.
+    IOLockLock(gLock);
+    g = closed ? nullptr : groupFor(i.group);
+    if (!g || g->serial != serial || !g->sync.kva) {
+      IOLockUnlock(gLock);
+      return kIOReturnNotAttached;
+    }
+    done = *reinterpret_cast<volatile uint64_t *>(g->sync.kva + i.queue * 16);
+    IOLockUnlock(gLock);
   }
-  o->done_seqno = *done;
-  o->signaled = *done >= i.seqno;
+  o->done_seqno = done;
+  o->signaled = done >= i.seqno;
   if (!o->signaled) {
     IOLockLock(gLock);
     gpuFaultScan("a fence wait ran out");
@@ -2234,7 +2274,10 @@ IOReturn MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments
                  : dispatch(selector, static_cast<const uint8_t *>(a->structureInput), a->structureInputSize, static_cast<uint8_t *>(a->structureOutput), a->structureOutputSize, &outSize);
       if (selector == MALI_GROUP_SUBMIT || selector == MALI_GROUP_DESTROY) gpuFaultScan(selector == MALI_GROUP_SUBMIT ? "after a submit" : "after a group destroy");
       gpuStallScan();
-      if (r != kIOReturnNotReady || tries >= 10000) break;   // a submit that found no slot: the busy groups finish on their own, without the lock
+      // Only a live submit with temporarily busy slots can make progress by
+      // waiting. A poisoned GPU cannot recover here; retrying every selector
+      // stalls BO cleanup/device discovery for ten seconds after a fault.
+      if (r != kIOReturnNotReady || selector != MALI_GROUP_SUBMIT || gPoisoned || tries >= 10000) break;
       IOLockUnlock(gLock);
       IOSleep(1);
       IOLockLock(gLock);
@@ -2250,12 +2293,52 @@ IOReturn MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments
   T name; \
   if (!in || inSize < sizeof(T)) return kIOReturnBadArgument; \
   memcpy(&name, in, sizeof(T))
-#define PUT_OUT(T, value) \
+// Validate the reply before creating resources or publishing GPU work. A
+// failed call must not leave an unreachable handle or execute a hidden job.
+#define NEED_OUT(T) \
   do { \
     if (!out || outCap < sizeof(T)) return kIOReturnBadArgument; \
+  } while (0)
+#define PUT_OUT(T, value) \
+  do { \
+    NEED_OUT(T); \
     memcpy(out, &(value), sizeof(T)); \
     *outSize = sizeof(T); \
   } while (0)
+
+IOReturn MaliClient::submitError(Group *g, const mali_group_submit_in &i, IOReturn status, bool ringFull) {
+  static unsigned pressureReports, errorReports;
+  unsigned &reports = status == kIOReturnNotReady ? pressureReports : errorReports;
+  if (reports++ >= (status == kIOReturnNotReady ? 4U : 16U)) return status;
+  uint64_t insert = 0, extract = 0, done = 0, seq = 0;
+  if (g && i.queue < g->queues) {
+    insert = g->q[i.queue].insert;
+    seq = g->q[i.queue].seqno;
+    if (g->sync.kva) done = *reinterpret_cast<volatile uint64_t *>(g->sync.kva + i.queue * 16);
+    if (g->hw && g->hw->iface[i.queue].kva)
+      extract = reinterpret_cast<volatile RingOutput *>(g->hw->iface[i.queue].kva + 0x1000)->extract;
+  }
+  const MapRec *map = nullptr;
+  if (g && g->ctx) for (unsigned n = 0; n < g->ctx->mapCount; ++n) {
+    const MapRec &candidate = g->ctx->maps[n];
+    if (candidate.va <= i.cs_va && i.cs_va - candidate.va < candidate.size) { map = &candidate; break; }
+  }
+  unsigned handle = 0;
+  uint64_t offset = 0, pa = 0;
+  if (map && map->bo) {
+    for (unsigned h = 0; bos && h < boCap; ++h) if (bos[h] == map->bo) { handle = h + 1; break; }
+    offset = map->boOffset + (i.cs_va - map->va);
+    if (map->bo->pages && offset < map->bo->size) pa = map->bo->pages[offset >> 12] + (offset & 0xfff);
+  }
+  const unsigned as = g && g->ctx ? g->ctx->as : 0;
+  printf("mali: submit rejected status=%#x ring-full=%u group=%u queue=%u insert=%llx extract=%llx done=%llu seq=%llu cs=%llx bytes=%u map=%llx+%llx handle=%u bo-off=%llx pa=%llx MMU-raw=%x AS%u fault=%x address=%llx\n",
+      status, ringFull ? 1U : 0U, i.group, i.queue, static_cast<unsigned long long>(insert), static_cast<unsigned long long>(extract),
+      static_cast<unsigned long long>(done), static_cast<unsigned long long>(seq), static_cast<unsigned long long>(i.cs_va), i.cs_size,
+      static_cast<unsigned long long>(map ? map->va : 0), static_cast<unsigned long long>(map ? map->size : 0), handle,
+      static_cast<unsigned long long>(offset), static_cast<unsigned long long>(pa), gpu(kMmuIntRaw), as, gpu(asReg(as, kAsFaultStatus)),
+      static_cast<unsigned long long>(gpu64(asReg(as, kAsFaultAddress))));
+  return status;
+}
 
 IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inSize, uint8_t *out, uint32_t outCap, uint32_t *outSize) {
   if (gPoisoned) return kIOReturnNotReady;
@@ -2268,6 +2351,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     }
     case MALI_VM_CREATE: {
       NEED_IN(mali_vm_create_in, i);
+      NEED_OUT(mali_vm_create_out);
       Ctx *c = ctxCreate(i.user_va_range, this);
       if (!c) return kIOReturnNoResources;
       mali_vm_create_out o = {c->id, 0, c->userVaRange};
@@ -2285,6 +2369,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     }
     case MALI_BO_CREATE: {
       NEED_IN(mali_bo_create_in, i);
+      NEED_OUT(mali_bo_create_out);
       if (!i.size || i.size > (1ull << 32)) return kIOReturnBadArgument;
       const unsigned h = boSlot();
       if (h == kMaxBoHandles) {
@@ -2315,6 +2400,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     }
     case MALI_BO_CREATE_HOST: {
       NEED_IN(mali_bo_create_host_in, i);
+      NEED_OUT(mali_bo_create_out);
       const unsigned h = boSlot();
       if (h == kMaxBoHandles) { printf("mali: host bo refused: all %u handles in use\n", (unsigned)kMaxBoHandles); return kIOReturnNoResources; }
       if (!i.size || (i.ptr | i.size) & 0xfff || i.size > (1ull << 30)) {
@@ -2351,6 +2437,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     }
     case MALI_GROUP_CREATE: {
       NEED_IN(mali_group_create_in, i);
+      NEED_OUT(mali_group_create_out);
       Ctx *c = vmFor(i.vm);
       const uint64_t shaders = gpu64(kShaderPresent), tilers = gpu64(kTilerPresent);
       if (!c || !i.queue_count || i.queue_count > kMaxQueues) return kIOReturnBadArgument;
@@ -2371,6 +2458,7 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     }
     case MALI_HEAP_CREATE: {
       NEED_IN(mali_heap_create_in, i);
+      NEED_OUT(mali_heap_create_out);
       Ctx *c = vmFor(i.vm);
       if (!c) return kIOReturnBadArgument;
       mali_heap_create_out o = {};
@@ -2397,14 +2485,18 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     }
     case MALI_GROUP_SUBMIT: {
       NEED_IN(mali_group_submit_in, i);
+      NEED_OUT(mali_group_submit_out);
       Group *g = groupFor(i.group);
-      if (!g || i.queue >= g->queues || !i.cs_size || (i.cs_size & 7) || (i.cs_va & 63) || i.cs_va >= g->ctx->userVaRange) return kIOReturnBadArgument;
+      if (!g || i.queue >= g->queues || !i.cs_size || (i.cs_size & 7) || (i.cs_va & 63) || i.cs_va >= g->ctx->userVaRange)
+        return submitError(g, i, kIOReturnBadArgument);
       mali_group_submit_out o = {0};
       const int act = groupActivate(*g);
-      if (act > 0) return kIOReturnNotReady;   // every slot has a busy group in it: externalMethod waits and calls again
-      if (act < 0) return kIOReturnNoResources;
+      if (act > 0) return submitError(g, i, kIOReturnNotReady);   // every slot has a busy group in it: externalMethod waits and calls again
+      if (act < 0) return submitError(g, i, kIOReturnNoResources);
       if (boSubmits==0 || boSubmits==3) cpuViewProbe(*g,"before-submit");
-      if (!groupSubmit(*g, i.queue, i.cs_va, i.cs_size, i.latest_flush, &o.seqno)) return kIOReturnNoSpace;
+      bool ringFull = false;
+      if (!groupSubmit(*g, i.queue, i.cs_va, i.cs_size, i.latest_flush, &o.seqno, &ringFull))
+        return submitError(g, i, ringFull ? kIOReturnNotReady : kIOReturnNoSpace, ringFull);
       ++boSubmits;
       boTraceFlush();
       PUT_OUT(mali_group_submit_out, o);
@@ -2711,7 +2803,7 @@ MaliAccelerator::~MaliAccelerator() { static_cast<const AccelMeta *>(gAccelMeta)
 IOService *gAccelerator;
 
 void publishAccelerator() {
-  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
+  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,PaperBoard,LegacyPoster,mediaserverd,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
   // The original parent comes from IOGPUFamily. It is a kext in Apple's kernel, not in this kernel and not on this root; a missing or
@@ -2746,7 +2838,7 @@ void publishAccelerator() {
 }
 
 void serviceRegister() {
-  char grant[512] = "gpu-test,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
+  char grant[512] = "gpu-test,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,PaperBoard,LegacyPoster,mediaserverd,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
   PE_parse_boot_argn("mali-grant", grant, sizeof grant);
   gService->setProperty("NativeSandboxGrantProcess", grant);
   gService->registerService();

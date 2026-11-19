@@ -48,7 +48,7 @@ void pearl_gpu_present(const void *pixels,unsigned width,unsigned height){
  for(unsigned i=0;i<3;++i){UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];button.tag=i;[button setTitle:@[@"计算与内存读回",@"2D 清屏与三角形",@"3D 旋转三角锥"][i] forState:UIControlStateNormal];button.titleLabel.font=[UIFont boldSystemFontOfSize:19];[button addTarget:self action:@selector(runTest:) forControlEvents:UIControlEventTouchUpInside];[buttons addObject:button];}
  testButtons=buttons;
  renderedImage=[UIImageView new];renderedImage.contentMode=UIViewContentModeScaleAspectFit;renderedImage.backgroundColor=UIColor.secondarySystemBackgroundColor;renderedImage.layer.magnificationFilter=kCAFilterNearest;
- UILabel *note=[UILabel new];note.text=@"上方显示 GPU 实际读回图像。每次打开可选一项，退出后重开再测。帧率包含读回与校验；桌面加速待适配。";note.font=[UIFont systemFontOfSize:13];note.numberOfLines=0;
+ UILabel *note=[UILabel new];note.text=@"上方显示 GPU 实际读回图像。每次打开可选一项，退出后重开再测。3D 测试逐帧校验读回图像，显示速度包含读回与校验耗时。";note.font=[UIFont systemFontOfSize:13];note.numberOfLines=0;
  testLog=[UITextView new];testLog.editable=NO;testLog.font=[UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];testLog.backgroundColor=UIColor.secondarySystemBackgroundColor;
  UIStackView *stack=[[UIStackView alloc]initWithArrangedSubviews:@[title,statusLabel,buttons[0],buttons[1],buttons[2],renderedImage,note,testLog]];stack.axis=UILayoutConstraintAxisVertical;stack.spacing=6;stack.translatesAutoresizingMaskIntoConstraints=NO;[self.view addSubview:stack];
  UILayoutGuide *safe=self.view.safeAreaLayoutGuide;

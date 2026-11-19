@@ -8,10 +8,14 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "NativeBridgeMetalFrontend.h"
 #include "bridge/NativeMetalBridge.h"
+#include "phase.h"
+
+static_assert(sizeof(((mali_log_in *)nullptr)->text)==PEARL_METAL_LOG_BYTES,"Metal log ABI changed");
 
 static const char *const loader="/usr/lib/libpearl-panvk.dylib";
 static pthread_mutex_t logLock=PTHREAD_MUTEX_INITIALIZER;
@@ -46,21 +50,56 @@ static const char *cacheDirectory(void){
 @interface NativeMaliMetalDevice:_MTLDevice
 -(id)initWithAcceleratorPort:(unsigned)port;
 @end
+static void phaseLog(void *,const char *line){metalLog("%s",line);}
 static void *statusThread(void *){
+ metalLog("Pearl Metal counters: c=committed/failed d=completed p=pipelines x=problems R=render-passes D=draws F=fullscreen-passes M=max-pass-Kpixels C=dispatches B=blits");
+ metalLog("Pearl Metal phase units=100us i=retained-record t=commit rep=commit-to-replay sub=submit sch=commit-to-scheduled st=commit-to-GPU gpu=duration ctc=commit-to-callback");
+ metalLog("Pearl Metal phase: st/sch=-1 means unavailable; GPU times follow the runtime timestamp mode; each 5s logs at most 10 records plus 2 overrun notices");
+ uint64_t timelineCursor=0;
  for(;;){
   sleep(5);
   char text[512]={};
   native_bridge_metal_status(text,sizeof text);
-  uint64_t work[10]={};
-  const bool has=native_bridge_metal_work_stats(work);
-  metalLog("Pearl Metal status: %.420s work=%d %llu %llu %llu %llu",text,has?1:0,
-   (unsigned long long)work[0],(unsigned long long)work[1],(unsigned long long)work[2],(unsigned long long)work[3]);
+  metalLog("Pearl Metal status: %.420s",text);
+  // Existing frontend counters distinguish completion delay, waits, imported
+  // resource lifetime and texture copies without adding work to the draw path.
+  char telemetry[8192]={};
+  native_bridge_metal_telemetry(telemetry,sizeof telemetry);
+  unsigned lines=0;
+  for(char *line=telemetry;*line && lines<16;){
+   char *end=strchr(line,'\n');if(end)*end=0;
+   if((line[1]==' ' && strchr("GJNVLFW",line[0])) || !strncmp(line,"Wb ",3)){
+    metalLog("Pearl Metal detail: %.90s",line);++lines;
+   }
+   if(!end)break;
+   line=end+1;
+  }
+  pearl_metal_phase_drain(&timelineCursor,native_bridge_metal_timeline,phaseLog,NULL);
  }
  return NULL;
 }
+
+static bool wallpaperClient(const char *process)
+{
+ static const char *const names[] = {
+  "mediaserverd", "PaperBoard", "PosterBoard", "LegacyPoster", "CollectionsPoster",
+  "AegirPoster", "KaleidoscopePoster", "PhotosPosterProvider", "MercuryPosterExtension",
+  "GradientPosterExtension", "EmojiPosterExtension", "ExtragalacticPoster",
+  "HelloPosterExtension", "PridePosterExtension", "UnityPosterExtension",
+ };
+ for (const char *name : names) {
+  if (!strcmp(process, name)) return true;
+ }
+ return false;
+}
+
 @implementation NativeMaliMetalDevice
 -(id)initWithAcceleratorPort:(unsigned)port{
- self=[super init];if(!self||!port||strcmp(getprogname(),"backboardd"))return nil;
+ self=[super init];
+ const char *process=getprogname();
+ if(!self||!port||!process)return nil;
+ const bool compositor=!strcmp(process,"backboardd");
+ if(!compositor&&!wallpaperClient(process))return nil;
  static id device;static BOOL attempted;
  @synchronized([NativeMaliMetalDevice class]){
   if(attempted)return device;attempted=YES;
@@ -69,13 +108,13 @@ static void *statusThread(void *){
   native_bridge_metal_set_console(frontendLog);
   native_bridge_metal_problem_hook=frontendLog;
   // Ask QuartzCore to use linear surfaces. No binary offsets or process writes.
-  setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
-  // Scheduling callbacks are delivered at commit (the runtime's default), so a
-  // display frame never waits on a deferred completion that no one releases.
+  if(compositor)setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
+  // Keep the runtime's scheduling after actual submission. Completion remains
+  // a separate event; the diagnostic timeline does not change either callback.
   @try{device=native_bridge_metal_open(loader,cache,registryID,missing);}
   @catch(NSException *error){metalLog("Pearl Metal: device exception %s",error.name.UTF8String);device=nil;}
-  metalLog("Pearl Metal: backboardd device=%s OS=%s",device?"ready":"unavailable",NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
-  if(device){
+  metalLog("Pearl Metal: %s device=%s OS=%s",process,device?"ready":"unavailable",NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+  if(device&&compositor){
    static bool statusStarted;
    if(!statusStarted){statusStarted=true;pthread_t thread;if(!pthread_create(&thread,NULL,statusThread,NULL))pthread_detach(thread);}
   }

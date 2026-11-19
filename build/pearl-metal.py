@@ -76,6 +76,6 @@ def main():
  (bundle/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.pearl.NativeMaliMetal','CFBundleExecutable':'NativeMaliMetal','CFBundlePackageType':'BNDL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','NSPrincipalClass':'NativeMaliMetalDevice','MinimumOSVersion':'16.0'}))
  record['plugin']={str(p.relative_to(bundle)):{'bytes':p.stat().st_size,'sha256':digest(p)} for p in sorted(bundle.iterdir())}
  record['plugin_adapter_sha256']=digest(ROOT/'build/pearl-metal/Plugin.mm')
- record['scope']='backboardd only;real frontend/runtime;no fixed QuartzCore binary writes;not installed or published'
+ record['scope']='backboardd, mediaserverd and wallpaper clients; compositor-only framebuffer options and telemetry; not installed'
  (work/'build.json').write_text(json.dumps(record,indent=2)+'\n');print(json.dumps(record),flush=True)
 if __name__=='__main__':main()

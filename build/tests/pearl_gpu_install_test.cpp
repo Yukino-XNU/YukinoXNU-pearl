@@ -173,9 +173,9 @@ static void make_small_bundle(const pearl_gpu_asset &panvk){
  assets[1]=panvk;asset_count=4;
 }
 static void exercise_upgrade(bool root,pearl_gpu_asset a,const std::vector<unsigned char> &previous,
- const std::vector<unsigned char> &fresh,const std::string &suffix){
+ const std::vector<unsigned char> &fresh,const std::string &suffix,const std::vector<unsigned char> &other={}){
  a.path=root?"/usr/libexec/gpu-test":"/usr/lib/libpearl-panvk.dylib";a.mode=root?0755:0644;
- const char *stage=root?"/usr/libexec/gpu-test.pearl-stage-v23":PEARL_PANVK_STAGE_PATH;
+ const char *stage=root?PEARL_ROOT_STAGE_PATH:PEARL_PANVK_STAGE_PATH;
  const char *backup=PEARL_PANVK_BACKUP_PATH,*marker=PEARL_PANVK_MARKER_PATH;
  bool via_installer=suffix.rfind("install_",0)==0;
  bool active=suffix.rfind("active",0)==0||via_installer;
@@ -189,7 +189,9 @@ static void exercise_upgrade(bool root,pearl_gpu_asset a,const std::vector<unsig
  if(suffix=="uid")fs[a.path].uid=501;
  if(suffix=="gid")fs[a.path].gid=20;
  std::map<std::string,File> legacy;
- for(const char *path:{"/usr/lib/libpearl-panvk.dylib.pearl-stage-ra2","/usr/lib/libpearl-panvk.dylib.pearl-backup-ra2","/usr/lib/.pearl-panvk-ra2","/usr/libexec/gpu-test.pearl-stage-v22"}){
+ for(const char *path:{"/usr/lib/libpearl-panvk.dylib.pearl-stage-ra2","/usr/lib/libpearl-panvk.dylib.pearl-backup-ra2","/usr/lib/.pearl-panvk-ra2","/usr/libexec/gpu-test.pearl-stage-v22",
+  "/usr/lib/libpearl-panvk.dylib.pearl-stage-ra3","/usr/lib/libpearl-panvk.dylib.pearl-backup-ra3","/usr/lib/.pearl-panvk-ra3","/usr/libexec/gpu-test.pearl-stage-v23",
+  "/usr/libexec/gpu-test.pearl-stage-v24","/usr/libexec/gpu-test.pearl-stage-v25-sysapps"}){
   auto &file=fs[path];file.bytes={0x91,0x72,0x53};file.mode=0600;legacy.emplace(path,file);
  }
  if(root){
@@ -213,6 +215,7 @@ static void exercise_upgrade(bool root,pearl_gpu_asset a,const std::vector<unsig
   if(suffix=="stage_hash"||suffix=="stage_symlink"||suffix=="stage_mode"||suffix=="stage_uid"||suffix=="stage_gid"||suffix=="cross_mount")fs[stage].bytes=fresh;
   if(suffix=="backup_hash"||suffix=="backup_symlink"||suffix=="backup_mode"||suffix=="backup_uid"||suffix=="backup_gid"||suffix=="backup_cross_mount")fs[backup].bytes=previous;
   if(suffix=="backup_fresh_conflict")fs[backup].bytes=fresh;
+  if(suffix=="backup_previous_mismatch"){assert(!other.empty());fs[backup].bytes=other;}
  }
  if(suffix=="stage_hash")fs[stage].bytes.at(100)^=1;
  if(suffix=="stage_symlink")fs[stage].type=2;
@@ -298,17 +301,46 @@ static void exercise_upgrade(bool root,pearl_gpu_asset a,const std::vector<unsig
  assert_balanced();
 }
 int main(int argc,char **argv){
- assert(argc==2||argc==4||argc==5);scenario=argv[1];
+ assert(argc==2||argc==4||argc==5||argc==6);scenario=argv[1];
+ if(scenario.rfind("digest_",0)==0){
+  const char *path="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal";
+  const char *stage="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.stage";
+  const std::vector<unsigned char> old={1,2,3}, fresh={4,5,6};
+  auto digest=sha256(old);
+  std::vector<unsigned char> packed(compressBound(fresh.size()));
+  uLongf size=packed.size();
+  assert(compress2(packed.data(),&size,fresh.data(),fresh.size(),9)==Z_OK);
+  const pearl_gpu_asset original={path,nullptr,0,unsigned(old.size()),0755};
+  const pearl_gpu_asset updated={stage,packed.data(),unsigned(size),unsigned(fresh.size()),0755};
+  auto &target=fs[path];
+  target.mode=0755;
+  target.bytes=old;
+  if(scenario=="digest_appended")target.bytes.push_back(0);
+  if(scenario=="digest_wrong")target.bytes[0]=9;
+  if(scenario=="digest_owner")target.uid=501;
+  const auto previous=target.bytes;
+  int error=activate_checked_file(path,&original,&updated,digest.data());
+  if(scenario=="digest_success"){
+   assert(!error&&target.bytes==fresh&&fs.at(stage).bytes==old&&exchanges==1);
+   assert(!activate_checked_file(path,&original,&updated,digest.data())&&exchanges==1);
+  }else{
+   assert(error==EEXIST&&target.bytes==previous&&!fs.count(stage)&&!exchanges&&!writes);
+  }
+  assert_balanced();
+  return 0;
+ }
  if(argc>=4){
   std::ifstream packed_file(argv[2],std::ios::binary),raw_file(argv[3],std::ios::binary);
   std::vector<unsigned char> packed{std::istreambuf_iterator<char>(packed_file),{}},expected{std::istreambuf_iterator<char>(raw_file),{}},decoded(expected.size());
   assert(!packed.empty()&&!expected.empty());
-  if(argc==5)decoded.resize(std::stoul(argv[4]));
+  if(argc>=5)decoded.resize(std::stoul(argv[4]));
   pearl_gpu_asset a{"",packed.data(),unsigned(packed.size()),unsigned(decoded.size()),0644};
   if(scenario.rfind("panvk_",0)==0||scenario.rfind("root_",0)==0){
    bool root=scenario.rfind("root_",0)==0;
    assert(!decode_asset(&a,decoded.data()));
-   exercise_upgrade(root,a,expected,decoded,scenario.substr(root?5:6));return 0;
+   std::vector<unsigned char> other;
+   if(argc==6){std::ifstream f(argv[5],std::ios::binary);other.assign(std::istreambuf_iterator<char>(f),{});}
+   exercise_upgrade(root,a,expected,decoded,scenario.substr(root?5:6),other);return 0;
   }
   assert(!decode_asset(&a,decoded.data())&&decoded==expected&&live.empty());return 0;
  }

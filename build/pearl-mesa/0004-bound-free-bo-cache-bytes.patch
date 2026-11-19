@@ -1,0 +1,105 @@
+--- a/src/panfrost/vulkan/panvk_mempool.c
++++ b/src/panfrost/vulkan/panvk_mempool.c
+@@ -12,16 +12,52 @@
+ 
+ #include "util/u_atomic.h"
+ 
+-/* The free BOs of every command pool's BO pools together. A command buffer
+- * that is reset gives its slabs back to its command pool, which keeps them for
+- * the next command buffer, so a command pool holds what its largest command
+- * buffer recorded; a client that makes command pools by the hundred (the Metal
+- * layer keeps one per command buffer it holds at once) held every one of them
+- * for good: 5229 BOs of 64 KiB (330 MiB, every one a handle of the kernel's
+- * table) after a few minutes of scrolling, and the count never went down.
+- * Past this many free BOs, a slab that comes back is released instead. */
++/* Free BOs from all command pools share both a count and a byte budget.
++ * The big BO pools hold allocations larger than the 64 KiB slabs, so a
++ * count-only limit does not bound their retained memory. Reservations are
++ * atomic across pools; callers still protect each pool's own lists. */
+ #define PANVK_BO_POOL_MAX_FREE 1024
++#define PANVK_BO_POOL_MAX_FREE_BYTES (64 * 1024 * 1024)
+ static int32_t panvk_bo_pool_free_count;
++static int32_t panvk_bo_pool_free_bytes;
++
++static bool
++panvk_bo_pool_reserve(size_t bytes)
++{
++   if (bytes > PANVK_BO_POOL_MAX_FREE_BYTES)
++      return false;
++
++   int32_t count = p_atomic_read(&panvk_bo_pool_free_count);
++   for (;;) {
++      if (count >= PANVK_BO_POOL_MAX_FREE)
++         return false;
++      int32_t observed =
++         p_atomic_cmpxchg(&panvk_bo_pool_free_count, count, count + 1);
++      if (observed == count)
++         break;
++      count = observed;
++   }
++
++   int32_t held = p_atomic_read(&panvk_bo_pool_free_bytes);
++   for (;;) {
++      if (bytes > (size_t)(PANVK_BO_POOL_MAX_FREE_BYTES - held)) {
++         p_atomic_dec(&panvk_bo_pool_free_count);
++         return false;
++      }
++      int32_t observed = p_atomic_cmpxchg(&panvk_bo_pool_free_bytes, held,
++                                        held + (int32_t)bytes);
++      if (observed == held)
++         return true;
++      held = observed;
++   }
++}
++
++static void
++panvk_bo_pool_unreserve(struct panvk_priv_bo *bo)
++{
++   p_atomic_add(&panvk_bo_pool_free_bytes, -(int32_t)pan_kmod_bo_size(bo->bo));
++   p_atomic_dec(&panvk_bo_pool_free_count);
++}
+ 
+ void
+ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
+@@ -29,7 +65,7 @@
+    list_for_each_entry_safe(struct panvk_priv_bo, bo, &bo_pool->free_bos,
+                             node) {
+       list_del(&bo->node);
+-      p_atomic_dec(&panvk_bo_pool_free_count);
++      panvk_bo_pool_unreserve(bo);
+       panvk_priv_bo_unref(bo);
+    }
+ }
+@@ -41,11 +77,10 @@
+ {
+    list_for_each_entry_safe(struct panvk_priv_bo, bo, bos, node) {
+       list_del(&bo->node);
+-      if (p_atomic_read(&panvk_bo_pool_free_count) >= PANVK_BO_POOL_MAX_FREE) {
++      if (panvk_bo_pool_reserve(pan_kmod_bo_size(bo->bo))) {
++         list_addtail(&bo->node, &bo_pool->free_bos);
++      } else {
+          panvk_priv_bo_unref(bo);
+-      } else {
+-         p_atomic_inc(&panvk_bo_pool_free_count);
+-         list_addtail(&bo->node, &bo_pool->free_bos);
+       }
+    }
+ }
+@@ -77,7 +112,7 @@
+       bo =
+          list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
+       list_del(&bo->node);
+-      p_atomic_dec(&panvk_bo_pool_free_count);
++      panvk_bo_pool_unreserve(bo);
+    } else {
+       if (pool->big_bo_pool) {
+          list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
+@@ -87,7 +122,7 @@
+             if (picked_bo_sz >= bo_sz) {
+                bo = pooled_bo;
+                list_del(&bo->node);
+-               p_atomic_dec(&panvk_bo_pool_free_count);
++               panvk_bo_pool_unreserve(bo);
+                break;
+             }
+          }

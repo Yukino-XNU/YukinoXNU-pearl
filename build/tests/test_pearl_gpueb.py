@@ -15,6 +15,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <lk/pearl_clock.h>
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 typedef void *event_t;
@@ -29,6 +30,8 @@ static void clock_interval_to_deadline(unsigned, unsigned, uint64_t *);
 static int assert_wait_deadline(event_t, int, uint64_t);
 static void thread_block(void *);
 static uint64_t mach_absolute_time(void);
+static int PE_parse_boot_argn(const char *name, void *out, size_t bytes)
+{ (void)name;memset(out,0,bytes);return 0; }
 static void hardware_barrier(void);
 static int test_printf(const char *, ...) __attribute__((format(printf, 1, 2)));
 int pearl_csf_probe(unsigned, int (*)(void *), void (*)(void *), void *);
@@ -48,9 +51,12 @@ static const char *scenario;
 static uint64_t now, deadline;
 static unsigned transmissions, commands[8], powers[8], maps, gpu_maps, eb_maps;
 static unsigned spm_maps, rpc_maps, waits;
+static unsigned floor_writes;
+static int boost_floor = 41;
 static char log_text[16384];
 static size_t log_used;
 static int is(const char *name) { return !strcmp(scenario, name); }
+static int trial_case(void) { return !strncmp(scenario, "trial_", 6); }
 static int csf_case(void) { return !strncmp(scenario,"g3_",3) || !strncmp(scenario,"g4_",3) || !strncmp(scenario,"g5_",3) || !strncmp(scenario,"g6_",3); }
 static int csf_blocked(void) { return is("g3_blocked") || is("g4_blocked") || is("g5_blocked") || is("g6_blocked"); }
 static int csf_retain(void) { return is("g3_retain") || is("g4_retain") || is("g5_retain") || is("g6_retain"); }
@@ -145,7 +151,7 @@ static void clock_interval_to_deadline(unsigned count, unsigned scale, uint64_t 
 }
 static int assert_wait_deadline(event_t event, int flags, uint64_t end)
 {
-    assert(event && flags == THREAD_UNINT && end == now + 1);
+    assert(event && flags == THREAD_UNINT && end == now + (trial_case() ? TRIAL_MS : 1));
     deadline = end;
     return 0;
 }
@@ -155,6 +161,35 @@ static void thread_block(void *callback)
     now = deadline;
 }
 static uint64_t mach_absolute_time(void) { return now; }
+
+static void model_trial_reply(struct eb_message request, struct eb_message *reply)
+{
+    if (request.command == CMD_GET_FREQ_BY_IDX) {
+        assert(request.target == TARGET_GPU || request.target == TARGET_STACK);
+        assert(request.u.power == 0);
+        reply->u.result = is("trial_other_segment") ? 852000 : TOP_KHZ;
+    } else if (request.command == CMD_GET_LIMIT_TABLE) {
+        assert(request.target == TARGET_STACK);
+        struct limit_entry table[LIMIT_APIBOOST + 1] = {
+            [LIMIT_THERMAL_AP] = { .id = LIMIT_THERMAL_AP, .priority = 7,
+                .ceiling = is("trial_thermal_cap") ? 1 : -1, .ceiling_enabled = 1 },
+            [LIMIT_THERMAL_EB] = { .id = LIMIT_THERMAL_EB, .priority = 7,
+                .ceiling = -1, .ceiling_enabled = 1 },
+            [LIMIT_APIBOOST] = { .id = LIMIT_APIBOOST, .name = "APIBOOST", .priority = 4,
+                .floor = boost_floor, .floor_enabled = !is("trial_invalid_table") },
+        };
+        memcpy(&shared[STATUS_BYTES / 4], table, sizeof(table));
+    } else {
+        assert(request.command == CMD_SET_LIMIT && request.target == TARGET_STACK);
+        assert(request.u.limit.limiter == LIMIT_APIBOOST && request.u.limit.ceiling == OPP_KEEP);
+        ++floor_writes;
+        if (request.u.limit.floor == 0 && is("trial_denied")) {
+            reply->u.result = -22;
+        } else {
+            boost_floor = request.u.limit.floor == OPP_RESET ? -1 : request.u.limit.floor;
+        }
+    }
+}
 
 /* Volatile MMIO loads/stores in the actual probe stay intact. On each DSB,
  * model the hardware's W1S/W1C registers and firmware response. */
@@ -186,18 +221,23 @@ static void hardware_barrier(void)
     }
     if (ctrl[1] == CHANNEL) {
         ctrl[1] = 0;
-        assert(transmissions < 4);
+        assert(transmissions < (trial_case() ? 8 : 4));
         struct eb_message request;
         memcpy(&request, &eb[TX_OFFSET / 4], sizeof(request));
         commands[transmissions] = request.command;
         powers[transmissions] = request.u.power;
         ++transmissions;
+        struct eb_message reply = {.command = request.command};
+        if (trial_case()) {
+            model_trial_reply(request, &reply);
+            memcpy(&eb[RX_OFFSET / 4], &reply, sizeof(reply));
+            ctrl[0x78 / 4] |= CHANNEL;
+            return;
+        }
         assert(request.target == 0);
         assert(request.command == 0 || request.command == 6);
         ctrl[0] = is("tx_stuck") ? CHANNEL : 0;
         if (is("init_timeout") || (is("off_timeout") && transmissions == 3)) return;
-        struct eb_message reply = {0};
-        reply.command = request.command;
         if (request.command == 0) {
             assert(transmissions == 1);
             assert(request.u.memory.status_base == contract[1]);
@@ -269,6 +309,29 @@ int main(int argc, char **argv)
     rpc[0x48 / 4] = 0xf0000;
     gpu[0] = is("invalid_id") ? UINT32_MAX : 0xa8670005;
     gpu[0x120 / 4] = 1;
+    if (trial_case()) {
+        spm[0xf3c / 4] = spm[0xf40 / 4] = 7;
+        spm[0xebc / 4] = ACK | 0x112;
+        rpc[0x70 / 4] = ACK | 0xd;
+        rpc[0x48 / 4] = 0;
+        struct eb_probe p = {.spm = (vm_offset_t)spm, .rpc = (vm_offset_t)rpc,
+            .eb = (vm_offset_t)eb, .ctrl = (vm_offset_t)ctrl, .shared = (vm_offset_t)shared};
+        if (is("trial_restore_unset")) boost_floor = -1;
+        max_frequency_trial(&p);
+        if (is("trial_ok") || is("trial_restore_unset")) {
+            assert(floor_writes == 2 && waits == 1 && now == TRIAL_MS);
+            assert(boost_floor == (is("trial_ok") ? 41 : -1));
+            assert(strstr(log_text, "top OPP floor confirmed"));
+            assert(strstr(log_text, "original boost floor restored"));
+        } else if (is("trial_denied")) {
+            assert(floor_writes == 2 && !waits && boost_floor == 41);
+            assert(strstr(log_text, "original boost floor restored"));
+        } else {
+            assert(!floor_writes && !waits && boost_floor == 41);
+            assert(strstr(log_text, "preflight unavailable"));
+        }
+        return 0;
+    }
     if (is("firmware_profile")) {
         eb[0x7b38 / 4] = 0x804fb2ef;
         eb[0xb694 / 4] = 0x13f90537;
@@ -363,6 +426,32 @@ class PearlGpuebTests(unittest.TestCase):
 __asm__(".globl __image_start\n.set __image_start,shared-16384\n"
         ".globl __image_end\n.set __image_end,shared+32768\n");
 static int mode;
+int lk_fdt_visit(const struct lk_fdt *tree, lk_fdt_visitor visitor, void *data)
+{
+    static const unsigned char base[] = {0,0,0,0,0x7c,0x20,0,0};
+    static const unsigned char size[] = {0,0,0,0,0,0x20,0,0};
+    static const unsigned char reserved[] = {0,0,0,0,0x7c,0x20,0,0,0,0,0,0,0,0x20,0,0};
+    static const unsigned char index[] = {0,0,0,0,0,0,0x10,0};
+    static const unsigned char name[] = "MEM_ID_GPUFREQ";
+    static const struct lk_fdt_event events[] = {
+        {LK_FDT_NODE_BEGIN, 1, "soc", NULL, 0},
+        {LK_FDT_NODE_BEGIN, 2, "gpueb@13c00000", NULL, 0},
+        {LK_FDT_PROPERTY, 2, "gpueb_mem_addr", base, sizeof(base)},
+        {LK_FDT_PROPERTY, 2, "gpueb_mem_size", size, sizeof(size)},
+        {LK_FDT_PROPERTY, 2, "gpueb_mem_table", index, sizeof(index)},
+        {LK_FDT_PROPERTY, 2, "gpueb_mem_name_table", name, sizeof(name)},
+        {LK_FDT_NODE_BEGIN, 1, "reserved-memory", NULL, 0},
+        {LK_FDT_NODE_BEGIN, 2, "mblock-38-me_GPUEB_SHARED", NULL, 0},
+        {LK_FDT_PROPERTY, 2, "reg", reserved, sizeof(reserved)},
+        {LK_FDT_PROPERTY, 2, "no-map", NULL, 0},
+    };
+    assert(tree);
+    for (unsigned i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        int error = visitor(&events[i], data);
+        if (error) return error;
+    }
+    return 0;
+}
 int lk_fdt_identity_bus_resources(const struct lk_fdt *tree, const char *bus,
     struct lk_fdt_resource_request *req)
 {
@@ -382,7 +471,8 @@ int main(void)
 {
     static unsigned char adt[4096];
     struct lk_fdt tree = {0};
-    struct lk_xnu_environment env = {.tree = &tree};
+    static const struct lk_memory_map map = {.reserved = {{0x7c200000, 0x200000}}, .reserved_count = 1};
+    struct lk_xnu_environment env = {.tree = &tree, .memory_map = &map};
     for (mode = 0; mode <= 4; ++mode) {
         struct lk_adt_writer w;
         lk_u32 bytes, length;
@@ -405,6 +495,11 @@ int main(void)
         assert(length == sizeof(owner));
         memcpy(owner, value, sizeof(owner));
         assert(h[1] >= owner[0] && h[1] + h[2] <= owner[0] + owner[1]);
+        lk_u64 stock[2];
+        assert(!lk_adt_lookup(adt, bytes, "/yukino-gpu", "stock-gpufreq", &value, &length));
+        assert(length == sizeof(stock));
+        memcpy(stock, value, sizeof(stock));
+        assert(stock[0] == 0x7c200000 && stock[1] == 0x200000);
     }
     return 0;
 }
@@ -436,7 +531,7 @@ int main(void)
             fixture.write_text(HARNESS.replace("/* actual probe */", source))
             result = subprocess.run([os.environ.get("HOST_CC", "cc"), "-std=c11", "-Wall",
                                      "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                                     "-g", str(fixture), "-o", str(binary)],
+                                     "-g", "-I"+str(ROOT/"application/include"), str(fixture), "-o", str(binary)],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             scenarios = ("success", "missing", "missing_ram", "truncated", "bad_version", "wrong_rx",
@@ -452,7 +547,9 @@ int main(void)
                          "g3_success", "g3_fail", "g3_retain", "g3_blocked",
                          "g4_success", "g4_fail", "g4_retain", "g4_blocked",
                          "g5_success", "g5_fail", "g5_retain", "g5_blocked",
-                         "g6_success", "g6_fail", "g6_retain", "g6_blocked")
+                         "g6_success", "g6_fail", "g6_retain", "g6_blocked",
+                         "trial_ok", "trial_restore_unset", "trial_denied",
+                         "trial_other_segment", "trial_thermal_cap", "trial_invalid_table")
             for scenario in scenarios:
                 with self.subTest(scenario=scenario):
                     result = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=10)

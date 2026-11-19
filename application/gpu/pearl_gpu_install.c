@@ -147,9 +147,42 @@ static const unsigned char pearl_previous_panvk_sha256[32] = {
     0xfe, 0x11, 0xe2, 0xf0, 0xd5, 0x98, 0x51, 0x44, 0x71, 0x97, 0xd3, 0xcf, 0x5a, 0xf3, 0x0b, 0x96,
     0x0f, 0xbc, 0x30, 0x17, 0x8a, 0x66, 0xe4, 0x1c, 0x86, 0x2d, 0x83, 0x5e, 0x17, 0xd3, 0x53, 0x8a
 };
-#define PEARL_PANVK_STAGE_PATH "/usr/lib/libpearl-panvk.dylib.pearl-stage-ra3"
-#define PEARL_PANVK_BACKUP_PATH "/usr/lib/libpearl-panvk.dylib.pearl-backup-ra3"
-#define PEARL_PANVK_MARKER_PATH "/usr/lib/.pearl-panvk-ra3"
+#define PEARL_CAPTURED_ROOT_BYTES 16706416ULL
+static const unsigned char pearl_captured_root_sha256[32] = {
+    0xab, 0xf8, 0x99, 0x11, 0xd4, 0x55, 0xa1, 0xcd, 0xbf, 0x1f, 0x3a, 0x0b, 0xf9, 0xc9, 0xfe, 0x93,
+    0x86, 0x16, 0xae, 0x8c, 0xc2, 0x93, 0xfe, 0x47, 0x80, 0xf2, 0x24, 0x8f, 0x4a, 0x0c, 0x93, 0x76
+};
+#define PEARL_SYSAPPS_PREVIOUS_ROOT_BYTES 16706624ULL
+static const unsigned char pearl_sysapps_previous_root_sha256[32] = {
+    0xeb, 0x9b, 0xfc, 0x32, 0xdb, 0x04, 0xf8, 0x63, 0x5c, 0x6d, 0x6f, 0x88, 0xc4, 0x68, 0x79, 0x9a,
+    0x16, 0x8f, 0x3c, 0xb7, 0xf9, 0xc6, 0x10, 0x54, 0xf4, 0xbd, 0x66, 0xa0, 0x0b, 0xc3, 0xaf, 0x97
+};
+#define PEARL_U12_ROOT_BYTES 16760448ULL
+static const unsigned char pearl_u12_root_sha256[32] = {
+    0xe8, 0xe7, 0xb5, 0xf6, 0x21, 0x56, 0xdc, 0xb2, 0xdd, 0x40, 0xe5, 0x14, 0x92, 0xf5, 0x56, 0x52,
+    0xf3, 0x9a, 0x26, 0xf7, 0x3f, 0x1e, 0xa6, 0x4c, 0x92, 0x82, 0x3f, 0xc8, 0x96, 0x45, 0x48, 0x8e
+};
+#define PEARL_ROOT_STAGE_PATH "/usr/libexec/gpu-test.pearl-stage-v26-sysapps-owner"
+static const unsigned char pearl_captured_panvk_sha256[32] = {
+    0x36, 0x4b, 0x5f, 0xbb, 0x87, 0xaf, 0x77, 0xe8, 0xf9, 0xce, 0x3c, 0x75, 0xf3, 0xe0, 0x2d, 0xab,
+    0x79, 0x9a, 0xd4, 0x1e, 0x63, 0xc7, 0x56, 0xc1, 0x46, 0x74, 0xcf, 0xcd, 0xf3, 0x23, 0x92, 0x48
+};
+static int previous_root_matches(uint64_t bytes, const unsigned char digest[32])
+{
+    return (bytes == PEARL_PREVIOUS_ROOT_BYTES && !memcmp(digest, pearl_previous_root_sha256, 32)) ||
+           (bytes == PEARL_CAPTURED_ROOT_BYTES && !memcmp(digest, pearl_captured_root_sha256, 32)) ||
+           (bytes == PEARL_SYSAPPS_PREVIOUS_ROOT_BYTES && !memcmp(digest, pearl_sysapps_previous_root_sha256, 32)) ||
+           (bytes == PEARL_U12_ROOT_BYTES && !memcmp(digest, pearl_u12_root_sha256, 32));
+}
+static int previous_panvk_kind(const unsigned char digest[32])
+{
+    if (!memcmp(digest, pearl_previous_panvk_sha256, 32)) return 1;
+    if (!memcmp(digest, pearl_captured_panvk_sha256, 32)) return 3;
+    return 0;
+}
+#define PEARL_PANVK_STAGE_PATH "/usr/lib/libpearl-panvk.dylib.pearl-stage-ra4"
+#define PEARL_PANVK_BACKUP_PATH "/usr/lib/libpearl-panvk.dylib.pearl-backup-ra4"
+#define PEARL_PANVK_MARKER_PATH "/usr/lib/.pearl-panvk-ra4"
 
 /* XNU zlib is built with NO_ZCFUNCS: even inflateInit needs explicit
  * callbacks. The generic uncompress() leaves them NULL in this kernel. */
@@ -327,14 +360,16 @@ static void remove_previous_gpu_files(void)
         "NativeMaliMetal", 16219600);
 }
 
-static int activate_file(const char *path, const struct pearl_gpu_asset *original, const struct pearl_gpu_asset *updated)
+static int activate_checked_file(const char *path, const struct pearl_gpu_asset *original,
+    const struct pearl_gpu_asset *updated, const unsigned char *original_digest)
 {
     vfs_context_t ctx = vfs_context_current();
     vnode_t target = NULL, stage = NULL;
-    unsigned char *old = kalloc_data(original->raw_bytes, Z_WAITOK);
+    unsigned char *old = original_digest ? NULL : kalloc_data(original->raw_bytes, Z_WAITOK);
     unsigned char *fresh = kalloc_data(updated->raw_bytes, Z_WAITOK);
-    int error = old && fresh ? 0 : ENOMEM;
-    if (!error) error = decode_asset(original, old);
+    int error = (old || original_digest) && fresh ? 0 : ENOMEM;
+    off_t target_bytes = 0;
+    if (!error && old) error = decode_asset(original, old);
     if (!error) error = decode_asset(updated, fresh);
     int flags = FREAD | FWRITE | O_NOFOLLOW;
     if (!error) error = vnode_open(path, flags, 0, 0, &target, ctx);
@@ -342,11 +377,23 @@ static int activate_file(const char *path, const struct pearl_gpu_asset *origina
         struct vnode_attr va;
         VATTR_INIT(&va);
         VATTR_WANTED(&va, va_mode);
+        VATTR_WANTED(&va, va_uid);
+        VATTR_WANTED(&va, va_gid);
+        VATTR_WANTED(&va, va_data_size);
         error = vnode_getattr(target, &va, ctx);
-        if (!error && (va.va_mode & 07777) != original->mode) error = EEXIST;
+        if (!error && (vnode_vtype(target) != VREG || va.va_uid != 0 || va.va_gid != 0 ||
+            (va.va_mode & 07777) != original->mode)) error = EEXIST;
+        if (!error) target_bytes = va.va_data_size;
     }
     if (!error && !check_file(target, fresh, updated->raw_bytes)) goto out; // already active
-    if (!error) error = check_file(target, old, original->raw_bytes);
+    if (!error && original_digest) {
+        unsigned char digest[32];
+        error = target_bytes == (off_t)original->raw_bytes ?
+            pearl_sha256_file(target, original->raw_bytes, digest) : EEXIST;
+        if (!error && memcmp(digest, original_digest, sizeof(digest))) error = EEXIST;
+    } else if (!error) {
+        error = check_file(target, old, original->raw_bytes);
+    }
     if (!error) error = install_file(updated, fresh);
     if (!error) error = vnode_open(updated->path, flags, 0, 0, &stage, ctx);
     if (!error) error = check_file(stage, fresh, updated->raw_bytes);
@@ -369,10 +416,76 @@ out:
     return error;
 }
 
+static int activate_file(const char *path, const struct pearl_gpu_asset *original,
+    const struct pearl_gpu_asset *updated)
+{
+    return activate_checked_file(path, original, updated, NULL);
+}
+
 static int activate_cache(const struct pearl_gpu_asset *original, const struct pearl_gpu_asset *updated)
 {
     return activate_file("/System/Library/xpc/launchd.plist", original, updated);
 }
+
+#if __has_include("pearl_wallpaper_update.inc")
+#include "pearl_wallpaper_update.inc"
+
+static void install_wallpaper_update(void)
+{
+    int error = activate_cache(&wallpaper_cache_original, &wallpaper_cache_update);
+    printf("PearlWallpaper: launchd cache activation error=%d\n", error);
+}
+#endif
+
+#if __has_include("pearl_wallpaper_metal.inc")
+#include "pearl_wallpaper_metal.inc"
+
+static void install_wallpaper_metal(void)
+{
+    int error = activate_checked_file(wallpaper_metal_original.path,
+        &wallpaper_metal_original, &wallpaper_metal_update, wallpaper_metal_original_digest);
+    printf("PearlWallpaper: Metal plugin activation error=%d\n", error);
+}
+#endif
+
+#if __has_include("pearl_wallpaper_limits.inc")
+#include "pearl_wallpaper_limits.inc"
+
+static void install_wallpaper_limits(void)
+{
+    for (unsigned i = 0; i < sizeof(wallpaper_limits) / sizeof(wallpaper_limits[0]); ++i) {
+        const struct pearl_gpu_asset *original = &wallpaper_limits[i][0];
+        const struct pearl_gpu_asset *updated = &wallpaper_limits[i][1];
+        int error = activate_file(original->path, original, updated);
+        printf("PearlWallpaper: memory policy %s activation error=%d\n", original->path, error);
+    }
+}
+#endif
+
+#if __has_include("pearl_wallpaper_media.inc")
+#include "pearl_wallpaper_media.inc"
+
+static void install_wallpaper_media(void)
+{
+    unsigned char *binary = kalloc_data(wallpaper_media_binary.raw_bytes, Z_WAITOK);
+    int error = binary ? decode_asset(&wallpaper_media_binary, binary) : ENOMEM;
+    if (!error) error = install_file(&wallpaper_media_binary, binary);
+    if (!error) error = activate_cache(&wallpaper_media_cache_original, &wallpaper_media_cache_update);
+    if (binary) kfree_data(binary, wallpaper_media_binary.raw_bytes);
+    printf("PearlWallpaper: mediaserverd prewarm component activation error=%d\n", error);
+}
+#endif
+
+#if __has_include("pearl_statusbar_update.inc")
+#include "pearl_statusbar_update.inc"
+
+static void install_statusbar_update(void)
+{
+    int error = activate_file("/usr/lib/pearl/libpearl-statusbar.dylib",
+        &statusbar_original, &statusbar_update);
+    printf("PearlStatusBar: offset component activation error=%d\n", error);
+}
+#endif
 
 static int upgrade_test(const struct pearl_gpu_asset *original, const struct pearl_gpu_asset *updated)
 {
@@ -424,6 +537,7 @@ static int upgrade_root(const struct pearl_gpu_asset *updated)
     vnode_t target = NULL, stage = NULL;
     struct pearl_gpu_asset staged = *updated;
     unsigned char digest[32];
+    uint64_t previous_bytes = 0;
     unsigned char *fresh = kalloc_data(updated->raw_bytes, Z_WAITOK);
     int error = fresh ? decode_asset(updated, fresh) : ENOMEM;
     int flags = FREAD | FWRITE | O_NOFOLLOW;
@@ -444,13 +558,17 @@ static int upgrade_root(const struct pearl_gpu_asset *updated)
             if (!check_error) goto done;
             if (check_error != EEXIST) error = check_error;
         }
-        if (!error && va.va_data_size != (off_t)PEARL_PREVIOUS_ROOT_BYTES) error = EEXIST;
+        if (!error && va.va_data_size != (off_t)PEARL_PREVIOUS_ROOT_BYTES &&
+            va.va_data_size != (off_t)PEARL_CAPTURED_ROOT_BYTES &&
+            va.va_data_size != (off_t)PEARL_SYSAPPS_PREVIOUS_ROOT_BYTES &&
+            va.va_data_size != (off_t)PEARL_U12_ROOT_BYTES) error = EEXIST;
+        if (!error) previous_bytes = va.va_data_size;
     }
     if (!error) {
-        error = pearl_sha256_file(target, PEARL_PREVIOUS_ROOT_BYTES, digest);
-        if (!error && memcmp(digest, pearl_previous_root_sha256, sizeof(digest))) error = EEXIST;
+        error = pearl_sha256_file(target, previous_bytes, digest);
+        if (!error && !previous_root_matches(previous_bytes, digest)) error = EEXIST;
     }
-    staged.path = "/usr/libexec/gpu-test.pearl-stage-v23";
+    staged.path = PEARL_ROOT_STAGE_PATH;
     if (!error) error = install_file(&staged, fresh);
     if (!error) error = vnode_open(staged.path, flags, 0, 0, &stage, ctx);
     if (!error) error = check_file(stage, fresh, updated->raw_bytes);
@@ -565,8 +683,8 @@ static int check_panvk_backup(const struct pearl_gpu_asset *updated, const unsig
             unsigned char digest[32];
             if (va.va_data_size != PEARL_PREVIOUS_PANVK_BYTES) error = EEXIST;
             else error = pearl_sha256_file(vp, PEARL_PREVIOUS_PANVK_BYTES, digest);
-            if (!error && memcmp(digest, pearl_previous_panvk_sha256, sizeof(digest))) error = EEXIST;
-            if (!error) *kind = 1;
+            if (!error) *kind = previous_panvk_kind(digest);
+            if (!error && !*kind) error = EEXIST;
         }
         if (!error) error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
         int e = vnode_close(vp, flags, ctx);
@@ -647,9 +765,8 @@ static int upgrade_panvk(const struct pearl_gpu_asset *updated, const unsigned c
                 }
                 unsigned char previous_digest[32];
                 if (!error) pearl_sha256_final(&sha, previous_digest);
-                if (!error && memcmp(previous_digest, pearl_previous_panvk_sha256,
-                    sizeof(previous_digest))) error = EEXIST;
-                if (!error) target_previous = 1;
+                if (!error) target_previous = previous_panvk_kind(previous_digest);
+                if (!error && !target_previous) error = EEXIST;
             }
         }
     }
@@ -658,7 +775,7 @@ static int upgrade_panvk(const struct pearl_gpu_asset *updated, const unsigned c
     if (!error) error = check_panvk_backup(updated, fresh, target, &backup_kind);
     if (!error && marker_present && !target_fresh) error = EEXIST;
     if (!error && marker_present) goto done; /* exact bytes and fresh-vnode marker */
-    if (!error && target_previous && backup_kind == 2) error = EEXIST;
+    if (!error && target_previous && backup_kind && backup_kind != target_previous) error = EEXIST;
     if (!error) error = install_file(&staged, fresh);
     if (!error && target) {
         snapshot = target_previous ? old : fresh;
@@ -725,7 +842,7 @@ done:
     if (marker_held) vnode_put(marker_vp);
     if (replacement_held) vnode_put(replacement);
     if (old) kfree_data(old, PEARL_PREVIOUS_PANVK_BYTES);
-    printf("YukinoXNU: PanVK ra3 upgrade error=%d\n", error);
+    printf("YukinoXNU: PanVK ra4 upgrade error=%d\n", error);
     return error;
 }
 
@@ -737,6 +854,21 @@ void pearl_gpu_install(void)
     PE_parse_boot_argn("yukino-gpu-probe", &probe, sizeof(probe));
     PE_parse_boot_argn("yukino-metal-replace", &replace, sizeof(replace));
     PE_parse_boot_argn("ymr", &replace, sizeof(replace));
+#if __has_include("pearl_statusbar_update.inc")
+    if (writable == 1) install_statusbar_update();
+#endif
+#if __has_include("pearl_wallpaper_update.inc")
+    if (writable == 1) install_wallpaper_update();
+#endif
+#if __has_include("pearl_wallpaper_metal.inc")
+    if (writable == 1) install_wallpaper_metal();
+#endif
+#if __has_include("pearl_wallpaper_limits.inc")
+    if (writable == 1) install_wallpaper_limits();
+#endif
+#if __has_include("pearl_wallpaper_media.inc")
+    if (writable == 1) install_wallpaper_media();
+#endif
     if (enabled != 1 || writable != 1 || probe != 9) return;
     printf("YukinoXNU: GPU userland installer entered after root mount\n");
     if (replace == 1) remove_previous_gpu_files();
