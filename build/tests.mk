@@ -207,7 +207,11 @@ out/tests/wifi_nvram_test: build/tests/wifi_nvram_test.c application/wifi/nvram.
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined $(APP_INCLUDE_FLAGS) $(filter %.c,$^) -o $@
 
-test: out/tests/ext4_test out/tests/wifi_nvram_test
+out/tests/pearl_nv_test: build/tests/pearl_nv_test.c application/wifi/pearl_nv.c application/wifi/nvram.c application/include/lk/pearl_nv.h application/include/lk/wifi_nvram.h
+	@mkdir -p $(@D)
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -O2 -g -fsanitize=address,undefined $(APP_INCLUDE_FLAGS) $(filter %.c,$^) -o $@
+
+test: out/tests/ext4_test out/tests/wifi_nvram_test out/tests/pearl_nv_test
 
 out/tests/wifi_ios_test: build/tests/wifi_ios_test.c application/wifi/ios.c application/include/lk/wifi_ios.h
 	@mkdir -p $(@D)

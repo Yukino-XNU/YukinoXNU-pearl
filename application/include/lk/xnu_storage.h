@@ -14,4 +14,5 @@ int lk_xnu_platform_ufs_power(const struct lk_dma_io *,struct lk_ufs_power_state
  * the native storage sleep mutex, sharing the existing serialized DMA owner. */
 struct lk_native_partition {lk_u64 first,count,bytes;unsigned block_size;};
 int yukino_storage_partition_open(const char *,struct lk_native_partition *);
+int yukino_storage_partition_open_index(unsigned,struct lk_native_partition *);
 int yukino_storage_partition_read(void *,lk_u64,unsigned,void *);

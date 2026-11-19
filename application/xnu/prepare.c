@@ -85,8 +85,9 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
     if(development){
         lk_u32 development=0,security=1;
         /* MobileGestalt uses these identity inputs when hashing a local app
-         * installation ID. Without them it waits for absent Apple radios.
-         * No network service, hardware capability or real MAC is published. */
+         * installation ID. These are development fallbacks only; the nvdata
+         * reader overrides them with the factory MACs when storage is ready.
+         * No network service or hardware capability is declared here. */
         if(lk_adt_property(&w,"mac-address-wifi0",lk_ios_development_wifi,6) ||
            lk_adt_property(&w,"mac-address-bluetooth0",lk_ios_development_bluetooth,6))return -1;
         if(lk_adt_property(&w,"certificate-production-status",&development,4) ||

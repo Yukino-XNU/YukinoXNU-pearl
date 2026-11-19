@@ -63,6 +63,23 @@ int yukino_storage_partition_open(const char *name,struct lk_native_partition *o
     }
     lck_mtx_unlock(&storage_lock);return e;
 }
+int yukino_storage_partition_open_index(unsigned index,struct lk_native_partition *out)
+{
+    if(!out)return LK_BLOCK_INVALID;
+    *out=(struct lk_native_partition){0};
+    lck_mtx_lock(&storage_lock);
+    int e=LK_BLOCK_NOT_FOUND;
+    if(storage.initialized && !storage.error && storage.source.read){
+        struct lk_gpt_partition p;
+        e=lk_gpt_find_index(&storage.source,index,storage.scratch,sizeof(storage.scratch),&p);
+        if(!e){
+            if(!p.count || p.first>storage.source.count || p.count>storage.source.count-p.first ||
+               p.count>~(lk_u64)0/storage.source.size)e=LK_BLOCK_INVALID;
+            else *out=(struct lk_native_partition){p.first,p.count,p.count*storage.source.size,storage.source.size};
+        }
+    }
+    lck_mtx_unlock(&storage_lock);return e;
+}
 int yukino_storage_partition_read(void *context,lk_u64 offset,unsigned bytes,void *out)
 {
     const struct lk_native_partition *p=context;
@@ -634,7 +651,14 @@ int yukino_storage_rootdev(dev_t *device)
     if (!device) return EINVAL;
     int error=initialize();
     storage.error=error;
-    if (!error) *device=storage.device;
+    if (!error) {
+        /* The bsd_init storage probe is a no-op without the explicit probe
+         * boot arg; this is the first point where the GPT and ext4 reader are
+         * guaranteed to have a live storage.source. */
+        extern int pearl_nv_probe(void);
+        pearl_nv_probe();
+        *device=storage.device;
+    }
     return error;
 }
 void yukino_storage_probe(void)

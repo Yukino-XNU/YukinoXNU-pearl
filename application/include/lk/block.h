@@ -27,6 +27,10 @@ struct lk_gpt_check {
 };
 struct lk_gpt_report { struct lk_gpt_check primary, backup; int used_backup; };
 int lk_gpt_find(const struct lk_block *, const char *, void *, lk_u32, struct lk_gpt_partition *);
+/* Index is zero-based and names the GPT entry, not the 1-based Android
+ * by-name partition number. Used only as a bounded fallback for nvdata. */
+int lk_gpt_find_index(const struct lk_block *, unsigned, void *, lk_u32,
+                      struct lk_gpt_partition *);
 int lk_gpt_find_report(const struct lk_block *, const char *, void *, lk_u32,
                        struct lk_gpt_partition *, struct lk_gpt_report *);
 

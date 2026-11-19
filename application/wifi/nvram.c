@@ -31,6 +31,28 @@ int lk_wifi_nvram_open(const void *data,unsigned size,struct lk_wifi_nvram *out)
     if(!n.used || n.tags<1)return -5;
     *out=n;return 0;
 }
+int lk_wifi_nvram_fragment(const void *data,unsigned size,unsigned index,
+                           void *output,unsigned capacity,unsigned *used)
+{
+    if(!data || !output || !used || size<2048 || index>=256)return -1;
+    const unsigned char *p=data;
+    if(p[256] || u16(p+257)<3 || p[259]>1)return -5;
+    unsigned at=256,start=0;
+    for(unsigned i=0;i<index;++i){
+        if(at>size-3)return -1;
+        unsigned length=u16(p+at+1);
+        if(length>size-at-3)return -1;
+        at+=3+length;start=at;
+    }
+    if(at>size-3)return -1;
+    unsigned length=u16(p+at+1);
+    if(length>size-at-3)return -1;
+    unsigned end=at+3+length,bytes=end-start;
+    if(!bytes || bytes>capacity || bytes>LK_WIFI_NVRAM_FRAGMENT)return -1;
+    unsigned char *o=output;
+    for(unsigned i=0;i<bytes;++i)o[i]=p[start+i];
+    *used=bytes;return 0;
+}
 int lk_wifi_nvram_packet(const void *data,unsigned size,unsigned index,unsigned seq,
                          void *output,unsigned capacity,unsigned *used)
 {

@@ -15,3 +15,7 @@ int lk_wifi_nvram_open(const void *,unsigned,struct lk_wifi_nvram *);
  * RF or declare calibration complete. */
 int lk_wifi_nvram_packet(const void *,unsigned,unsigned index,unsigned seq,
                          void *,unsigned,unsigned *used);
+/* Raw CMD_NVRAM_FRAGMENT payload: first fragment includes the 256-byte fixed
+ * header, later fragments carry one TLV. Output is not padded. */
+int lk_wifi_nvram_fragment(const void *,unsigned,unsigned,
+                           void *,unsigned,unsigned *used);
