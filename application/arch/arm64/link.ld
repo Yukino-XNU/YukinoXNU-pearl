@@ -65,6 +65,14 @@ SECTIONS
         __gpu_csf_pool_end = .;
     } :data
     .gpu_csf_tail : { BYTE(0); . = ALIGN(16); } :data
+    /* Raw Android arm64 Image. The bootloader decompresses it as part of the
+     * LK Image; chainload copies it down to 0x40000000 after the menu. */
+    .android_image : {
+        . = ALIGN(0x1000);
+        __android_image_start = .;
+        KEEP(*(.android_image))
+        __android_image_end = .;
+    } :data
     __image_end = .;
     /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
 }

@@ -27,13 +27,22 @@ struct lk_memu {
     lk_u32 count, selected;
     int committed;
     /* Optional idle poll while waiting for input. It may publish a deferred
-     * console scroll but must not print, allocate or block. */
+     * console scroll or repaint an idle UI region, but must not print,
+     * allocate or block. */
     void (*idle)(void *context);
     void *idle_context;
+    /* Optional graphical renderer. When set, it owns the framebuffer and the
+     * text renderer is only used as the fallback. */
+    void (*render)(const struct lk_memu *, void *);
+    void *render_context;
+    const char *notice;
 };
 int lk_memu_open(struct lk_memu *menu, const struct lk_memu_entry *entries, lk_u32 count);
 enum lk_memu_action lk_memu_step(struct lk_memu *menu, enum lk_memu_key key);
 void lk_memu_render(const struct lk_memu *menu);
+void lk_memu_render_miuix(const struct lk_memu *menu, void *context);
+/* Hides the key hint bar after the idle timeout; safe as menu->idle. */
+void lk_memu_idle_miuix(void *context);
 /* Nonblocking, edge-triggered device input. -2 means no verified backend.
  * A held key must not repeat confirmation. No kernel preparation here. */
 int lk_device_memu_input_init(void);

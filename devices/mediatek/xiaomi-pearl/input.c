@@ -144,15 +144,9 @@ enum lk_memu_key lk_device_memu_poll(void)
             if (!(status & PMIC_HOME_BIT)) pressed |= LK_KEY_UP;
         }
     }
-    /* A failed sample must never become a release/press confirmation edge. */
-    enum lk_memu_key key = lk_key_edges_update(&edges, invalid ? ~0U : pressed, now);
-    if (key != LK_MEMU_NONE) {
-        lk_puts("YukinoXNU: key top="); lk_puthex(status);
-        lk_puts(" sta="); lk_puthex(sta);
-        lk_puts(" mem="); lk_puthex(mem);
-        lk_puts(" -> ");
-        lk_puts(key == LK_KEY_UP ? "volume-up" : key == LK_KEY_DOWN ? "volume-down" : "power");
-        lk_puts("\n");
-    }
-    return key;
+    /* A failed sample must never become a release/press confirmation edge.
+     * Nothing is printed here: the graphical menu owns the framebuffer and a
+     * key event must only move the selection, never scroll a log line over
+     * the page. The edge is deliberately silent on every output channel. */
+    return lk_key_edges_update(&edges, invalid ? ~0U : pressed, now);
 }

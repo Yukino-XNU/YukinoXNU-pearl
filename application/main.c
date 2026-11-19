@@ -9,6 +9,7 @@
 #include <lk/hardware.h>
 #include <lk/smp.h>
 #include <lk/memu.h>
+#include <lk/pearl_android.h>
 #include <lk/xnu.h>
 #include <lk/xnu_payload.h>
 #include <lk/xnu_trace.h>
@@ -118,7 +119,7 @@ static struct lk_hardware_info hardware;
 static struct lk_smp_result smp_result;
 static struct lk_xnu_boot xnu_boot;
 static struct lk_memu boot_menu;
-static struct lk_memu_entry boot_entry;
+static struct lk_memu_entry boot_entries[2];
 #if defined(LK_XNU_BOOTSTRAP) && defined(LK_DEBUG)
 static void trace_hex(char *p, lk_u64 v)
 {
@@ -255,6 +256,18 @@ static _Noreturn void lk_halt(void)
     }
 }
 
+/* Local wrapper keeps the function pointer in the same translation unit and
+ * avoids a GOT entry in the PIE bootloader. */
+static void render_miuix(const struct lk_memu *menu, void *context)
+{
+    lk_memu_render_miuix(menu, context);
+}
+
+static void render_idle(void *context)
+{
+    lk_memu_idle_miuix(context);
+}
+
 /* Menu idle: publish a coalesced console scroll once its window expires. */
 static void menu_idle(void *context)
 {
@@ -321,9 +334,11 @@ static void inspect_fdt(lk_u64 address)
                 lk_simplefb_set_present(&framebuffer_console, present_console, 0);
 #endif
             if (counter_frequency) lk_simplefb_set_clock(&framebuffer_console, lk_cpu_ticks);
-            /* Bursts shift the panel at most once per 100ms (or 16 lines). */
+            /* Refresh partial scroll batches at 60Hz so the log advances like
+             * a virtual console instead of jumping once every 100ms. A full
+             * 16-line batch still publishes immediately. */
             lk_simplefb_set_scroll_batch(&framebuffer_console,
-                                         counter_frequency >= 10 ? counter_frequency / 10 : 0);
+                                         counter_frequency >= 60 ? counter_frequency / 60 : 0);
             /* The console is the dominant MMIO writer. Map it normal
              * non-cacheable so stores can combine; the D-cache stays off so
              * the XNU handoff needs no cache maintenance. */
@@ -768,17 +783,26 @@ static _Noreturn void main_continue(void)
     /* Republish the previous boot's tail at the very end of LK output so a
      * hung handoff leaves the breadcrumbs visible next to the XNU banner. */
     report_last_pstore();
-    boot_entry = (struct lk_memu_entry){.name =
-#ifdef LK_XNU_BOOTSTRAP
-        "XNU (native SMP)",
-#else
-        "XNU",
-#endif
+    boot_entries[0] = (struct lk_memu_entry){.name = "Android",
+        .boot = lk_pearl_android_enter, .context = (void *)boot_tree.data};
+    boot_entries[1] = (struct lk_memu_entry){.name = "iOS",
         .unavailable = xnu_boot.unavailable,
-                                       .boot = lk_xnu_enter, .context = &xnu_boot};
-    if (lk_memu_open(&boot_menu, &boot_entry, 1)) lk_halt();
-    boot_menu.idle = menu_idle;
-    boot_menu.idle_context = &framebuffer_console;
+        .boot = lk_xnu_enter, .context = &xnu_boot};
+    if (lk_memu_open(&boot_menu, boot_entries, 2)) lk_halt();
+    /* Default to the real XNU/iOS path; Android is a chainload target. */
+    boot_menu.selected = 1;
+    if ((lk_boot_status.framebuffer_status == 1 ||
+         lk_boot_status.framebuffer_status == 4) && framebuffer_console.pixels) {
+        /* The graphical menu owns the framebuffer. No deferred console scroll
+         * may repaint over it while the menu waits for input. */
+        boot_menu.render = render_miuix;
+        boot_menu.render_context = &framebuffer_console;
+        boot_menu.idle = render_idle;
+        boot_menu.idle_context = &framebuffer_console;
+    } else {
+        boot_menu.idle = menu_idle;
+        boot_menu.idle_context = &framebuffer_console;
+    }
     lk_boot_status.stage = LK_STAGE_MENU;
     lk_debug_event("menu.stage", lk_boot_status.stage);
     lk_memu_run(&boot_menu);

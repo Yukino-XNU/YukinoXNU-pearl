@@ -137,10 +137,12 @@ endif
 XNU_BUNDLE ?=
 WIFI_FIRMWARE_BUNDLE ?=
 GPU_CSF_BUNDLE ?=
+ANDROID_IMAGE_BUNDLE ?=
 BUNDLE_SUFFIX := $(if $(strip $(XNU_BUNDLE)),-xnu-bundle)
 WIFI_SUFFIX := $(if $(strip $(WIFI_FIRMWARE_BUNDLE)),-wifi-bundle)
 GPU_SUFFIX := $(if $(strip $(GPU_CSF_BUNDLE)),-csf-bundle)
-OUT := out/$(DEVICE)/$(TOOLCHAIN)$(DIAGNOSTIC_SUFFIX)$(BUNDLE_SUFFIX)$(WIFI_SUFFIX)$(GPU_SUFFIX)$(DEBUG_SUFFIX)
+ANDROID_SUFFIX := $(if $(strip $(ANDROID_IMAGE_BUNDLE)),-android-image)
+OUT := out/$(DEVICE)/$(TOOLCHAIN)$(DIAGNOSTIC_SUFFIX)$(BUNDLE_SUFFIX)$(WIFI_SUFFIX)$(GPU_SUFFIX)$(ANDROID_SUFFIX)$(DEBUG_SUFFIX)
 QEMU_OUT := out/qemu-virt/$(TOOLCHAIN)$(DEBUG_SUFFIX)
 SOURCES := application/arch/arm64/entry.S application/arch/arm64/exception.c application/main.c $(MODULE_SOURCES) \
            $(PLATFORM_SOURCES) $(DEVICE_SOURCES)
@@ -175,6 +177,14 @@ $(OUT)/gpu-csf.o: $(GPU_CSF_BUNDLE) force-gpu-csf-bundle build/prepare-pearl-csf
 	python3 build/prepare-pearl-csf.py "$<"
 	$(OBJCOPY) -I binary -O elf64-littleaarch64 -B aarch64 \
 		--rename-section .data=.gpu_csf,alloc,load,readonly,data,contents "$<" "$@"
+endif
+ifneq ($(strip $(ANDROID_IMAGE_BUNDLE)),)
+OBJECTS += $(OUT)/android-image.o
+.PHONY: force-android-image-bundle
+$(OUT)/android-image.o: $(ANDROID_IMAGE_BUNDLE) force-android-image-bundle | toolchain
+	@mkdir -p $(@D)
+	$(OBJCOPY) -I binary -O elf64-littleaarch64 -B aarch64 \
+		--rename-section .data=.android_image,alloc,load,readonly,data,contents "$<" "$@"
 endif
 DEPFILES := $(OBJECTS:.o=.d) $(OUT)/build/tests/exception_entry.c.d $(OUT)/build/tests/smp_entry.c.d $(OUT)/build/tests/main_handoff.c.d
 DEPFILES += $(OUT)/build/tests/menu_entry.c.d

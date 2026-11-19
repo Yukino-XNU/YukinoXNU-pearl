@@ -1,5 +1,7 @@
 #include <lk/memu.h>
 #include <lk/log.h>
+#include <lk/simplefb.h>
+#include <lk/simplefb_draw.h>
 
 void lk_memu_render(const struct lk_memu *menu)
 {
@@ -16,10 +18,16 @@ void lk_memu_render(const struct lk_memu *menu)
     lk_puts("Volume +/-: select | Power: boot\n");
 }
 
+static void draw_menu(struct lk_memu *menu)
+{
+    if (menu->render) menu->render(menu, menu->render_context);
+    else lk_memu_render(menu);
+}
+
 _Noreturn void lk_memu_run(struct lk_memu *menu)
 {
     int input = lk_device_memu_input_init();
-    lk_memu_render(menu);
+    draw_menu(menu);
     if (input) {
         lk_puts("YukinoXNU: menu input unavailable on this device\n");
         for (;;) __asm__ volatile("wfe");
@@ -27,14 +35,34 @@ _Noreturn void lk_memu_run(struct lk_memu *menu)
     for (;;) {
         enum lk_memu_key key = lk_device_memu_poll();
         enum lk_memu_action action = lk_memu_step(menu, key);
-        if (action == LK_MEMU_REDRAW) lk_memu_render(menu);
+        if (action == LK_MEMU_REDRAW) {
+            menu->notice = 0;
+            draw_menu(menu);
+        }
         if (action == LK_MEMU_BLOCKED) {
-            lk_puts("YukinoXNU: cannot boot: ");
             const char *reason = menu->entries[menu->selected].unavailable;
-            lk_puts(reason ? reason : "handoff missing"); lk_puts("\n");
+            menu->notice = reason ? reason : "handoff missing";
+            if (menu->render) {
+                draw_menu(menu);
+            } else {
+                lk_puts("YukinoXNU: cannot boot: ");
+                lk_puts(menu->notice); lk_puts("\n");
+            }
         }
         if (action == LK_MEMU_BOOT) {
             const struct lk_memu_entry *entry = &menu->entries[menu->selected];
+            /* Hand the panel from the menu to the boot log. Clear the menu
+             * once and reset the text cursor, so boot output starts at the
+             * top instead of over the selection page. */
+            if (menu->render && menu->render_context) {
+                struct lk_fb_console *fb = menu->render_context;
+                if (fb && fb->pixels) {
+                    lk_fb_fill_rect(fb, 0, 0, (int)fb->framebuffer.width,
+                                    (int)fb->framebuffer.height, 0x000000U);
+                    lk_simplefb_discard_pending(fb);
+                    fb->column = fb->row = 0;
+                }
+            }
             entry->boot(entry->context);
             /* A returning kernel/handoff is a failure, never an automatic retry. */
             lk_puts("YukinoXNU: kernel handoff unexpectedly returned\n");

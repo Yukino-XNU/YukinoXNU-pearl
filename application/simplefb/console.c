@@ -336,8 +336,24 @@ static void pending_flush(struct lk_fb_console *console)
     console->pending_scroll = 0;
     console->pending_since = 0;
     console->preview_clear = 0;
+    /* A batch shift is a scroll too. Without this timestamp the next line
+     * looks like a lonely line after a long idle and immediately moves the
+     * whole panel again, defeating the next batch. */
+    console->last_line = clock_now(console);
     console->row = console->rows - 1;
     console->dirty = 1;
+}
+
+void lk_simplefb_discard_pending(struct lk_fb_console *console)
+{
+    if (!console) return;
+    console->pending_scroll = 0;
+    console->pending_since = console->last_line = 0;
+    console->preview_clear = 0;
+    console->line_length = 0;
+    /* A queued background clear would erase the page just painted. */
+    console->clear_from = 0;
+    console->dirty = 0;
 }
 
 void lk_simplefb_set_scroll_batch(struct lk_fb_console *console, lk_u64 interval_ticks)
