@@ -802,12 +802,14 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 	if (!strcmp(rdBootVar,"yukino0")) {
 		extern int yukino_storage_rootdev(dev_t *);
 		extern void pearl_usb_probe(void);
+		extern void pearl_cpufreq_probe(void);
 		extern void pearl_gpu_probe_start(void);
 		extern void pearl_scp_probe_start(void);
 		OSSafeReleaseNULL(matching);
 		int error=yukino_storage_rootdev(root);
 		if (error) panic("YukinoXNU: block root unavailable: %d",error);
 		pearl_usb_probe();
+		pearl_cpufreq_probe();
 		pearl_gpu_probe_start();
 		pearl_scp_probe_start();
 		strlcpy(rootName,"yukino0",rootNameSize);
