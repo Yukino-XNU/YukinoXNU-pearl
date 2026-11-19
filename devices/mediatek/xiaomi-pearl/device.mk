@@ -5,9 +5,11 @@ DEVICE_ALIASES := pearl
 DEVICE_CODENAME := pearl
 # 1080x2460 ~6.6-inch panel: the iOS display node needs a non-zero DPI.
 DISPLAY_DPI := 407
-# iOS 16 status-bar layout profile, scaled in full to the 1080x2460 scanout.
+# Retain the iPhone X's 375-point width/status-bar profile. The 854-point
+# canvas height matches Pearl's panel ratio to within 0.02%, avoiding the
+# visibly tall UI produced by stretching the original 812-point canvas.
 DISPLAY_CANVAS_WIDTH := 1125
-DISPLAY_CANVAS_HEIGHT := 2436
+DISPLAY_CANVAS_HEIGHT := 2562
 DISPLAY_CANVAS_DPI := 458
 # ramoops console zone on pearl (live DT mblock-10-pstore + kernel cmdline):
 #   mem_address=0x48090000 mem_size=0xe0000 console_size=0x40000
@@ -71,9 +73,13 @@ XNU_DEVICE_SOURCES += application/include/lk/pearl_scp.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_sensors.h
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/sensor_values.c
 XNU_DEVICE_SOURCES += application/hid/pearl_sensors.cpp
+# Read-only MT6895 CPU frequency-domain snapshot.
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_cpufreq.c
 # Opt-in MT6895 GPU snapshot and GPUEB power handshake.
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_gpu.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_gpueb.c
+XNU_DEVICE_SOURCES += application/include/lk/pearl_clock.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_dyld_policy.h
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_csf.c
 XNU_DEVICE_SOURCES += application/gpu/pearl_csf.c
 XNU_DEVICE_SOURCES += application/gpu/pearl_native.cpp

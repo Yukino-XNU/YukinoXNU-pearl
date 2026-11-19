@@ -606,6 +606,13 @@ def main():
     if any(character.isspace() for character in str(ROOT)):
         parser.error("XNU's upstream makefiles require a workspace path without whitespace")
     OUT.mkdir(parents=True, exist_ok=True)
+    # Compiler and linker intermediates can exceed the host's /tmp tmpfs.
+    # Keep them beside this product's build output, including Python tempfiles.
+    import tempfile
+    native_tmp = OUT / "tmp"
+    native_tmp.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(native_tmp)
+    tempfile.tempdir = str(native_tmp)
     TOOLS.mkdir(parents=True, exist_ok=True)
     with (TOOLS / ".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
