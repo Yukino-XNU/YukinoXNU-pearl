@@ -13,18 +13,33 @@ CC = os.environ.get('HOST_CC', 'cc')
 FLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-g', '-pthread']
 
 
-def build_and_run(sources, extra=()):
+def build_and_run(sources, extra=(), framework_stubs=False):
     directory = ROOT / 'out/tests/pearl-audio-hal'
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         binary = Path(tmp) / 't'
+        includes = []
+        if framework_stubs:
+            for name in ('CoreFoundation/CoreFoundation.h', 'CoreFoundation/CFPlugInCOM.h',
+                         'CoreAudioTypes/CoreAudioTypes.h', 'mach/mach_time.h'):
+                header = Path(tmp) / name
+                header.parent.mkdir(parents=True, exist_ok=True)
+                header.write_text('#include "pearl_audio_hal_framework_stubs.h"\n')
+            includes = ['-I', tmp, '-I', str(ROOT / 'build/tests')]
         subprocess.run([CC, *FLAGS, *extra, '-I', str(ROOT / 'application/include'),
+                        *includes,
                         *map(str, sources), '-o', str(binary)], check=True,
                        capture_output=True, text=True)
         return subprocess.run([str(binary)], capture_output=True, text=True)
 
 
 class AudioHalTests(unittest.TestCase):
+    def test_driver_accepts_public_writemix_and_writes_pcm(self):
+        r = build_and_run([ROOT / 'build/tests/pearl_audio_driver_test.c'],
+                          ['-O1', '-fsanitize=address,undefined'], framework_stubs=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('public rite -> production HAL -> s16 device write ok', r.stdout)
+
     def test_core_ring_clock_and_conversion(self):
         for sanitize in ('-fsanitize=address,undefined', '-fsanitize=thread'):
             with self.subTest(sanitize=sanitize):

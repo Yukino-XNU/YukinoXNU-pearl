@@ -162,7 +162,7 @@ enum {
     kAudioDeviceTransportTypeBuiltIn = PEARL_FCC('b', 'l', 't', 'n'),
     kAudioStreamTerminalTypeSpeaker = PEARL_FCC('s', 'p', 'k', 'r'),
 
-    kAudioServerPlugInIOOperationWriteMix = PEARL_FCC('w', 'm', 'i', 'x'),
+    kAudioServerPlugInIOOperationWriteMix = PEARL_FCC('r', 'i', 't', 'e'),
 
     kAudioHardwareNoError = 0,
     kAudioHardwareNotRunningError = PEARL_FCC('s', 't', 'o', 'p'),

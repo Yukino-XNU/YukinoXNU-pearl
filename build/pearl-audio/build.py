@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build PearlAudio.driver and the kernel bundle that installs it.
 
-Outputs (out/pearl/audio-hal/):
+Default outputs (out/pearl/audio-hal/; override with --output):
   PearlAudio.driver/{PearlAudio,Info.plist}  ad-hoc signed arm64 iOS 16 bundle
   pearl_audio_bundle.c                       linked by device.mk when present
-  build.json                                 sizes and sha256 of both files
+  build.json                                 output and input source hashes
 """
 import argparse
 import hashlib
@@ -45,15 +45,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--sdk', type=Path, default=Path('/home/mytiantian/theos/sdks/iPhoneOS16.5.sdk'))
     ap.add_argument('--compiler', type=Path, default=Path('/usr/bin/clang-23'))
+    ap.add_argument('--output', type=Path, default=OUT,
+                    help='output directory (default: out/pearl/audio-hal)')
     args = ap.parse_args()
-    bundle = OUT / 'PearlAudio.driver'
+    output = args.output.resolve()
+    inputs = {name: (SRC / name).read_bytes() for name in ('Driver.c', 'hal.h', 'core.h', 'build.py')}
+    bundle = output / 'PearlAudio.driver'
     bundle.mkdir(parents=True, exist_ok=True)
     exe = bundle / 'PearlAudio'
-    subprocess.run([str(args.compiler), '-target', 'arm64-apple-ios16.0', '-isysroot', str(args.sdk),
-                    '-O2', '-g0', '-std=c11', '-Wall', '-Wextra', '-Werror', '-bundle',
-                    '-fuse-ld=lld', '-B' + str(args.compiler.parent), '-Wl,-adhoc_codesign',
-                    '-Wl,-dead_strip', '-Wl,-x', '-framework', 'CoreFoundation',
-                    str(SRC / 'Driver.c'), '-o', str(exe)], check=True)
+    build_command = [str(args.compiler), '-target', 'arm64-apple-ios16.0', '-isysroot', str(args.sdk),
+                     '-O2', '-g0', '-std=c11', '-Wall', '-Wextra', '-Werror', '-bundle',
+                     '-fuse-ld=lld', '-B' + str(args.compiler.parent), '-Wl,-adhoc_codesign',
+                     '-Wl,-dead_strip', '-Wl,-x', '-framework', 'CoreFoundation',
+                     str(SRC / 'Driver.c'), '-o', str(exe)]
+    subprocess.run(build_command, check=True)
+    if any((SRC / name).read_bytes() != data for name, data in inputs.items()):
+        raise RuntimeError('audio build inputs changed during compilation; rebuild before using the output')
     (bundle / 'Info.plist').write_bytes(info_plist())
     files = [('PearlAudio', exe.read_bytes(), 0o755),
              ('Info.plist', (bundle / 'Info.plist').read_bytes(), 0o644)]
@@ -65,12 +72,21 @@ def main():
         '{"%s",file%d,%d,0%o}' % (name, i, len(data), mode) for i, (name, data, mode) in enumerate(files)))
     source.append('unsigned pearl_audio_hal_bundle(const struct pearl_audio_hal_file **out)'
                   '{*out=files;return %d;}' % len(files))
-    (OUT / 'pearl_audio_bundle.c').write_text('\n'.join(source) + '\n')
+    bundle_source = ('\n'.join(source) + '\n').encode()
+    (output / 'pearl_audio_bundle.c').write_bytes(bundle_source)
     record = {name: {'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest(), 'mode': oct(mode)}
               for name, data, mode in files}
-    record['driver_source_sha256'] = hashlib.sha256((SRC / 'Driver.c').read_bytes()).hexdigest()
+    record['sources'] = {str((SRC / name).relative_to(ROOT)): {
+        'bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()
+    } for name, data in inputs.items()}
+    record['driver_source_sha256'] = record['sources']['build/pearl-audio/Driver.c']['sha256']
+    record['generated_bundle_source'] = {
+        'bytes': len(bundle_source), 'sha256': hashlib.sha256(bundle_source).hexdigest()
+    }
+    record['build_command'] = build_command
+    record['output_directory'] = str(output)
     record['install_path'] = '/System/Library/Audio/Plug-Ins/HAL/PearlAudio.driver'
-    (OUT / 'build.json').write_text(json.dumps(record, indent=2) + '\n')
+    (output / 'build.json').write_text(json.dumps(record, indent=2) + '\n')
     print(json.dumps(record))
 
 
