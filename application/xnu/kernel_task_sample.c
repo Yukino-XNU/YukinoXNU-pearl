@@ -3,12 +3,14 @@
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <kern/misc_protos.h>
+#include <kern/clock.h>
 #include <mach/arm/thread_status.h>
 #include <vm/vm_map.h>
 #include <vm/vm_shared_region.h>
 
 extern kern_return_t thread_get_state(thread_t, int, thread_state_t, mach_msg_type_number_t *);
 void yukino_sample_task(const char *, int, task_t);
+__attribute__((target("no-neon,no-fp-armv8")))
 void yukino_sample_task(const char *name, int pid, task_t task)
 {
     task_reference(task);
@@ -46,6 +48,23 @@ void yukino_sample_task(const char *name, int pid, task_t task)
             }
             if(n)printf("%s\n",line);
         }else printf("SAMPLE %s t%u state unavailable=%d\n",name,i,result);
+        if(!strcmp(name,"pearl-varstore")){
+            /* Observe the user's saved double bits without using the FPU
+             * in the kernel. d8 is the watch uptime and d10 its deadline
+             * in the already deployed a4 helper, as its disassembly shows. */
+            arm_neon_state64_t neon;
+            mach_msg_type_number_t neon_size=ARM_NEON_STATE64_COUNT;
+            kern_return_t neon_result=thread_get_state(threads[i],ARM_NEON_STATE64,
+                (thread_state_t)&neon,&neon_size);
+            if(neon_result==KERN_SUCCESS){
+                uint64_t bits[64];
+                __builtin_memcpy(bits,&neon,sizeof(bits));
+                printf("SAMPLE %s t%u neon d0=%#llx d8=%#llx d9=%#llx d10=%#llx ticks=%llu\n",
+                    name,i,(unsigned long long)bits[0],(unsigned long long)bits[16],
+                    (unsigned long long)bits[18],(unsigned long long)bits[20],
+                    (unsigned long long)mach_absolute_time());
+            }else printf("SAMPLE %s t%u neon unavailable=%d\n",name,i,neon_result);
+        }
         thread_deallocate(threads[i]);
     }
     task_deallocate(task);

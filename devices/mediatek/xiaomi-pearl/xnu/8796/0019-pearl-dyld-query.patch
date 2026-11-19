@@ -1,0 +1,73 @@
+--- a/bsd/kern/yukino_amfi.c
++++ b/bsd/kern/yukino_amfi.c
+@@ -15,6 +15,8 @@
+ #include <pexpert/pexpert.h>
+ #include <sys/mount.h>
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <lk/pearl_dyld_policy.h>
+ #include <sys/priv.h>
+ #include <sys/systm.h>
+ #include <sys/ubc_internal.h>
+@@ -323,6 +325,49 @@
+ };
+ static mac_policy_handle_t yukino_sandbox_handle;
+ 
++/* dyld's query is separate from the native signature/entitlement policy.
++ * It must find the literal AMFI policy name. Only the fixed development UI
++ * processes may use their inserted library, and all code-page verification
++ * remains in the existing native root policy. */
++static int pearl_dyld_query(struct proc *p,int call,user_addr_t argument)
++{
++    if(call!=PEARL_DYLD_POLICY_CALL)return ENOPOLICY;
++    struct { uint64_t input,output_address; } request;
++    int error=copyin(argument,&request,sizeof(request));
++    if(error)return error;
++    if(request.input&~UINT64_C(6))return EINVAL;
++    uint64_t flags=0;
++    int program=-1,enabled=0;
++    PE_parse_boot_argn("pearl-ui-inject",&enabled,sizeof(enabled));
++    vnode_t executable=p ? p->p_textvp:NULL;
++    char path[256];int length=sizeof(path);
++    if(executable && !vn_getpath(executable,path,&length))program=pearl_dyld_program(path);
++    if(yukino_ios_enabled() && enabled==1 && program>=0 && !(request.input&4U) &&
++        (proc_getcsflags(p)&(CS_VALID|CS_PLATFORM_BINARY))==(CS_VALID|CS_PLATFORM_BINARY)){
++        mount_t mount=vnode_mount(executable);
++        struct vnode_attr attrs;
++        VATTR_INIT(&attrs);
++        VATTR_WANTED(&attrs,va_uid);VATTR_WANTED(&attrs,va_mode);
++        if(mount && (vfs_flags(mount)&MNT_ROOTFS) && vnode_vtype(executable)==VREG &&
++            !vnode_getattr(executable,&attrs,vfs_context_current()) &&
++            VATTR_IS_SUPPORTED(&attrs,va_uid) && VATTR_IS_SUPPORTED(&attrs,va_mode) &&
++            attrs.va_uid==0 && !(attrs.va_mode&022))flags=PEARL_DYLD_UI_FLAGS;
++    }
++    error=copyout(&flags,(user_addr_t)request.output_address,sizeof(flags));
++    if(program>=0){
++        static unsigned reports[4];
++        if(__atomic_fetch_add(&reports[program],1,__ATOMIC_RELAXED)<8)
++            printf("PearlDyld: program=%d input=%llu flags=%llu status=%d\n",
++                program,(unsigned long long)request.input,(unsigned long long)flags,error);
++    }
++    return error;
++}
++static const struct mac_policy_ops pearl_dyld_ops={.mpo_policy_syscall=pearl_dyld_query};
++static struct mac_policy_conf pearl_dyld_conf={
++    .mpc_name="AMFI",.mpc_fullname="Pearl signed UI dyld query",.mpc_ops=&pearl_dyld_ops,
++};
++static mac_policy_handle_t pearl_dyld_handle;
++
+ static const struct mac_policy_ops yukino_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = yukino_amfi_vnode_check_signature,
+ };
+@@ -343,6 +388,11 @@
+ {
+ 	if (!yukino_ios_enabled()) return;
+ 	int error = mac_policy_register(&yukino_amfi_mac_conf, &yukino_amfi_mac_handle, NULL);
++    int ui=0;
++    if(PE_parse_boot_argn("pearl-ui-inject",&ui,sizeof(ui)) && ui==1){
++        int query_error=mac_policy_register(&pearl_dyld_conf,&pearl_dyld_handle,NULL);
++        printf("PearlDyld: AMFI query policy registration status=%d\n",query_error);
++    }
+ 	printf("YukinoXNU iOS: platform binary policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
+     int enabled=0;

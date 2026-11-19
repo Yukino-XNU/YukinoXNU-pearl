@@ -43,11 +43,12 @@ static int sample_process(proc_t process, __unused void *context)
 
 static void sample_worker(__unused void *context, __unused wait_result_t result)
 {
-    (void)tsleep(&channel,PZERO,"yukinosample",60*hz);
+    /* Capture startup waits within a two-minute diagnostic boot. */
+    (void)tsleep(&channel,PZERO,"yukinosample",15*hz);
     for(unsigned i=0;i<6;++i){
         printf("SAMPLE round=%u targets=%s\n",i,names);
         proc_iterate(PROC_ALLPROCLIST,sample_process,NULL,NULL,NULL);
-        if(i<5)(void)tsleep(&channel,PZERO,"yukinosample",60*hz);
+        if(i<5)(void)tsleep(&channel,PZERO,"yukinosample",15*hz);
     }
     thread_terminate(current_thread());
 }

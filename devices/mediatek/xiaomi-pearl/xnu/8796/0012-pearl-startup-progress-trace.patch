@@ -1,0 +1,149 @@
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -835,8 +835,8 @@
+  */
+ bool yukino_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode, unsigned reason_namespace, uint64_t reason_code);
+ 
+-bool
+-yukino_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode, unsigned reason_namespace, uint64_t reason_code)
++static bool
++yukino_user_log(const char *kind, const char *name, int pid, int sig, uint64_t code, uint64_t subcode, unsigned reason_namespace, uint64_t reason_code)
+ {
+ 	int enabled=0;static unsigned reports,ui_reports;
+ 	if(!PE_parse_boot_argn("yukino-crash-log",&enabled,sizeof(enabled)) || enabled!=1)return false;
+@@ -852,10 +852,11 @@
+ 		slide = sr->sr_slide;
+ 		vm_shared_region_deallocate(sr);
+ 	}
+-	printf("CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx mh 0x%llx\n",
+-	    name, pid, sig, code, subcode, slide, mh);
++	printf("%s %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx mh 0x%llx\n",
++	    kind, name, pid, sig, code, subcode, slide, mh);
+ 	int valid=ss != NULL && is_saved_state64(ss);
+-	if(ui){
++	/* A normal exit must not paint the fatal-signal overlay. */
++	if(ui && sig != 0){
+ 		extern void yukino_ui_crash(const char *,int,int,uint64_t,uint64_t,uint64_t,uint64_t,
+ 		    uint64_t,uint64_t,uint64_t,unsigned,uint64_t);
+ 		yukino_ui_crash(name,pid,sig,code,subcode,slide,mh,valid ? get_saved_state_pc(ss):0,
+@@ -865,12 +866,12 @@
+ 		return true;
+ 	}
+ 	uint64_t fp = get_saved_state_fp(ss);
+-	printf("CRASH %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", name,
++	printf("%s %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", kind, name,
+ 	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp,
+ 	    (uint64_t)saved_state64(ss)->far);
+ 
+ 	char line[200];
+-	int n = snprintf(line, sizeof(line), "CRASH %s bt", name);
++	int n = snprintf(line, sizeof(line), "%s %s bt", kind, name);
+ 	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+ 		uint64_t frame[2];
+ 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+@@ -884,6 +885,20 @@
+ 	}
+ 	printf("%s\n", line);
+ 	return true;
++}
++
++bool
++yukino_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode, unsigned reason_namespace, uint64_t reason_code)
++{
++	return yukino_user_log("CRASH", name, pid, sig, code, subcode, reason_namespace, reason_code);
++}
++
++void yukino_exit_log(const char *name, int pid, int status);
++
++void
++yukino_exit_log(const char *name, int pid, int status)
++{
++	(void)yukino_user_log("USER EXIT", name, pid, 0, (uint32_t)status, 0, 0, 0);
+ }
+ #endif /* YUKINO_EXPERIMENTAL_CLANG */
+ 
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1432,6 +1432,15 @@
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Capture the actual user stack before exit tears down the task. */
++	if (!strcmp(p->p_comm, "SpringBoard") || !strcmp(p->p_comm, "backboardd") ||
++	    !strcmp(p->p_comm, "lsd") || !strcmp(p->p_comm, "pearl-varstore") ||
++	    !strcmp(p->p_comm, "notifyd") || !strncmp(p->p_comm, "pearl-system-", 13)) {
++		extern void yukino_exit_log(const char *, int, int);
++		yukino_exit_log(p->p_comm, proc_getpid(p), uap->rval);
++	}
++#endif
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -96,6 +96,9 @@
+ #include <security/audit/audit.h>
+ 
+ #include <kern/cpu_number.h>
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++#include <kern/clock.h>
++#endif
+ 
+ #include <sys/vm.h>
+ #include <sys/user.h>           /* for coredump */
+@@ -989,11 +992,27 @@
+ 	return EINVAL;
+ }
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++static void
++pearl_var_sem_return_log(kern_return_t result)
++{
++	static unsigned reports;
++	if (!strcmp(current_proc()->p_comm, "pearl-varstore") &&
++	    __atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16) {
++		printf("PearlVarKernel: semwait complete pid=%d kr=%d ticks=%llu\n",
++		    proc_selfpid(), result, (unsigned long long)mach_absolute_time());
++	}
++}
++#endif
++
+ __attribute__((noreturn))
+ void
+ __posix_sem_syscall_return(kern_return_t kern_result)
+ {
+ 	int error = 0;
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	pearl_var_sem_return_log(kern_result);
++#endif
+ 
+ 	if (kern_result == KERN_SUCCESS) {
+ 		error = 0;
+@@ -1032,6 +1051,16 @@
+ 	struct timespec now;
+ 	struct user_timespec ts;
+ 	boolean_t truncated_timeout = FALSE;
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	static unsigned sleep_reports;
++	if (!strcmp(p->p_comm, "pearl-varstore") &&
++	    __atomic_fetch_add(&sleep_reports, 1, __ATOMIC_RELAXED) < 16) {
++		printf("PearlVarKernel: semwait start pid=%d cond=%u mutex=%u timeout=%d relative=%d sec=%lld nsec=%d ticks=%llu\n",
++		    proc_getpid(p), (unsigned)uap->cond_sem, (unsigned)uap->mutex_sem,
++		    uap->timeout, uap->relative, (long long)uap->tv_sec, (int)uap->tv_nsec,
++		    (unsigned long long)mach_absolute_time());
++	}
++#endif
+ 
+ 	if (uap->timeout) {
+ 		ts.tv_sec = (user_time_t)uap->tv_sec;
+@@ -1078,6 +1107,9 @@
+ 		}
+ 	}
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	pearl_var_sem_return_log(kern_result);
++#endif
+ 	if (kern_result == KERN_SUCCESS && !truncated_timeout) {
+ 		return 0;
+ 	} else if (kern_result == KERN_SUCCESS && truncated_timeout) {

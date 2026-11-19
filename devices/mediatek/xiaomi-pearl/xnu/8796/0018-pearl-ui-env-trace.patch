@@ -1,0 +1,52 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5817,6 +5817,49 @@
+ 	}
+ #endif
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* These signed local UI components are installed by the finite root
++	 * installer. Diagnose the actual exec environment, and opt in to passing
++	 * the configured library explicitly when launchd omits it. */
++	if (!(imgp->ip_flags & IMGPF_INTERPRET)) {
++		static const char *const programs[] = {
++			"/usr/sbin/mediaserverd", "/Applications/PosterBoard.app/PosterBoard",
++			"/Applications/PaperBoard.app/PaperBoard",
++			"/System/Library/CoreServices/SpringBoard.app/SpringBoard"
++		};
++		static unsigned reports[4];
++		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++		for (unsigned i = 0; i < 4; ++i) {
++			if (strcmp(path, programs[i])) continue;
++			static const char key[] = "DYLD_INSERT_LIBRARIES=";
++			const char *env = imgp->ip_endargv;
++			while (env < imgp->ip_strendp && strncmp(env, key, sizeof(key)-1)) {
++				env += strlen(env)+1;
++			}
++			bool present = env < imgp->ip_strendp;
++			int requested = 0;
++			PE_parse_boot_argn("pearl-ui-inject", &requested, sizeof(requested));
++			const char *setting = i == 3 ?
++				"DYLD_INSERT_LIBRARIES=/usr/lib/pearl/libpearl-statusbar.dylib" :
++				"DYLD_INSERT_LIBRARIES=/usr/lib/pearl/libpearl-wallpaper-h20.dylib";
++			bool added = false;
++			if (!present && requested == 1 &&
++			    imgp->ip_argspace >= (int)strlen(setting)+1+3*new_ptr_size-1) {
++				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
++				if (error) goto bad;
++				imgp->ip_argspace -= new_ptr_size;
++				imgp->ip_envc++;
++				added = true;
++			}
++			if (__atomic_fetch_add(&reports[i],1,__ATOMIC_RELAXED)<8) {
++				printf("PearlUIEnv: program=%u envc=%d insert-present=%d expected=%d added=%d requested=%d\n",
++				    i, imgp->ip_envc, present, present && !strcmp(env,setting), added, requested);
++			}
++			break;
++		}
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;

@@ -1,0 +1,70 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2139,6 +2139,10 @@
+ 	int i;
+ 	int itercount = 0;
+ 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	const char *pearl_exec_target = NULL;
++	static unsigned pearl_exec_reports;
++#endif
+ 
+ 	/*
+ 	 * For exec, the translock needs to be taken on old proc and not
+@@ -2157,6 +2161,26 @@
+ 	if (error) {
+ 		goto bad_notrans;
+ 	}
++
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Observe only the path already validated and copied by exec_save_path. */
++	if (!strcmp(excpath, "/usr/libexec/backboardd")) {
++		pearl_exec_target = "backboardd";
++	} else if (!strcmp(excpath, "/usr/libexec/lsd")) {
++		pearl_exec_target = "lsd";
++	} else if (!strcmp(excpath, "/usr/libexec/pearl-system-apps")) {
++		pearl_exec_target = "pearl-system-apps";
++	} else if (!strcmp(excpath, "/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/com.apple.datamigrator")) {
++		pearl_exec_target = "com.apple.datamigrator";
++	}
++	if (pearl_exec_target != NULL) {
++		if (__atomic_fetch_add(&pearl_exec_reports, 1, __ATOMIC_RELAXED) < 64) {
++			printf("PearlExec: image begin target=%s pid=%d\n", pearl_exec_target, proc_getpid(p));
++		} else {
++			pearl_exec_target = NULL;
++		}
++	}
++#endif
+ 
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);
+@@ -2304,6 +2328,11 @@
+ 	proc_transend(p, 0);
+ 
+ bad_notrans:
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	if (pearl_exec_target != NULL) {
++		printf("PearlExec: image end target=%s error=%d\n", pearl_exec_target, error);
++	}
++#endif
+ 	if (imgp->ip_strings) {
+ 		execargs_free(imgp);
+ 	}
+@@ -4593,6 +4622,17 @@
+ 		psignal_with_reason(p, SIGKILL, exec_failure_reason);
+ 		exec_failure_reason = NULL;
+ 	}
++
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Include failures before image activation without reading the user path. */
++	if (error != 0 && ap != PROC_NULL && proc_getpid(ap) == 1) {
++		static unsigned pearl_spawn_failures;
++		if (__atomic_fetch_add(&pearl_spawn_failures, 1, __ATOMIC_RELAXED) < 96) {
++			printf("PearlExec: launchd spawn failure error=%d type=%#x flags=%#x\n",
++			    error, (unsigned)px_sa.psa_apptype, (unsigned)px_sa.psa_flags);
++		}
++	}
++#endif
+ 
+ 	/* Return to both the parent and the child? */
+ 	if (imgp != NULL && spawn_no_exec) {

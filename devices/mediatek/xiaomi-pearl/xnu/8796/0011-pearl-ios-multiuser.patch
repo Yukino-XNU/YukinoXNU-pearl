@@ -1,0 +1,25 @@
+--- a/osfmk/kern/host.c
++++ b/osfmk/kern/host.c
+@@ -1386,7 +1386,8 @@
+ kern_return_t
+ host_set_multiuser_config_flags(host_priv_t host_priv, uint32_t multiuser_config)
+ {
+-#if !defined(XNU_TARGET_OS_OSX)
++/* Pearl runs iOS userland on the VMAPPLE source feature profile. */
++#if !defined(XNU_TARGET_OS_OSX) || defined(YUKINO_EXPERIMENTAL_CLANG)
+ 	if (host_priv == HOST_PRIV_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+@@ -1397,6 +1398,12 @@
+ 	 * Any override during commpage setting is not suitable anymore.
+ 	 */
+ 	commpage_update_multiuser_config(multiuser_config);
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	static unsigned reports;
++	if (__atomic_fetch_add(&reports, 1, __ATOMIC_RELAXED) < 16) {
++		printf("PearlSession: commpage multiuser update flags=%#x\n", multiuser_config);
++	}
++#endif
+ 	return KERN_SUCCESS;
+ #else
+ 	(void)host_priv;
