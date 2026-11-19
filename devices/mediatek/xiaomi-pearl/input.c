@@ -150,3 +150,13 @@ enum lk_memu_key lk_device_memu_poll(void)
      * the page. The edge is deliberately silent on every output channel. */
     return lk_key_edges_update(&edges, invalid ? ~0U : pressed, now);
 }
+
+/* Advanced-menu power off.  The MT6363 TOP_CFG_ELR5 register (0x14b) is the
+ * global shutdown used by the stock charger stack.  This is deliberately the
+ * only PMIC write in the menu path; a failed transaction leaves the bus
+ * marked failed and the caller halts. */
+int lk_device_pmic_shutdown(void)
+{
+    if (!(supported & LK_KEY_POWER)) return -1;
+    return lk_pmif_write8(&pmif, 4, 0x14b, 1);
+}

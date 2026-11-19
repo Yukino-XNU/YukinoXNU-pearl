@@ -10,6 +10,8 @@
 #include <lk/smp.h>
 #include <lk/memu.h>
 #include <lk/pearl_android.h>
+#include <lk/pearl_options.h>
+#include <lk/pearl_power.h>
 #include <lk/xnu.h>
 #include <lk/xnu_payload.h>
 #include <lk/xnu_trace.h>
@@ -119,7 +121,8 @@ static struct lk_hardware_info hardware;
 static struct lk_smp_result smp_result;
 static struct lk_xnu_boot xnu_boot;
 static struct lk_memu boot_menu;
-static struct lk_memu_entry boot_entries[2];
+static struct lk_memu_entry boot_entries[3];
+static struct lk_memu_entry advanced_entries[5];
 #if defined(LK_XNU_BOOTSTRAP) && defined(LK_DEBUG)
 static void trace_hex(char *p, lk_u64 v)
 {
@@ -263,9 +266,50 @@ static void render_miuix(const struct lk_memu *menu, void *context)
     lk_memu_render_miuix(menu, context);
 }
 
-static void render_idle(void *context)
+/* First-frame hook: keep the boot transcript off the panel, then attach the
+ * text sink for post-menu output (handoff failures and kernel-adjacent logs). */
+static void attach_live_console(void *context)
 {
-    lk_memu_idle_miuix(context);
+    if (lk_log_attach_live(lk_simplefb_puts, context))
+        lk_debug_event("console.live_attach.status", 1);
+}
+
+static void open_advanced(void *context)
+{
+    struct lk_memu *menu = context;
+    menu->page = 1;
+    menu->entries = advanced_entries;
+    menu->count = 5;
+    menu->selected = 0;
+}
+
+static void close_advanced(void *context)
+{
+    struct lk_memu *menu = context;
+    menu->page = 0;
+    menu->entries = boot_entries;
+    menu->count = 3;
+    menu->selected = 2;
+}
+
+static void toggle_cdc(void *context)
+{
+    (void)context;
+    lk_boot_options.cdc = !lk_boot_options.cdc;
+}
+
+static void cycle_xnu_args(void *context)
+{
+    (void)context;
+    lk_boot_options.xnu_args = (lk_boot_options.xnu_args + 1) % 5;
+}
+
+static void boot_ios(void *context)
+{
+    if (lk_xnu_patch_options(&xnu_boot, lk_boot_options.cdc,
+                             lk_boot_options.xnu_args))
+        lk_puts("YukinoXNU: XNU bootargs patch refused; using prepared args\n");
+    lk_xnu_enter(context);
 }
 
 /* Menu idle: publish a coalesced console scroll once its window expires. */
@@ -349,8 +393,10 @@ static void inspect_fdt(lk_u64 address)
                 lk_debug_event("console.mmu.identity", framebuffer.base);
             lk_debug_event("framebuffer.first_row.begin", framebuffer.base);
             lk_simplefb_begin(&framebuffer_console);
-            framebuffer_status = lk_log_attach(lk_simplefb_puts, &framebuffer_console);
-            lk_simplefb_flush(&framebuffer_console);
+            /* Keep the panel silent until the graphical menu owns it.  The
+             * retained log still goes to RAM/pstore/UART for diagnostics. */
+            framebuffer_status = 0;
+            lk_memu_splash_miuix(&framebuffer_console);
             lk_debug_event("framebuffer.background.complete", !framebuffer_console.clear_from);
         }
     }
@@ -358,7 +404,7 @@ static void inspect_fdt(lk_u64 address)
         lk_boot_status.framebuffer_status = !framebuffer_status ? 1 : framebuffer_status == -2 ? 2 : 3;
     (void)trace_phase("boot.replay_us", phase_ticks);
     if (!framebuffer_status) {
-        lk_puts("YukinoXNU: simplefb console attached\n");
+        lk_puts("YukinoXNU: simplefb ready; screen text muted until menu\n");
     }
     else if (framebuffer_status == -2) lk_puts("YukinoXNU: no simple-framebuffer description; screen log unavailable\n");
     else lk_puts("YukinoXNU: framebuffer description refused\n");
@@ -784,21 +830,40 @@ static _Noreturn void main_continue(void)
      * hung handoff leaves the breadcrumbs visible next to the XNU banner. */
     report_last_pstore();
     boot_entries[0] = (struct lk_memu_entry){.name = "Android",
+        .kernel_present = lk_pearl_android_present(),
         .boot = lk_pearl_android_enter, .context = (void *)boot_tree.data};
     boot_entries[1] = (struct lk_memu_entry){.name = "iOS",
         .unavailable = xnu_boot.unavailable,
-        .boot = lk_xnu_enter, .context = &xnu_boot};
-    if (lk_memu_open(&boot_menu, boot_entries, 2)) lk_halt();
+        .kernel_present = xnu_boot.status != LK_XNU_NO_KERNEL,
+        .boot = boot_ios, .context = &xnu_boot};
+    boot_entries[2] = (struct lk_memu_entry){.name = "Advanced",
+        .action = open_advanced, .context = &boot_menu};
+    advanced_entries[0] = (struct lk_memu_entry){.name = "CDC serial",
+        .action = toggle_cdc};
+    advanced_entries[1] = (struct lk_memu_entry){.name = "XNU args",
+        .action = cycle_xnu_args};
+    advanced_entries[2] = (struct lk_memu_entry){.name = "Recovery",
+        .boot = lk_pearl_android_recovery_enter,
+        .context = (void *)boot_tree.data};
+    advanced_entries[3] = (struct lk_memu_entry){.name = "Power off",
+        .boot = lk_pearl_power_off};
+    advanced_entries[4] = (struct lk_memu_entry){.name = "Back",
+        .action = close_advanced, .context = &boot_menu};
+    if (lk_memu_open(&boot_menu, boot_entries, 3)) lk_halt();
     /* Default to the real XNU/iOS path; Android is a chainload target. */
     boot_menu.selected = 1;
     if ((lk_boot_status.framebuffer_status == 1 ||
          lk_boot_status.framebuffer_status == 4) && framebuffer_console.pixels) {
         /* The graphical menu owns the framebuffer. No deferred console scroll
-         * may repaint over it while the menu waits for input. */
+         * may repaint over it, and the bottom key hints stay resident: no
+         * idle callback is installed for this menu.  The prepare hook attaches
+         * future log output only after key init, so the first visible frame is
+         * the selector, not the boot log. */
+        boot_menu.prepare = attach_live_console;
+        boot_menu.prepare_context = &framebuffer_console;
         boot_menu.render = render_miuix;
         boot_menu.render_context = &framebuffer_console;
-        boot_menu.idle = render_idle;
-        boot_menu.idle_context = &framebuffer_console;
+        boot_menu.idle = 0;
     } else {
         boot_menu.idle = menu_idle;
         boot_menu.idle_context = &framebuffer_console;

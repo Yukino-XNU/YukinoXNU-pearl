@@ -5,7 +5,7 @@ int lk_memu_open(struct lk_memu *menu, const struct lk_memu_entry *entries, lk_u
     if (!menu || !entries || !count || count > LK_MEMU_MAX_ENTRIES) return -1;
     for (lk_u32 i = 0; i < count; ++i)
         if (!entries[i].name || !*entries[i].name ||
-            (!entries[i].unavailable && !entries[i].boot)) return -1;
+            (!entries[i].unavailable && !entries[i].boot && !entries[i].action)) return -1;
     *menu = (struct lk_memu){.entries = entries, .count = count};
     return 0;
 }
@@ -22,6 +22,7 @@ enum lk_memu_action lk_memu_step(struct lk_memu *menu, enum lk_memu_key key)
     }
     if (key != LK_MEMU_CONFIRM) return LK_MEMU_IDLE;
     const struct lk_memu_entry *entry = &menu->entries[menu->selected];
+    if (entry->action) return LK_MEMU_ACTION;
     if (entry->unavailable || !entry->boot) return LK_MEMU_BLOCKED;
     menu->committed = 1;
     return LK_MEMU_BOOT;

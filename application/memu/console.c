@@ -27,6 +27,7 @@ static void draw_menu(struct lk_memu *menu)
 _Noreturn void lk_memu_run(struct lk_memu *menu)
 {
     int input = lk_device_memu_input_init();
+    if (menu->prepare) menu->prepare(menu->prepare_context);
     draw_menu(menu);
     if (input) {
         lk_puts("YukinoXNU: menu input unavailable on this device\n");
@@ -48,6 +49,12 @@ _Noreturn void lk_memu_run(struct lk_memu *menu)
                 lk_puts("YukinoXNU: cannot boot: ");
                 lk_puts(menu->notice); lk_puts("\n");
             }
+        }
+        if (action == LK_MEMU_ACTION) {
+            const struct lk_memu_entry *entry = &menu->entries[menu->selected];
+            entry->action(entry->context);
+            menu->notice = 0;
+            draw_menu(menu);
         }
         if (action == LK_MEMU_BOOT) {
             const struct lk_memu_entry *entry = &menu->entries[menu->selected];

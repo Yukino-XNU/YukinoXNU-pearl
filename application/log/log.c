@@ -140,6 +140,20 @@ int lk_log_attach(void (*sink)(const char *text, void *context), void *context)
     return 0;
 }
 
+/* Same sink registration without replaying the retained boot log.  The
+ * graphical boot menu uses this so its first frame is the UI, not the text
+ * transcript that accumulated while the display and memory plan came up. */
+int lk_log_attach_live(void (*sink)(const char *text, void *context), void *context)
+{
+    console_sink = 0;
+    console_context = 0;
+    if (!sink) return 0;
+    if (lk_log_record.magic != LK_LOG_MAGIC || lk_log_record.length > LK_LOG_CAPACITY) return -1;
+    console_context = context;
+    console_sink = sink;
+    return 0;
+}
+
 #ifdef LK_DEBUG
 void lk_debug_event(const char *name, lk_u64 value)
 {

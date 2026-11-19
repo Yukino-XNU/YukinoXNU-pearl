@@ -42,3 +42,6 @@ extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_key_select[];
 #define LK_MIUIX_KEY_CONFIRM_W 40
 #define LK_MIUIX_KEY_CONFIRM_H 40
 extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_key_confirm[];
+#define LK_MIUIX_GEAR_ICON_W 64
+#define LK_MIUIX_GEAR_ICON_H 64
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_gear_icon[];

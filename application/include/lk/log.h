@@ -34,6 +34,12 @@ void lk_putdec(lk_u64 value);
  * sink must not call back into lk_puts. Passing NULL detaches it.
  */
 int lk_log_attach(void (*sink)(const char *text, void *context), void *context);
+/* Register a sink for future output only.  The retained boot transcript is
+ * kept in RAM/pstore but never replayed to this sink.  Graphical boot menus
+ * use it so their first visible frame is the menu, not the early boot log.
+ * Passing NULL detaches it.
+ */
+int lk_log_attach_live(void (*sink)(const char *text, void *context), void *context);
 /* Opt-in, single-CPU mirror into an existing Linux ramoops console zone.
  * Caller verifies physical ownership, ECC=0, layout, identity mapping and cache
  * visibility. Requires a valid existing DBGC header; replaces its old console
