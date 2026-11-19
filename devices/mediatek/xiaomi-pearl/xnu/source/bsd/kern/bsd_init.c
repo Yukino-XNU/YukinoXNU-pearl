@@ -87,6 +87,10 @@
 #include <sys/kauth.h>
 #include <sys/systm.h>
 #include <sys/vnode_internal.h>
+#include <sys/namei.h>
+#include <sys/uio.h>
+#include <sys/fcntl.h>
+#include <sys/vfs_context.h>
 #include <sys/conf.h>
 #include <sys/buf_internal.h>
 #include <sys/user.h>
@@ -460,6 +464,50 @@ bsd_rooted_ramdisk(void)
 }
 
 /*
+ * QuartzCore's CADeviceUseCIF10 chooses the wide 10-bit framebuffer unless
+ * CAEnableDeepFramebuffer is explicitly false in the render server's
+ * application preferences.  Write that preference before launchd starts so
+ * backboardd reads it during its first AppleDisplay construction.  This is
+ * the original Apple 8-bit/BGRA path, not a driver capability fake.
+ */
+static void
+pearl_write_bgra_pref(void)
+{
+	static const char plist[] =
+	    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+	    "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+	    "<plist version=\"1.0\">\n"
+	    "<dict>\n"
+	    "\t<key>CAEnableDeepFramebuffer</key>\n"
+	    "\t<false/>\n"
+	    "</dict>\n"
+	    "</plist>\n";
+	static const char *paths[] = {
+		"/private/var/mobile/Library/Preferences/com.apple.backboardd.plist",
+		"/Library/Preferences/com.apple.backboardd.plist",
+	};
+	vfs_context_t ctx = vfs_context_kernel();
+
+	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+		struct nameidata nd;
+		NDINIT(&nd, LOOKUP, OP_OPEN, FOLLOW, UIO_SYSSPACE,
+		    CAST_USER_ADDR_T(paths[i]), ctx);
+		int error = vn_open(&nd, FWRITE | O_CREAT | O_TRUNC, 0644);
+		if (error) {
+			printf("PearlBGRA: open %s error=%d\n", paths[i], error);
+			continue;
+		}
+		vnode_t vp = nd.ni_vp;
+		error = vn_rdwr(UIO_WRITE, vp, (caddr_t)plist,
+		    sizeof(plist) - 1, 0, UIO_SYSSPACE, 0,
+		    vfs_context_ucred(ctx), NULL, NULL);
+		vn_close(vp, FWRITE, ctx);
+		printf("PearlBGRA: write %s error=%d\n", paths[i], error);
+	}
+}
+
+/*
  * This function is called very early on in the Mach startup, from the
  * function start_kernel_threads() in osfmk/kern/startup.c.  It's called
  * in the context of the current (startup) task using a call to the
@@ -697,6 +745,8 @@ bsd_init(void)
 #if YUKINO_HFS
 	extern void yukino_hfs_register(void);
 	yukino_hfs_register();
+#endif
+#if YUKINO_HFS || YUKINO_APFS
 	extern void yukino_storage_probe(void);
 	yukino_storage_probe();
 	extern void yukino_sample_start(void);
@@ -874,13 +924,18 @@ bsd_init(void)
 		int err;
 
 		bsd_init_kprintf("calling setconf\n");
+		printf("PearlRoot: setconf begin\n");
 		setconf();
+		printf("PearlRoot: setconf end device=%s dev=0x%x\n", rootdevice, (unsigned)rootdev);
 #if CONFIG_NETBOOT
 		netboot = (mountroot == netboot_mountroot);
 #endif
 
 		bsd_init_kprintf("vfs_mountroot\n");
-		if (0 == (err = vfs_mountroot())) {
+		printf("PearlRoot: vfs_mountroot begin\n");
+		err = vfs_mountroot();
+		printf("PearlRoot: vfs_mountroot end error=%d\n", err);
+		if (err == 0) {
 			break;
 		}
 		rootdevice[0] = '\0';
@@ -1088,6 +1143,7 @@ bsdinit_task(void)
 	pearl_gpu_install();
 	extern void pearl_audio_devfs_init(void);
 	pearl_audio_devfs_init();
+	pearl_write_bgra_pref();
 #endif
 	vm_init_before_launchd();
 
