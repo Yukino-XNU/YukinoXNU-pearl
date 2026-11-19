@@ -19,6 +19,7 @@ extern int pearl_wifi_start_rom_hif(void *,int (*)(void *));
 extern int pearl_wifi_start_rom_hif_owned(void *,int (*)(void *));
 extern int pearl_wifi_start_rom_n9(void *,int (*)(void *));
 extern int pearl_wifi_start_rom_ring(void *,int (*)(void *));
+extern int pearl_wifi_start_rom_scan(void *,int (*)(void *));
 
 struct wifi_power {
     vm_offset_t spm,infra,top;
@@ -242,7 +243,8 @@ static int wifi_wfsys_probe(struct wifi_power *p,int stage)
         pass=pearl_wifi_stage_firmware(&gate,wifi_stage_ready);
         if(!wifi_stage_ready(&gate))goto retained;
         if(pass && stage>=6){
-            pass=stage>=10?pearl_wifi_start_rom_n9(&gate,wifi_stage_live):
+            pass=stage>=11?pearl_wifi_start_rom_scan(&gate,wifi_stage_live):
+                stage>=10?pearl_wifi_start_rom_n9(&gate,wifi_stage_live):
                 stage>=9?pearl_wifi_start_rom_ring(&gate,wifi_stage_live):
                 stage>=8?pearl_wifi_start_rom_hif_owned(&gate,wifi_stage_live):
                 stage>=7?pearl_wifi_start_rom_hif(&gate,wifi_stage_live):
@@ -295,7 +297,7 @@ static int wifi_power_cleanup(struct wifi_power *p)
 void pearl_wifi_power_probe(void)
 {
     int enabled=0;DTEntry node;const void *value;unsigned bytes;uint64_t banks[10];
-    if (!PE_parse_boot_argn("yukino-wifi-probe",&enabled,sizeof(enabled)) || (enabled<2 || enabled>10) ||
+    if (!PE_parse_boot_argn("yukino-wifi-probe",&enabled,sizeof(enabled)) || (enabled<2 || enabled>11) ||
         SecureDTLookupEntry(NULL,"/wlan",&node)!=kSuccess ||
         SecureDTGetProperty(node,"compatible",&value,&bytes)!=kSuccess ||
         bytes!=sizeof("xiaomi,pearl-soc7-wifi") || memcmp(value,"xiaomi,pearl-soc7-wifi",bytes) ||

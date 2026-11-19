@@ -15,6 +15,7 @@ int pearl_wifi_start_rom_hif(void *,int (*)(void *));
 int pearl_wifi_start_rom_hif_owned(void *,int (*)(void *));
 int pearl_wifi_start_rom_n9(void *,int (*)(void *));
 int pearl_wifi_start_rom_ring(void *,int (*)(void *));
+int pearl_wifi_start_rom_scan(void *,int (*)(void *));
 #define PAGE_BYTES 16384U
 #define WFDMA_MAP_BYTES ((PEARL_WFDMA_LAYOUT_SIZE+PAGE_BYTES-1U)&~(PAGE_BYTES-1U))
 struct rom_context {
@@ -120,8 +121,9 @@ static int set_remap(void *arg,lk_u32 value)
 {return write_reg(arg,0x18400120U,value);}
 /* W9: acquire driver ownership, program WFDMA0, optionally copy the plain
  * N9 regions through the AP2WF dyn window and send FW_START, then restore
- * the firmware owner. -2 retains WFSYS/CONN when the handoff is uncertain. */
-static int n9_common(void *arg,int ring_only)
+ * the firmware owner. mode 1 is ring-only, mode 2 adds one 2.4GHz
+ * SCAN_REQ_V2 probe. -2 retains WFSYS/CONN when the handoff is uncertain. */
+static int n9_common(void *arg,int mode)
 {
     struct rom_context *c=arg;char line[256];
     if(!c->gate(c->owner))return -1;
@@ -153,7 +155,7 @@ static int n9_common(void *arg,int ring_only)
             set_remap,wait_us,checkpoint};
         struct pearl_wfdma_report report={0};
         int result=0;
-        if(ring_only){
+        if(mode==1){
             result=pearl_wfdma_ring_test(&io,dma_base,dma_size,&report);
         }else{
             lk_u64 source=0;lk_u32 source_size=0,ram_offset=0;
@@ -174,13 +176,14 @@ static int n9_common(void *arg,int ring_only)
                         regions[count++]=(struct pearl_wfdma_dyn_region){bytes+r->offset,
                             r->address,r->size};
                     }
-                    if(count)result=pearl_wfdma_start_n9(&io,dma_base,dma_size,
-                        regions,count,&report);
+                    if(count)result=mode==2?
+                        pearl_wfdma_scan_test(&io,dma_base,dma_size,regions,count,&report):
+                        pearl_wfdma_start_n9(&io,dma_base,dma_size,regions,count,&report);
                     ml_io_unmap(image,source_size);
                 }
             }
         }
-        if(!ring_only){
+        if(mode!=1){
             snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 dyn rfail=%u mismatch=%u at=%u/%x %08x>%08x\n",
                 report.dyn_read_failed,report.dyn_mismatch,report.dyn_region,
                 report.dyn_offset,report.dyn_expected,report.dyn_actual);
@@ -212,9 +215,18 @@ static int n9_common(void *arg,int ring_only)
                 snprintf(line+at,sizeof(line)-at,"\n");printf("%s",line);
                 (void)pearl_usb_log_checkpoint_line(line);
             }
+            if(mode==2){
+                snprintf(line,sizeof(line),"YukinoXNU: WiFi W10 scan seq=%u sent=%u done=%u event=%u/%08x/%08x/%08x/%08x nvram=%u basic=%u bss=%u/%u\n",
+                    report.scan_seq,report.scan_sent,report.scan_done,
+                    report.scan_event_seen,report.scan_event[0],
+                    report.scan_event[1],report.scan_event[2],
+                    report.scan_event[3],report.nvram_fragments,
+                    report.basic_config,report.bss_info,report.bss_active);
+                printf("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+            }
         }
         snprintf(line,sizeof(line),"YukinoXNU: WiFi W9 %s result=%d dma=%llx/%x glo=%08x TX15=%08x/%u/%u/%u RX2=%08x/%u/%u/%u cmd=%u txdone=%u ready=%u/%08x polls=%u event=%u/%08x query=%u/%u/%08x/%08x failed=%08x restored=%u\n",
-            ring_only?"ring":"n9",result,(unsigned long long)dma_base,dma_size,
+            mode==1?"ring":mode==2?"scan":"n9",result,(unsigned long long)dma_base,dma_size,
             report.global_config,
             report.tx_base,report.tx_count,report.tx_cidx,report.tx_didx,
             report.rx_base,report.rx_count,report.rx_cidx,report.rx_didx,
@@ -241,13 +253,15 @@ ownership:
 }
 static int n9_bringup(void *arg){return n9_common(arg,0);}
 static int ring_bringup(void *arg){return n9_common(arg,1);}
+static int scan_bringup(void *arg){return n9_common(arg,2);}
 
 static int start_rom(void *owner,int (*gate)(void *),int mode)
 {
     lk_u64 emi=pearl_wifi_staged_emi_base(owner);
     if(!emi||!gate||!gate(owner))return 0;
     struct rom_context c={.owner=owner,.gate=gate,.acquire_owner=mode==2};
-    int (*extension)(void *)=mode==3?n9_bringup:mode>=4?ring_bringup:
+    int (*extension)(void *)=mode==3?n9_bringup:
+        mode==4?ring_bringup:mode>=5?scan_bringup:
         mode?observe_hif:NULL;
     struct pearl_wifi_rom_io io={&c,ready,read_reg,write_reg,wait_us,checkpoint,extension};
     struct pearl_wifi_rom_result r;
@@ -269,3 +283,5 @@ int pearl_wifi_start_rom_n9(void *owner,int (*gate)(void *))
 {return start_rom(owner,gate,3);}
 int pearl_wifi_start_rom_ring(void *owner,int (*gate)(void *))
 {return start_rom(owner,gate,4);}
+int pearl_wifi_start_rom_scan(void *owner,int (*gate)(void *))
+{return start_rom(owner,gate,5);}

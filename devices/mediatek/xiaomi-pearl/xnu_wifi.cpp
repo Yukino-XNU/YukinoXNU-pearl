@@ -19,6 +19,8 @@
 
 extern "C" {
 unsigned long ml_io_map(unsigned long, unsigned long);
+int pearl_nv_probe(void);
+void pearl_nv_publish(void);
 }
 
 static inline unsigned int
@@ -102,6 +104,11 @@ class YukinoWiFiHardware : public IOService {
 public:
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         if (!IOService::start(provider)) return false;
+        /* yukino_storage_rootdev normally reads NV during root mount. Keep an
+         * idempotent fallback here, then publish the identity in a safe IOKit
+         * service context before any radio probe or userland client. */
+        pearl_nv_probe();
+        pearl_nv_publish();
         int enabled = 0;
         if (PE_parse_boot_argn("yukino-wifi-probe", &enabled, sizeof(enabled)) &&
             (enabled >= 1 && enabled <= 8))

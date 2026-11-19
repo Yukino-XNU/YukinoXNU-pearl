@@ -9,6 +9,8 @@
  *     (0x41) over the CMD ring, INIT_WIFI_CMD 0xA0, then WLAN ready bit.
  * No FWDL ring, interrupt, RF, PMIC, key or calibration access. */
 #include <lk/pearl_wifi_wfdma.h>
+#include <lk/pearl_nv.h>
+#include <lk/wifi_nvram.h>
 
 #define WFDMA_INT_STA 0x18024200U
 #define WFDMA_INT_ENA 0x18024204U
@@ -56,6 +58,14 @@
 #define CMD_PKT2_OFF 0x2400U
 #define RX_DESC_OFF 0x2100U
 #define RX_BUF_OFF 0x2200U
+/* The 16 RX buffers end at 0x11200; leave that tail as the large normal
+ * command buffer so a full 1188-byte CMD_SCAN_REQ_V2 fits without touching
+ * the event ring descriptors or buffers. */
+#define CMD_PKT_SCAN_OFF 0x11200U
+#define CMD_PKT_SCAN_MAX 0xE00U
+#define SCAN_CMD_HEADER_BYTES 64U
+#define SCAN_PAYLOAD_BYTES 1188U
+#define SCAN_CMD_BYTES (SCAN_CMD_HEADER_BYTES+SCAN_PAYLOAD_BYTES)
 #define RX_EVENT_OFFSET 24U
 #define TX_RING_WORDS (PEARL_WFDMA_TX_RING_SIZE * 4U)
 #define RX_RING_WORDS (PEARL_WFDMA_RX_RING_SIZE * 4U)
@@ -63,6 +73,12 @@
 /* Normal command space after FW start. CID 3 (INIT_CMD_ID_ACCESS_REG) is
  * CMD_ID_SCAN_REQ_V2 there and produced a real SCAN_DONE in xaga128. */
 #define NIC_CAPABILITY_CMD 0x80U
+/* Post-start ENUM_CMD_ID: BSS_ACTIVATE_CTRL=0x11, SET_BSS_INFO=0x12.
+ * The vendor structs are 12 and 116 bytes. */
+#define BSS_ACTIVATE_CMD 0x11U
+#define SET_BSS_INFO_CMD 0x12U
+#define BSS_ACTIVATE_PAYLOAD 12U
+#define BSS_INFO_PAYLOAD 116U
 #define QUERY_SEQ 0x5AU
 #define INIT_PKT_TYPE 0xA0U
 #define INIT_PKT_FT_CMD 0x2U
@@ -83,6 +99,7 @@ struct context {
     struct pearl_wfdma_report *report;
     lk_u64 dma_base;
     lk_u32 dma_size;
+    lk_u32 rx_cidx;
 };
 static void failed(struct context *c,lk_u32 address)
 {
@@ -324,7 +341,7 @@ static int send_init_cmd(struct context *c,unsigned slot,lk_u32 cid,
     if(rd(c,WFDMA_GLO_CFG,&sync)||
        wr(c,TX_RING(TX_CMD_RING)+8,slot+1))return -1;
     c->report->cmd_sent=1;
-    for(unsigned i=0;i<1000;++i){
+    for(unsigned i=0;i<200;++i){
         lk_u32 didx,desc;
         if(rd(c,TX_RING(TX_CMD_RING)+12,&didx))return -1;
         c->report->tx_didx=didx;
@@ -345,27 +362,168 @@ static int send_fw_start(struct context *c)
     const lk_u32 payload[2]={0,0};
     return send_init_cmd(c,0,FW_START_CMD,payload,2,1,0);
 }
+static void put16(unsigned char *p,unsigned v)
+{p[0]=(unsigned char)v;p[1]=(unsigned char)(v>>8);}
+static void put32(unsigned char *p,lk_u32 v){put16(p,v);put16(p+2,v>>16);}
+/* CONNAC2X_WIFI_CMD: 32-byte TXD, u2Length at +32, CID at +36, packet type
+ * 0x20 at +37, set/query at +38, sequence at +39, payload at +64. */
+static int normal_header(unsigned char *p,unsigned total,unsigned cid,
+                         unsigned seq,unsigned set)
+{
+    if(!p || total<64 || total>CMD_PKT_SCAN_MAX || seq>255)return -1;
+    for(unsigned i=0;i<total;++i)p[i]=0;
+    put32(p,total|(2U<<23));
+    put32(p+4,1U<<16); /* HEADER_FORMAT_COMMAND */
+    put16(p+32,total-32U);
+    put16(p+34,0);
+    p[36]=(unsigned char)cid;
+    p[37]=0x20; /* CMD packet */
+    p[38]=(unsigned char)set;
+    p[39]=(unsigned char)seq;
+    p[42]=0;    /* S2D_INDEX_CMD_H2N */
+    return 0;
+}
+/* Normal-space CMD_SCAN_REQ_V2 for the SOC7 N9 command ring.
+ *
+ * Layout is the pinned CONNAC2X_WIFI_CMD header (32-byte TXD followed by the
+ * 32-byte command header) and sizeof(struct CMD_SCAN_REQ_V2)=1188 payload
+ * bytes.  In the post-start ENUM_CMD_ID space CID 3 is SCAN_REQ_V2; the
+ * MT6639 unified CID 0x16 is not accepted here.  Payload offsets match
+ * wsys_cmd_handler_fw.h exactly:
+ *   dwell=154, timeout=156, channel list=160, min dwell=828, BSSID=1112. */
+/* CMD_SET_BSS_INFO for BSS0: AIS, disconnected, open, no fixed channel.
+ * The normal scan path assumes BSS0 has already been created by the
+ * connection FSM; this probe never runs that FSM, so send the same minimal
+ * record before activating the BSS. Offsets are struct CMD_SET_BSS_INFO. */
+static int build_bss_info_packet(unsigned char *p,unsigned seq)
+{
+    if(normal_header(p,64U+BSS_INFO_PAYLOAD,SET_BSS_INFO_CMD,seq,1))return -1;
+    unsigned char *q=p+64;
+    q[0]=0;                 /* ucBssIndex */
+    q[1]=1;                 /* MEDIA_STATE_DISCONNECTED */
+    q[2]=0;                 /* OP_MODE_INFRASTRUCTURE */
+    q[3]=0;                 /* ucSSIDLen; AUC SSID stays zero */
+    put16(q+44,0x0fff);     /* u2OperationalRateSet */
+    put16(q+46,0x0fff);     /* u2BSSBasicRateSet */
+    q[48]=0xff;             /* ucStaRecIdxOfAP: none */
+    q[52]=1;                /* ucNonHTBasicPhyType: ERP */
+    q[53]=0;                /* AUTH_MODE_OPEN */
+    q[54]=0;                /* no encryption */
+    q[55]=0x7b;             /* HR/DSSS + ERP + OFDM + HT + VHT + HE */
+    q[58]=0;                /* ucBMCWlanIndex */
+    q[68]=0;                /* rBssRlmParam.ucBssIndex */
+    q[69]=1;                /* BAND_2G4 */
+    q[70]=0;                /* no fixed primary channel */
+    q[90]=0;                /* ucDBDCBand */
+    q[93]=2;                /* ucNss */
+    return 0;
+}
+
+/* CMD_BSS_ACTIVATE_CTRL: activate BSS0 as an AIS BSS with the factory own
+ * MAC from the WIFI NV blob (header MAC starts at offset 4). */
+static int build_bss_activate_packet(unsigned char *p,unsigned seq,
+                                     const unsigned char *mac)
+{
+    if(!mac||normal_header(p,64U+BSS_ACTIVATE_PAYLOAD,BSS_ACTIVATE_CMD,seq,1))
+        return -1;
+    unsigned char *q=p+64;
+    q[0]=0;                 /* BSS0 */
+    q[1]=1;                 /* active */
+    q[2]=0;                 /* NETWORK_TYPE_AIS */
+    q[3]=0;                 /* own MAC index */
+    for(unsigned i=0;i<6;++i)q[4+i]=mac[i];
+    q[10]=0;                /* BMC WLAN index */
+    q[11]=0;
+    return 0;
+}
+
+static int build_scan_packet(unsigned char *p,unsigned seq)
+{
+    if(normal_header(p,SCAN_CMD_BYTES,0x03,seq,1))return -1;
+    unsigned char *q=p+SCAN_CMD_HEADER_BYTES;
+    q[0]=(unsigned char)seq; /* ucSeqNum */
+    q[1]=0;                  /* BSS0 */
+    q[2]=1;                  /* full scan */
+    q[3]=0;                  /* broadcast SSID */
+    q[4]=0;                  /* ucSSIDNum */
+    q[5]=0;                  /* ucNumProbeReq */
+    q[6]=0;                  /* ucScnFuncMask */
+    q[7]=1;                  /* auVersion */
+    put16(q+152,0);          /* u2ProbeDelayTime */
+    put16(q+154,120);        /* u2ChannelDwellTime */
+    put16(q+156,4000);       /* u2TimeoutValue */
+    q[158]=4;                /* SCAN_CHANNEL_SPECIFIED */
+    q[159]=11;               /* ucChannelListNum */
+    for(unsigned i=0;i<11;++i){
+        q[160+2*i]=1;        /* BAND_2G4 */
+        q[161+2*i]=(unsigned char)(i+1);
+    }
+    put16(q+224,0);          /* u2IELen */
+    q[826]=0;                /* ucChannelListExtNum */
+    q[827]=0;                /* ucSSIDExtNum */
+    put16(q+828,20);         /* u2ChannelMinDwellTime */
+    for(unsigned i=0;i<6;++i)q[1112+i]=0xff; /* broadcast BSSID */
+    return 0;
+}
+/* Send a normal-space packet through TX ring15 slot1.  The packet layout is
+ * the runtime/CONNAC2X one (TXD at +0, command header at +32), so it must
+ * not be rewritten by send_init_cmd. */
+static int send_normal_packet(struct context *c,unsigned index,
+                              const unsigned char *packet,unsigned bytes)
+{
+    if(!packet||bytes<32||bytes>CMD_PKT_SCAN_MAX||index>=PEARL_WFDMA_TX_RING_SIZE)return -1;
+    lk_u32 packet_off=bytes>0x100?CMD_PKT_SCAN_OFF:CMD_PKT_OFF,desc_off=TX_DESC_OFF+index*16U;
+    if((lk_u64)packet_off+bytes>c->dma_size)return -1;
+    for(unsigned i=0;i<bytes;i+=4){
+        lk_u32 word=0;
+        for(unsigned j=0;j<4&&i+j<bytes;++j)word|=(lk_u32)packet[i+j]<<(8*j);
+        if(dwrite(c,packet_off+i,word))return -1;
+    }
+    if(dwrite(c,desc_off+0,(lk_u32)(c->dma_base+packet_off))||
+       dwrite(c,desc_off+4,(bytes<<16)|TXD_LASTSEC0)||
+       dwrite(c,desc_off+8,0)||dwrite(c,desc_off+12,0))return -1;
+    if(wr(c,TX_RING(TX_CMD_RING)+8,index+1))return -1;
+    c->report->cmd_sent=1;
+    for(unsigned i=0;i<1000;++i){
+        lk_u32 didx,desc;
+        if(rd(c,TX_RING(TX_CMD_RING)+12,&didx))return -1;
+        c->report->tx_didx=didx;
+        if(didx>index){
+            if(dread(c,desc_off+4,&desc))return -1;
+            c->report->tx_done=!!(desc&DESC_DMADONE);
+            if(c->report->tx_done)return 0;
+        }
+        wait_ms(c,1);
+    }
+    failed(c,TX_RING(TX_CMD_RING)+12);
+    return -1;
+}
 static int sample_event(struct context *c,unsigned target_seq)
 {
     lk_u32 didx;
     if(rd(c,RX_RING(RX_EVT_RING)+12,&didx))return -1;
     c->report->rx_didx=didx;
     c->report->rx_event_count=0;
-    if(!didx)return 0;
-    /* SOC7 RX buffers start with a 24-byte RXD; the INIT_WIFI_EVENT
-     * follows it. Walk the completed descriptors and match EID=1/seq=1. */
-    unsigned idx=didx-1;
-    for(unsigned n=0;n<PEARL_WFDMA_RX_RING_SIZE;++n,
-        idx=(idx+PEARL_WFDMA_RX_RING_SIZE-1)%PEARL_WFDMA_RX_RING_SIZE){
+    /* The firmware owns DIDX, the host owns CIDX. Consume every descriptor
+     * between the last published CIDX and DIDX, then give the slots back.
+     * Without this the 16-entry event ring fills after the NVRAM/BSS burst
+     * and the scan-done event never arrives. */
+    lk_u32 cidx=c->rx_cidx;
+    lk_u32 pending=(didx+PEARL_WFDMA_RX_RING_SIZE-1U-cidx)%PEARL_WFDMA_RX_RING_SIZE;
+    if(!pending)return 0;
+    for(unsigned n=0;n<pending;++n){
+        cidx=(cidx+1U)%PEARL_WFDMA_RX_RING_SIZE;
+        unsigned idx=cidx;
         lk_u32 buf,desc;
         if(dread(c,RX_DESC_OFF+idx*16,&buf)||
            dread(c,RX_DESC_OFF+idx*16+4,&desc))return -1;
-        if(!(desc&DESC_DMADONE)||!buf)continue;
+        if(!(desc&DESC_DMADONE)||!buf)goto next_event;
         lk_u32 length=(desc>>DESC_SDLEN0_SHIFT)&DESC_SDLEN_MASK;
         if(length<=RX_EVENT_OFFSET||length>PEARL_WFDMA_RX_BUFFER_SIZE){
             failed(c,(lk_u32)(c->dma_base+RX_DESC_OFF+idx*16+4));return -1;
         }
-        if(buf<(lk_u32)c->dma_base||(lk_u64)buf+length>c->dma_base+c->dma_size)continue;
+        if(buf<(lk_u32)c->dma_base||(lk_u64)buf+length>c->dma_base+c->dma_size)
+            goto next_event;
         lk_u32 base=buf-(lk_u32)c->dma_base;
         unsigned words=(length-RX_EVENT_OFFSET+3)/4;
         if(words>8)words=8;
@@ -400,14 +558,35 @@ static int sample_event(struct context *c,unsigned target_seq)
             c->report->query_payload0=event[2];
             c->report->query_payload1=words>3?event[3]:0;
         }
-        if(target_seq&&seq==target_seq)return 0;
+        /* SCAN_DONE uses EID 14 in the normal event space. Its sequence is
+         * not required to match the host request, so match the EID. */
+        if(eid==14U){
+            if(!c->report->scan_event_seen)
+                for(unsigned i=0;i<8;++i)c->report->scan_event[i]=event[i];
+            c->report->scan_event_seen=1;
+            c->report->scan_done=1;
+        }
+        if(target_seq&&target_seq!=QUERY_SEQ&&seq==target_seq){
+            for(unsigned i=0;i<8;++i)c->report->scan_event[i]=event[i];
+            c->report->scan_event_seen=1;
+        }
         const int match=words>=2&&eid==1U&&seq==1U;
         if(match||(!c->report->event_seen&&event[0])){
             for(unsigned i=0;i<8;++i)c->report->event_header[i]=event[i];
             c->report->event_seen=1;
-            if(match){c->report->event_match=1;return 0;}
+            if(match)c->report->event_match=1;
         }
+next_event:
+        /* Return the slot to the firmware. The buffer address stays; only the
+         * length/done word is reset. */
+        if(dwrite(c,RX_DESC_OFF+idx*16+4,
+                  PEARL_WFDMA_RX_BUFFER_SIZE<<DESC_SDLEN0_SHIFT)||
+           dwrite(c,RX_DESC_OFF+idx*16+8,0)||
+           dwrite(c,RX_DESC_OFF+idx*16+12,0))return -1;
     }
+    c->rx_cidx=cidx;
+    c->report->rx_cidx=cidx;
+    if(wr(c,RX_RING(RX_EVT_RING)+8,cidx))return -1;
     return 0;
 }
 int pearl_wfdma_ring_test(const struct pearl_wfdma_io *io,lk_u64 dma_base,
@@ -417,7 +596,7 @@ int pearl_wfdma_ring_test(const struct pearl_wfdma_io *io,lk_u64 dma_base,
     *report=(struct pearl_wfdma_report){0};
     if(!io||!io->ready||!io->read32||!io->write32||!io->read_dma||
        !io->write_dma||!io->checkpoint||!layout_valid(dma_base,dma_size))return 0;
-    struct context c={io,report,dma_base,dma_size};struct saved_regs saved;
+    struct context c={io,report,dma_base,dma_size,PEARL_WFDMA_RX_RING_SIZE-1};struct saved_regs saved;
     int state=init_dma(&c,&saved);
     if(state>0)return 0;
     int error=state? -1:0;
@@ -437,7 +616,7 @@ int pearl_wfdma_start_n9(const struct pearl_wfdma_io *io,lk_u64 dma_base,
     if(!io||!io->ready||!io->read32||!io->write32||!io->read_dma||
        !io->write_dma||!io->checkpoint||!regions||
        !layout_valid(dma_base,dma_size))return 0;
-    struct context c={io,report,dma_base,dma_size};struct saved_regs saved;
+    struct context c={io,report,dma_base,dma_size,PEARL_WFDMA_RX_RING_SIZE-1};struct saved_regs saved;
     int state=init_dma(&c,&saved);
     if(state>0)return 0;
     int error=state? -1:0;
@@ -488,4 +667,134 @@ int pearl_wfdma_start_n9(const struct pearl_wfdma_io *io,lk_u64 dma_base,
     if(error)return 0;
     if(report->ready)report->failed_register=0;
     return report->ready?1:0;
+}
+/* Stage 11: keep the N9/WFDMA handoff live long enough to submit one
+ * normal-space SCAN_REQ_V2 and observe its RX event.  This is still a
+ * bounded bring-up probe: no scan results are published to iOS and the
+ * touched DMA registers are restored on every return path. */
+int pearl_wfdma_scan_test(const struct pearl_wfdma_io *io,lk_u64 dma_base,
+                          lk_u32 dma_size,
+                          const struct pearl_wfdma_dyn_region *regions,
+                          unsigned count,struct pearl_wfdma_report *report)
+{
+    if(!report)return -1;
+    *report=(struct pearl_wfdma_report){0};
+    if(!io||!io->ready||!io->read32||!io->write32||!io->read_dma||
+       !io->write_dma||!io->checkpoint||!regions||
+       !layout_valid(dma_base,dma_size))return 0;
+    struct context c={io,report,dma_base,dma_size,PEARL_WFDMA_RX_RING_SIZE-1};struct saved_regs saved;
+    int state=init_dma(&c,&saved);
+    if(state>0)return 0;
+    int error=state? -1:0;
+    if(!error&&read_rings(&c))error=-1;
+    if(!error){
+        if(!checkpoint(&c,"wfdma-dyn-map"))error=-1;
+        else if(dyn_copy(&c,regions,count))error=-1;
+    }
+    if(!error){
+        if(!checkpoint(&c,"wfdma-fw-start"))error=-1;
+        else error=send_fw_start(&c);
+    }
+    lk_u32 value;
+    if(!error){
+        for(report->polls=0;report->polls<3000;++report->polls){
+            if(rd(&c,WFDMA_READY_REG,&value)){error=-1;break;}
+            report->ready_value=value;
+            if((value&WFDMA_READY_BITS)==WFDMA_READY_BITS){report->ready=1;break;}
+            wait_ms(&c,1);
+        }
+        if(!report->ready)failed(&c,WFDMA_READY_REG);
+    }
+    if(sample_event(&c,0))error=-1;
+    if(!error&&report->ready&&report->cmd_result_seen&&report->cmd_status==0){
+        wait_ms(&c,10);
+        unsigned char packet[64U+1500U];
+        unsigned char fragment[1500];
+        unsigned seq=0x20U,slot=1;
+        unsigned wifi_bytes=0;
+        const void *wifi=pearl_nv_wifi_blob(&wifi_bytes);
+        const unsigned char *own_mac=0;
+        if(wifi&&wifi_bytes>=10)own_mac=(const unsigned char *)wifi+4;
+        if(wifi&&wifi_bytes){
+            (void)checkpoint(&c,"scan-nvram-begin");
+            struct lk_wifi_nvram nv;
+            if(!lk_wifi_nvram_open(wifi,wifi_bytes,&nv)){
+                for(unsigned i=0;i<nv.tags;++i){
+                    unsigned frag=0;
+                    if(lk_wifi_nvram_fragment(wifi,wifi_bytes,i,fragment,
+                                              sizeof(fragment),&frag)){
+                        error=-1;break;
+                    }
+                    if(normal_header(packet,64U+1500U,0x48,seq++,1)){
+                        error=-1;break;
+                    }
+                    for(unsigned j=0;j<frag;++j)packet[64+j]=fragment[j];
+                    if(send_normal_packet(&c,slot++,packet,64U+1500U)){
+                        error=-1;break;
+                    }
+                    if(sample_event(&c,0)){error=-1;break;}
+                    ++report->nvram_fragments;
+                    wait_ms(&c,1);
+                }
+            }
+        }
+        (void)checkpoint(&c,"scan-nvram-end");
+        if(!error){
+            (void)checkpoint(&c,"scan-basic");
+            if(normal_header(packet,64U+12U,0x02,seq++,1)||
+               send_normal_packet(&c,slot++,packet,64U+12U))error=-1;
+            else if(sample_event(&c,0))error=-1;
+            else report->basic_config=1;
+        }
+        /* BSS0 must exist and be active before the normal scan command. */
+        if(!error&&own_mac){
+            (void)checkpoint(&c,"scan-bss-info");
+            if(build_bss_info_packet(packet,seq++)||
+               send_normal_packet(&c,slot++,packet,64U+BSS_INFO_PAYLOAD))
+                error=-1;
+            else if(sample_event(&c,0))error=-1;
+            else report->bss_info=1;
+        }
+        if(!error&&own_mac){
+            (void)checkpoint(&c,"scan-bss-activate");
+            if(build_bss_activate_packet(packet,seq++,own_mac)||
+               send_normal_packet(&c,slot++,packet,64U+BSS_ACTIVATE_PAYLOAD))
+                error=-1;
+            else if(sample_event(&c,0))error=-1;
+            else report->bss_active=1;
+            if(!error)wait_ms(&c,5);
+        }
+        if(!error){
+            (void)checkpoint(&c,"scan-request");
+            unsigned scan_seq=0x5bU;
+            if(build_scan_packet(packet,scan_seq))error=-1;
+            else{
+                report->scan_seq=scan_seq;
+                report->scan_sent=!send_normal_packet(&c,slot++,packet,
+                                                      SCAN_CMD_BYTES);
+                if(report->scan_sent){
+                    (void)checkpoint(&c,"scan-wait");
+                    lk_u32 before=0;
+                    if(rd(&c,RX_RING(RX_EVT_RING)+12,&before))error=-1;
+                    else for(unsigned polls=0;polls<6000;++polls){
+                        lk_u32 didx;
+                        if(rd(&c,RX_RING(RX_EVT_RING)+12,&didx)){error=-1;break;}
+                        if(didx!=before){
+                            before=didx;
+                            if(sample_event(&c,0)){error=-1;break;}
+                            if(report->scan_event_seen)break;
+                        }
+                        wait_ms(&c,1);
+                    }
+                }else{
+                    error=-1;
+                }
+            }
+        }
+    }
+    report->scan_done=report->scan_event_seen;
+    if(shutdown_dma(&c,&saved))return -1;
+    if(error)return 0;
+    if(report->ready)report->failed_register=0;
+    return report->ready&&report->scan_sent&&report->scan_event_seen?1:0;
 }

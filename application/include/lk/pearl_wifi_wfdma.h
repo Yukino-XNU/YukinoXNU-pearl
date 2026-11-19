@@ -47,6 +47,9 @@ struct pearl_wfdma_report {
     /* Post-ready normal-space query (CMD_ID_GET_NIC_CAPABILITY) response.
      * After FW start the command ring uses ENUM_CMD_ID, not ENUM_INIT_CMD_ID. */
     lk_u32 query_seq,query_eid,query_payload0,query_payload1;unsigned query_seen;
+    /* Stage 11: one normal-space SCAN_REQ and the matching RX event. */
+    lk_u32 scan_seq,scan_event[8];unsigned scan_sent,scan_done,scan_event_seen;
+    unsigned nvram_fragments,basic_config,bss_info,bss_active;
 };
 /* Programs host DMA0, copies the plain non-EMI N9 regions through the AP2WF
  * dyn window, sends INIT_CMD_ID_DYN_MEM_MAP_FW_FINISH and waits for the WLAN
@@ -56,6 +59,12 @@ int pearl_wfdma_start_n9(const struct pearl_wfdma_io *,lk_u64 dma_base,
                          lk_u32 dma_size,
                          const struct pearl_wfdma_dyn_region *,unsigned regions,
                          struct pearl_wfdma_report *);
+/* Stage 11: start N9, send one normal-space SCAN_REQ and wait for its RX
+ * event.  No iOS network state is published; DMA is restored on return. */
+int pearl_wfdma_scan_test(const struct pearl_wfdma_io *,lk_u64 dma_base,
+                          lk_u32 dma_size,
+                          const struct pearl_wfdma_dyn_region *,unsigned regions,
+                          struct pearl_wfdma_report *);
 /* Ring/DMA-enable readback only: no command, no dyn window, no ready poll. */
 int pearl_wfdma_ring_test(const struct pearl_wfdma_io *,lk_u64 dma_base,
                           lk_u32 dma_size,struct pearl_wfdma_report *);
