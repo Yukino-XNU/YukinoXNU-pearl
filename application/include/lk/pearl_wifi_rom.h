@@ -14,6 +14,9 @@ struct pearl_wifi_rom_io {
     /* Optional bounded operation while ROM is idle;0=success. Failure is
      * reported separately and still follows normal reset/config cleanup. */
     int (*on_idle)(void *);
+    /* Live owner: after a successful on_idle, leave the CPU running and keep
+     * the AP2WF/WMMCU register patches instead of restoring/resetting. */
+    unsigned retain;
 };
 struct pearl_wifi_rom_result {
     unsigned released,ready,polls,reset_restored,config_restored;

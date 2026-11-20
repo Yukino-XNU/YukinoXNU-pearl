@@ -1,121 +1,124 @@
-/*
- * Read-only probe of the Pearl SOC7_0 / connsys power state.
- *
- * Lesson from xaga12/xaga13: touching the 0x18000000 conn window while the
- * connsys power domain is unverified wedges the AXI bus and stops the kernel
- * early in IOKit, before the log ring is initialized. corot first confirms
- * the power/pin state and only then touches the PCIe/ROM windows; do the
- * same here:
- *
- *   - map and read only the always-on SPM (0x1c001000), never the conn window;
- *   - only add conn accesses once the SOC7_0 connsys power sequence is known.
- *
- * No register is written.
- */
+/* Pearl SOC7_0 IO80211 frontend.  The board/runtime owner is xnu_wifi_live.c;
+ * this service only serializes iOS requests onto that single ring owner. */
 #include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
-#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
-
+#include <pexpert/device_tree.h>
+#include <kern/thread.h>
+#include <libkern/OSAtomic.h>
+#include <libkern/c++/OSData.h>
+#include <lk/wifi_registry.h>
 extern "C" {
-unsigned long ml_io_map(unsigned long, unsigned long);
-int pearl_nv_probe(void);
-void pearl_nv_publish(void);
+#include <lk/xnu_wifi.h>
+#include <lk/wifi_ios.h>
 }
 
-static inline unsigned int
-wifi_rd(volatile unsigned char *base, unsigned int offset)
-{
-    return *(volatile unsigned int *)(base + offset);
-}
-
-/* Called by the board IOService; runs only with yukino-wifi-probe=1. */
-extern "C" void
-yukino_wifi_probe(void)
-{
-    DTEntry node;
-    const void *value;
-    unsigned length;
-
-    printf("YukinoXNU: WiFi probe start\n");
-
-    if (SecureDTLookupEntry(NULL, "/wlan", &node) != kSuccess) {
-        printf("YukinoXNU: WiFi /wlan missing\n");
-        return;
-    }
-    if (SecureDTGetProperty(node, "compatible", &value, &length) != kSuccess ||
-        length != sizeof("xiaomi,pearl-soc7-wifi") ||
-        memcmp(value, "xiaomi,pearl-soc7-wifi", length)) {
-        printf("YukinoXNU: WiFi /wlan not a Pearl SOC7 node\n");
-        return;
-    }
-
-    unsigned long long banks[10];
-    if (SecureDTGetProperty(node, "registers", &value, &length) != kSuccess ||
-        length != sizeof(banks)) {
-        printf("YukinoXNU: WiFi /wlan has no Pearl register map\n");
-        return;
-    }
-    memcpy(banks, value, sizeof(banks));
-    if (banks[6] != 0x1c001000ULL || banks[7] != 0x1000ULL) {
-        printf("YukinoXNU: WiFi unexpected SPM bank; probe refused\n");
-        return;
-    }
-
-    /* Map only the SPM (bank 3, 0x1c001000): always-on domain, safe to read.
-     * Reading the 0x18000000 conn window with the domain off wedges AXI. */
-    volatile unsigned char *spm =
-        (volatile unsigned char *)ml_io_map(banks[6], banks[7]);
-    if (!spm) {
-        printf("YukinoXNU: WiFi SPM map failed %llx/%llx\n", banks[6], banks[7]);
-        return;
-    }
-
-    unsigned int primary = wifi_rd(spm, 0xf34);
-    unsigned int secondary = wifi_rd(spm, 0xf38);
-    unsigned int spm_status = wifi_rd(spm, 0xe04);
-    printf("YukinoXNU: WiFi SPM=%08x (conn window not touched)\n", spm_status);
-    /* mt6895_pos_gen.c checks primary/secondary ACK at bits 30/31,
-     * then releases the clock gate, isolation and reset in that order. */
-    if (spm_status == 0xffffffffU) {
-        printf("YukinoXNU: WiFi CONN power state unconfirmed (invalid read)\n");
-    } else {
-        printf("YukinoXNU: WiFi CONN power=%u/%u ack=%u/%u iso=%u clock_disabled=%u reset_released=%u\n",
-            (spm_status >> 2) & 1, (spm_status >> 3) & 1,
-            (spm_status >> 30) & 1, (spm_status >> 31) & 1,
-            (spm_status >> 1) & 1, (spm_status >> 4) & 1, spm_status & 1);
-    }
-    /* Capture global SPM copies around CONN_PWR_CON. MT6895 scpsys uses
-     * IS_PWR_CON_ON for CONN: only its local ACK30/31 are decoded above. */
-    unsigned int primary_after = wifi_rd(spm, 0xf34);
-    unsigned int secondary_after = wifi_rd(spm, 0xf38);
-    printf("YukinoXNU: WiFi SPM global=%08x/%08x second=%08x/%08x stable=%u\n",
-        primary, primary_after, secondary, secondary_after,
-        primary != 0xffffffffU && secondary != 0xffffffffU &&
-        primary == primary_after && secondary == secondary_after);
-    printf("YukinoXNU: WiFi probe done; SOC7_0 power/firmware work pending\n");
-}
-
-/* Stage 1: KernelConfigTables matches this class, so the driver is linked for
- * real. The probe stays read-only and is gated on yukino-wifi-probe=1; a
- * failure therefore cannot disturb the verified touch/boot path. */
-class YukinoWiFiHardware : public IOService {
+class YukinoWiFiHardware : public IO80211Controller {
     OSDeclareDefaultStructors(YukinoWiFiHardware);
+    volatile UInt32 running,workerDone;
+    struct lk_wifi_probe probe;
+    static int cancelled(void *context) {
+        return !OSCompareAndSwap(1,1,&((YukinoWiFiHardware *)context)->running);
+    }
+    void quiesce() {
+        OSCompareAndSwap(1,0,&running);
+        for(unsigned i=0;i<250 && !OSCompareAndSwap(1,1,&workerDone);++i)IOSleep(20);
+        if(!OSCompareAndSwap(1,1,&workerDone))IOLog("YukinoXNU: WiFi worker shutdown timeout\n");
+    }
+    static void run(void *arg,wait_result_t) {
+        YukinoWiFiHardware *self=(YukinoWiFiHardware *)arg;
+        /* Let display/touch/userland settle before the CONN power cycle. */
+        IOSleep(12000);
+        struct lk_wifi_probe *s=&self->probe;
+        memset(s,0,sizeof(*s));
+        s->cancel_context=self;s->cancelled=cancelled;
+        int error=yukino_wifi_board_probe(s,0);
+        self->setProperty("ProbeError",(unsigned)error,32);
+        self->setProperty("ProbeStage",s->stage,32);
+        if(error||!s->runtime_ready){
+            IOLog("YukinoXNU: WiFi board probe failed rc=%d stage=%u\n",error,s->stage);
+            OSCompareAndSwap(0,1,&self->workerDone);self->release();return;
+        }
+        self->setProperty("FactoryNVRAMValid",s->nvram_stage==5&&!s->nvram_error);
+        self->setProperty("FactoryNVRAMBytes",s->nvram.size,32);
+        self->setProperty("FactoryNVRAMFragments",s->nvram_submitted,32);
+        if(s->nvram_stage==5&&!s->nvram_error){
+            OSData *mac=OSData::withBytes(s->nvram.mac,6);
+            if(mac){self->setProperty("FactoryMACAddress",mac);mac->release();}
+        }
+        int e=yukino_wifi_network_start(self,s);
+        self->setProperty("BSDControlError",(unsigned)e,32);
+        self->setProperty("BSDControlReady",e==0);
+        IOLog("YukinoXNU: WiFi iOS frontend rc=%d\n",e);
+        if(e){yukino_wifi_board_stop();OSCompareAndSwap(0,1,&self->workerDone);self->release();return;}
+        self->setProperty("WiFiNetworkingReady",true);
+        unsigned ticks=0;
+        while(OSCompareAndSwap(1,1,&self->running)){
+            unsigned enabled;
+            if(yukino_wifi_network_request(&enabled)){
+                int rc=yukino_wifi_runtime_enable(s,enabled);
+                yukino_wifi_network_complete(rc,enabled);
+                if(rc){s->error=rc;break;}
+            }
+            if(yukino_wifi_network_scan_request()){
+                int rc=yukino_wifi_runtime_scan(s);
+                if(rc)yukino_wifi_network_scan_complete(rc,0,0);
+            }
+            if(yukino_wifi_network_disconnect_request())yukino_wifi_runtime_disconnect();
+            {
+                lk_wifi_join join;lk_wifi_bss ap;
+                if(yukino_wifi_network_join_request(&join,&ap)){
+                    int rc=yukino_wifi_runtime_join(s,&join,&ap);
+                    lk_wifi_secret_clear(&join,sizeof(join));
+                    if(rc){
+                        lk_wifi_station_status status={};status.phase=LK_WIFI_STA_FAILED;
+                        status.error=rc;status.result=2;yukino_wifi_network_station(&status);
+                    }
+                }
+            }
+            {
+                unsigned char frame[LK_WIFI_STATION_FRAME];unsigned bytes;
+                for(unsigned i=0;i<16&&yukino_wifi_network_transmit(frame,sizeof(frame),&bytes);++i){
+                    if(yukino_wifi_runtime_output(frame,bytes))break;
+                }
+            }
+            int rc=yukino_wifi_runtime_poll(s);
+            if(rc){s->error=rc;break;}
+            if(++ticks==250){
+                ticks=0;
+                self->setProperty("RuntimeEventsReceived",s->runtime_events,32);
+                self->setProperty("ScanResults",s->scan_received,32);
+                self->setProperty("ScanRejected",s->scan_rejected,32);
+                self->setProperty("ScanDone",s->scan_done,32);
+                self->setProperty("CommandStatus",s->command_status,32);
+            }
+            IOSleep(20);
+        }
+        yukino_wifi_network_stop();
+        int cleanup=yukino_wifi_board_stop();if(!s->error)s->error=cleanup;
+        self->setProperty("RuntimeError",(unsigned)s->error,32);
+        IOLog("YukinoXNU: WiFi runtime stopped rc=%d; radio restored\n",s->error);
+        OSCompareAndSwap(0,1,&self->workerDone);self->release();
+    }
 public:
-    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
-        if (!IOService::start(provider)) return false;
-        /* yukino_storage_rootdev normally reads NV during root mount. Keep an
-         * idempotent fallback here, then publish the identity in a safe IOKit
-         * service context before any radio probe or userland client. */
-        pearl_nv_probe();
-        pearl_nv_publish();
-        int enabled = 0;
-        if (PE_parse_boot_argn("yukino-wifi-probe", &enabled, sizeof(enabled)) &&
-            (enabled >= 1 && enabled <= 8))
-            yukino_wifi_probe();
-        registerService();
-        return true;
+    bool start(IOService *provider) override {
+        running=0;workerDone=1;int off=0;DTEntry node;
+        if(PE_parse_boot_argn("yukino-wifi-off",&off,sizeof(off))&&off==1)return false;
+        if(SecureDTLookupEntry(NULL,"/wlan",&node)!=kSuccess)return false;
+        if(!IOService::start(provider))return false;
+        setName("YukinoWiFiHardware");setProperty("WiFiNetworkingReady",false);
+        running=1;workerDone=0;retain();thread_t thread;
+        if(kernel_thread_start(run,this,&thread)!=KERN_SUCCESS){
+            workerDone=1;running=0;release();return false;
+        }
+        thread_deallocate(thread);registerService();return true;
+    }
+    void stop(IOService *provider) override {
+        quiesce();IOService::stop(provider);
+    }
+    void systemWillShutdown(IOOptionBits specifier) override {
+        quiesce();IOService::systemWillShutdown(specifier);
     }
 };
-
-OSDefineMetaClassAndStructors(YukinoWiFiHardware, IOService);
+OSDefineMetaClassAndStructors(YukinoWiFiHardware,IO80211Controller);

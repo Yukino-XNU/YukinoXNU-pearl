@@ -48,9 +48,14 @@ XNU_DEVICE_SOURCES += application/include/lk/pearl_backlight.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_backlight_levels.h
 # Stage 1 Wi-Fi probe: the only YukinoWiFiHardware implementation for Pearl.
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi.cpp
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_live.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_power.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_stage.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_rom.c
+XNU_DEVICE_SOURCES += application/wifi/kernel_network.cpp
+XNU_DEVICE_SOURCES += application/wifi/ios.c
+XNU_DEVICE_SOURCES += application/wifi/scan.c
+XNU_DEVICE_SOURCES += application/wifi/station_wire.c
 XNU_DEVICE_SOURCES += application/wifi/pearl_firmware.c
 XNU_DEVICE_SOURCES += application/wifi/pearl_memory.c
 XNU_DEVICE_SOURCES += application/wifi/pearl_stage.c
@@ -70,6 +75,7 @@ XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_stage.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_rom.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_hif.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_wfdma.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_live.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_wifi_checkpoint.h
 # Opt-in MT6895 SCP state probe and native RV55 mailbox bring-up.
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_scp.c

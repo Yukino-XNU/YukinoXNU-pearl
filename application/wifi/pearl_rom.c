@@ -76,6 +76,12 @@ int pearl_wifi_rom_probe(const struct pearl_wifi_rom_io *io,lk_u64 emi,
         if(r->extension_status==-2)return -1; /* Uncertain handoff: no force-off. */
         extension_ok=r->extension_status==0;
     }
+    /* Persistent driver handoff: the firmware owner keeps running and the
+     * remap/WMMCU wiring above stays programmed.  Never restore here. */
+    if(io->retain&&r->ready&&extension_ok){
+        if(!checkpoint(&p,"rom-live-retained"))return 0;
+        return 1;
+    }
 cleanup:
     if(!read_reg(&p,CPU_RESET,&reset))return -1;
     if((reset&1)&&(!write_reg(&p,CPU_RESET,reset&~1U)||

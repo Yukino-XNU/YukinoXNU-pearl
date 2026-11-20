@@ -11,6 +11,7 @@
 #include <lk/pearl_wifi_checkpoint.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern void ml_io_unmap(vm_offset_t, vm_size_t);
 extern void delay(int);
 void pearl_wifi_power_probe(void);
 extern int pearl_wifi_stage_firmware(void *,int (*)(void *));
@@ -20,6 +21,7 @@ extern int pearl_wifi_start_rom_hif_owned(void *,int (*)(void *));
 extern int pearl_wifi_start_rom_n9(void *,int (*)(void *));
 extern int pearl_wifi_start_rom_ring(void *,int (*)(void *));
 extern int pearl_wifi_start_rom_scan(void *,int (*)(void *));
+extern int pearl_wifi_start_rom_live(void *,int (*)(void *));
 
 struct wifi_power {
     vm_offset_t spm,infra,top;
@@ -28,6 +30,9 @@ struct wifi_power {
 };
 static unsigned wifi_power_started;
 static int checkpoint_enabled;
+static struct wifi_power live_power;
+static vm_offset_t live_rgu,live_on,live_clk,live_host,live_sleep,live_cfg;
+static int live_active;
 static int wifi_checkpoint(const char *step)
 {
     if(!checkpoint_enabled)return 1;
@@ -187,6 +192,7 @@ static int wifi_wfsys_wait(struct wifi_power *p,vm_offset_t base,unsigned off,
     return 0;
 }
 struct wifi_stage_gate {struct wifi_power *p;vm_offset_t rgu,on,host,sleep,cfg;};
+static struct wifi_stage_gate live_gate;
 static int wifi_stage_live(void *arg)
 {
     struct wifi_stage_gate *g=arg;
@@ -201,7 +207,7 @@ static int wifi_stage_ready(void *arg)
     struct wifi_stage_gate *g=arg;
     return wifi_stage_live(arg) && !(wifi_read(g->rgu,0x120)&1);
 }
-static int wifi_wfsys_probe(struct wifi_power *p,int stage)
+static int wifi_wfsys_probe(struct wifi_power *p,int stage,int live_mode)
 {
     if (!wifi_conn_ready(p)) return 0;
     vm_offset_t rgu=ml_io_map(0x18000000,4096),on=ml_io_map(0x18001000,4096);
@@ -243,6 +249,15 @@ static int wifi_wfsys_probe(struct wifi_power *p,int stage)
         pass=pearl_wifi_stage_firmware(&gate,wifi_stage_ready);
         if(!wifi_stage_ready(&gate))goto retained;
         if(pass && stage>=6){
+            if(live_mode){
+                pass=pearl_wifi_start_rom_live(&gate,wifi_stage_live);
+                if(pass<0||!wifi_stage_ready(&gate))goto retained;
+                live_power=*p;live_gate=gate;
+                live_rgu=rgu;live_on=on;live_clk=clk;live_host=host;
+                live_sleep=sleep;live_cfg=cfg;live_active=1;
+                printf("YukinoXNU: WiFi W3 live owner retained; CONN/WFSYS powered, CPU running\n");
+                return 1;
+            }
             pass=stage>=11?pearl_wifi_start_rom_scan(&gate,wifi_stage_live):
                 stage>=10?pearl_wifi_start_rom_n9(&gate,wifi_stage_live):
                 stage>=9?pearl_wifi_start_rom_ring(&gate,wifi_stage_live):
@@ -294,28 +309,27 @@ static int wifi_power_cleanup(struct wifi_power *p)
         wifi_wait(p->infra,0xc4c,1U<<8,1U<<8);
 }
 
-void pearl_wifi_power_probe(void)
+static int wifi_power_run(int enabled,int live)
 {
-    int enabled=0;DTEntry node;const void *value;unsigned bytes;uint64_t banks[10];
-    if (!PE_parse_boot_argn("yukino-wifi-probe",&enabled,sizeof(enabled)) || (enabled<2 || enabled>11) ||
-        SecureDTLookupEntry(NULL,"/wlan",&node)!=kSuccess ||
+    DTEntry node;const void *value;unsigned bytes;uint64_t banks[10];
+    if (SecureDTLookupEntry(NULL,"/wlan",&node)!=kSuccess ||
         SecureDTGetProperty(node,"compatible",&value,&bytes)!=kSuccess ||
         bytes!=sizeof("xiaomi,pearl-soc7-wifi") || memcmp(value,"xiaomi,pearl-soc7-wifi",bytes) ||
-        SecureDTGetProperty(node,"registers",&value,&bytes)!=kSuccess || bytes!=sizeof(banks)) return;
+        SecureDTGetProperty(node,"registers",&value,&bytes)!=kSuccess || bytes!=sizeof(banks)) return 0;
     memcpy(banks,value,sizeof(banks));
     if (banks[2]!=0x10001000 || banks[3]!=4096 || banks[6]!=0x1c001000 || banks[7]!=4096 ||
-        __atomic_exchange_n(&wifi_power_started,1,__ATOMIC_ACQ_REL)) return;
+        __atomic_exchange_n(&wifi_power_started,1,__ATOMIC_ACQ_REL)) return 0;
     checkpoint_enabled=enabled>=5;
     struct wifi_power p={0};int pass=0;
     p.spm=ml_io_map(banks[6],4096);p.infra=ml_io_map(banks[2],4096);p.top=ml_io_map(0x10000000,4096);
     if (!p.spm || !p.infra || !p.top) {
-        printf("YukinoXNU: WiFi W1 AO map failed; no writes\n");return;
+        printf("YukinoXNU: WiFi W1 AO map failed; no writes\n");return 0;
     }
     p.initial_power=wifi_read(p.spm,0xe04);p.initial_enable=wifi_read(p.spm,0);
     p.initial_clock=wifi_read(p.top,0x150);wifi_power_snapshot(&p,"baseline");
     const unsigned protection[]={0xc90,0xc9c,0xc50,0xc5c,0xc40,0xc4c};
     for (unsigned i=0;i<6;++i) if (wifi_read(p.infra,protection[i])==UINT32_MAX) {
-        printf("YukinoXNU: WiFi W1 invalid AO protection read; no writes\n");return;
+        printf("YukinoXNU: WiFi W1 invalid AO protection read; no writes\n");return 0;
     }
     /* Both domains must be idle: GPU has just released its power reference.
      * Initial CONN local ACKs/requests off, reset held, isolation/clock gated.
@@ -324,12 +338,12 @@ void pearl_wifi_power_probe(void)
     if (p.initial_power==UINT32_MAX || p.initial_enable==UINT32_MAX || p.initial_clock==UINT32_MAX ||
         (p.initial_power&0xc000001fU)!=0x12 || wifi_read(p.spm,0xebc)==UINT32_MAX ||
         (wifi_read(p.spm,0xebc)&0xc0000000U)) {
-        printf("YukinoXNU: WiFi W1 initial power ownership gate rejected; no writes\n");return;
+        printf("YukinoXNU: WiFi W1 initial power ownership gate rejected; no writes\n");return 0;
     }
-    if(!wifi_checkpoint("before-protection"))return;
+    if(!wifi_checkpoint("before-protection"))return 0;
     wifi_request_protection(&p);
     wifi_power_snapshot(&p,"pre-power-protection-requested");
-    if(!wifi_checkpoint("before-spm-enable"))return;
+    if(!wifi_checkpoint("before-spm-enable"))return 0;
     p.touched=1;
     wifi_write(p.spm,0,0x0b160000U|(p.initial_enable&0xffffU)|1);
     if(!wifi_checkpoint("spm-enable-written") || !wifi_wait(p.spm,0,1,1))goto cleanup;
@@ -360,15 +374,46 @@ void pearl_wifi_power_probe(void)
     }
     if (enabled>=4 && pass) {
         if(!wifi_checkpoint("before-wfsys"))goto cleanup;
-        pass=wifi_wfsys_probe(&p,enabled);
-        if (pass<0) return;
+        pass=wifi_wfsys_probe(&p,enabled,live);
+        if (pass<0) return 0;
     }
 cleanup:
     if (!wifi_power_cleanup(&p)) {
         wifi_power_snapshot(&p,"retained");
-        printf("YukinoXNU: WiFi W1 result=-1; cleanup uncertain, no force-off/retry; no CONN accesses\n");return;
+        printf("YukinoXNU: WiFi W1 result=-1; cleanup uncertain, no force-off/retry; no CONN accesses\n");return 0;
     }
     wifi_power_snapshot(&p,"restored");
     printf("YukinoXNU: WiFi W%u result=%u; CONN off/protected, AP clock and SPM enable restored\n",enabled-1,pass?1:0);
     (void)wifi_checkpoint("restored");
+    return pass?1:0;
+}
+void pearl_wifi_power_probe(void)
+{
+    int enabled=0;
+    if(!PE_parse_boot_argn("yukino-wifi-probe",&enabled,sizeof(enabled)) ||
+       enabled<2 || enabled>11)return;
+    (void)wifi_power_run(enabled,0);
+}
+int pearl_wifi_power_begin_live(void)
+{
+    if(live_active)return 0;
+    return wifi_power_run(12,1)>0?0:-1;
+}
+int pearl_wifi_power_end_live(void)
+{
+    if(!live_active)return 0;
+    live_active=0;
+    int error=0;
+    if(!wifi_power_cleanup(&live_power)){
+        printf("YukinoXNU: WiFi live cleanup uncertain; CONN retained\n");return -1;
+    }
+    wifi_power_snapshot(&live_power,"live-restored");
+    if(live_rgu)ml_io_unmap(live_rgu,4096);
+    if(live_on)ml_io_unmap(live_on,4096);
+    if(live_clk)ml_io_unmap(live_clk,4096);
+    if(live_host)ml_io_unmap(live_host,4096);
+    if(live_sleep)ml_io_unmap(live_sleep,4096);
+    if(live_cfg)ml_io_unmap(live_cfg,4096);
+    live_rgu=live_on=live_clk=live_host=live_sleep=live_cfg=0;
+    return error;
 }

@@ -9,6 +9,7 @@
  *     (0x41) over the CMD ring, INIT_WIFI_CMD 0xA0, then WLAN ready bit.
  * No FWDL ring, interrupt, RF, PMIC, key or calibration access. */
 #include <lk/pearl_wifi_wfdma.h>
+#include <lk/pearl_wifi_live.h>
 #include <lk/pearl_nv.h>
 #include <lk/wifi_nvram.h>
 
@@ -797,4 +798,256 @@ int pearl_wfdma_scan_test(const struct pearl_wfdma_io *io,lk_u64 dma_base,
     if(error)return 0;
     if(report->ready)report->failed_register=0;
     return report->ready&&report->scan_sent&&report->scan_event_seen?1:0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistent live owner.  The bounded probes above always restore the
+ * WFDMA; this path keeps the validated SOC7 profile running for the XNU
+ * IO80211 runtime.  Ring 15 is the AP command ring, ring 2 the MCU event
+ * ring and ring 0 the band-0 data/management ring. */
+#define LIVE_TX_DESC_OFF  0x0000U
+#define LIVE_FW_PKT_OFF   0x2000U
+#define LIVE_RX0_DESC_OFF 0x4000U
+#define LIVE_RX2_DESC_OFF 0x4800U
+#define LIVE_TX_BUF_OFF   0x5000U
+#define LIVE_RX0_BUF_OFF  0x15000U
+#define LIVE_RX2_BUF_OFF  0x95000U
+#define LIVE_RX0_COUNT    128U
+#define LIVE_RX2_COUNT    16U
+#define LIVE_TX_SLOTS     16U
+#define LIVE_BUF_SIZE     4096U
+#define LIVE_RX0_EXT      0x00000004U /* prefetch index0 */
+#define LIVE_RX2_EXT      0x00800004U /* prefetch index2 */
+#define LIVE_TX15_EXT     0x02c00004U /* prefetch index11 */
+#define LIVE_RX_GROUP     8U
+
+struct live_context {
+    struct context c;
+    struct saved_regs saved;
+    struct pearl_wfdma_io io;
+    struct pearl_wfdma_report report;
+    lk_u32 rx_cidx[2];
+    unsigned started;
+};
+static struct live_context live;
+struct pearl_wfdma_live { unsigned unused; };
+
+static int live_layout_valid(lk_u64 base,lk_u32 size)
+{
+    return !(base&0x3fffU) && !(base&0xffffffff00000000ULL) &&
+        size>=0xa5000U && base+size<=0x100000000ULL && base+size>base;
+}
+static int live_program_rings(struct context *c)
+{
+    lk_u64 base=c->dma_base;
+    lk_u32 tx_desc=(lk_u32)(base+LIVE_TX_DESC_OFF);
+    lk_u32 rx0_desc=(lk_u32)(base+LIVE_RX0_DESC_OFF);
+    lk_u32 rx2_desc=(lk_u32)(base+LIVE_RX2_DESC_OFF);
+    for(lk_u32 i=0;i<PEARL_WFDMA_TX_RING_SIZE*4U;++i)
+        if(dwrite(c,LIVE_TX_DESC_OFF+i*4,0))return -1;
+    for(lk_u32 i=0;i<LIVE_RX0_COUNT*4U;++i)
+        if(dwrite(c,LIVE_RX0_DESC_OFF+i*4,0))return -1;
+    for(lk_u32 i=0;i<LIVE_RX2_COUNT*4U;++i)
+        if(dwrite(c,LIVE_RX2_DESC_OFF+i*4,0))return -1;
+    for(lk_u32 i=0;i<LIVE_TX_SLOTS*LIVE_BUF_SIZE/4U;++i)
+        if(dwrite(c,LIVE_TX_BUF_OFF+i*4,0))return -1;
+    for(unsigned i=0;i<LIVE_RX0_COUNT;++i){
+        lk_u32 buffer=(lk_u32)(base+LIVE_RX0_BUF_OFF+i*LIVE_BUF_SIZE);
+        if(dwrite(c,LIVE_RX0_DESC_OFF+i*16+0,buffer)||
+           dwrite(c,LIVE_RX0_DESC_OFF+i*16+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
+           dwrite(c,LIVE_RX0_DESC_OFF+i*16+8,0)||
+           dwrite(c,LIVE_RX0_DESC_OFF+i*16+12,0))return -1;
+    }
+    for(unsigned i=0;i<LIVE_RX2_COUNT;++i){
+        lk_u32 buffer=(lk_u32)(base+LIVE_RX2_BUF_OFF+i*LIVE_BUF_SIZE);
+        if(dwrite(c,LIVE_RX2_DESC_OFF+i*16+0,buffer)||
+           dwrite(c,LIVE_RX2_DESC_OFF+i*16+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
+           dwrite(c,LIVE_RX2_DESC_OFF+i*16+8,0)||
+           dwrite(c,LIVE_RX2_DESC_OFF+i*16+12,0))return -1;
+    }
+    if(wr(c,TX_RING(TX_CMD_RING)+0,tx_desc)||
+       wr(c,TX_RING(TX_CMD_RING)+4,PEARL_WFDMA_TX_RING_SIZE)||
+       wr(c,TX_RING(TX_CMD_RING)+8,0)||
+       wr(c,TX_RING(TX_CMD_RING)+12,0))return -1;
+    if(wr(c,RX_RING(0)+0,rx0_desc)||wr(c,RX_RING(0)+4,LIVE_RX0_COUNT)||
+       wr(c,RX_RING(0)+8,LIVE_RX0_COUNT-1)||wr(c,RX_RING(0)+12,0))return -1;
+    if(wr(c,RX_RING(RX_EVT_RING)+0,rx2_desc)||
+       wr(c,RX_RING(RX_EVT_RING)+4,LIVE_RX2_COUNT)||
+       wr(c,RX_RING(RX_EVT_RING)+8,LIVE_RX2_COUNT-1)||
+       wr(c,RX_RING(RX_EVT_RING)+12,0))return -1;
+    if(wr(c,TX_EXT_CMD,LIVE_TX15_EXT)||
+       wr(c,RX_EXT_EVT,LIVE_RX0_EXT)||
+       wr(c,RX_EXT_PREFETCH,0x00400004U)||
+       wr(c,RX_EXT_DATA0,LIVE_RX2_EXT))return -1;
+    return 0;
+}
+static int live_init_dma(struct context *c,struct saved_regs *s)
+{
+    lk_u32 value;
+    if(snapshot(c,s))return 1;
+    if(s->glo&(GLO_TX_EN|GLO_RX_EN|GLO_TX_BUSY|GLO_RX_BUSY)){
+        c->report->global_config=s->glo;
+        failed(c,WFDMA_GLO_CFG);
+        return 1;
+    }
+    if(wr(c,WFDMA_RST_DTX,0xffffffffU)||wr(c,WFDMA_RST_DRX,0xffffffffU))return -1;
+    if(!checkpoint(c,"wfdma-live-before-rings")||live_program_rings(c))return -1;
+    if(wr(c,WFDMA_INT_ENA,0)||wr(c,WFDMA_INT_STA,0xffffffffU))return -1;
+    if(wr(c,WFDMA_GLO_CFG,(s->glo&~(GLO_CHAIN|GLO_OMIT_RX_INFO))|
+           GLO_PDMA_BT_SIZE|GLO_TX_WB_DDONE|GLO_FIFO_LITTLE_ENDIAN|
+           GLO_OMIT_TX_INFO|GLO_OMIT_RX_INFO_PFET2|GLO_CLK_GATE_DIS))return -1;
+    if(rd(c,WFDMA_GLO_CFG,&value)||(value&GLO_CHAIN)){
+        failed(c,WFDMA_GLO_CFG);return -1;
+    }
+    if(wr(c,WFDMA_GLO_CFG,value|GLO_TX_EN|GLO_RX_EN))return -1;
+    if(rd(c,WFDMA_GLO_CFG,&value))return -1;
+    c->report->global_config=value;
+    c->report->dma_enabled=(value&GLO_TX_EN)&&(value&GLO_RX_EN);
+    if(!c->report->dma_enabled){failed(c,WFDMA_GLO_CFG);return -1;}
+    if(!checkpoint(c,"wfdma-live-rings-enabled"))return -1;
+    return 0;
+}
+int pearl_wfdma_live_start(const struct pearl_wfdma_io *io,lk_u64 dma_base,
+                           lk_u32 dma_size,
+                           const struct pearl_wfdma_dyn_region *regions,
+                           unsigned count,struct pearl_wfdma_report *report)
+{
+    if(!report)return -1;
+    *report=(struct pearl_wfdma_report){0};
+    if(live.started)return -1;
+    if(!io||!io->ready||!io->read32||!io->write32||!io->read_dma||
+       !io->write_dma||!io->checkpoint||!regions||
+       !live_layout_valid(dma_base,dma_size))return 0;
+    live=(struct live_context){0};
+    live.io=*io;
+    live.c=(struct context){&live.io,&live.report,dma_base,dma_size,0};
+    live.rx_cidx[0]=LIVE_RX0_COUNT-1;
+    live.rx_cidx[1]=LIVE_RX2_COUNT-1;
+    int state=live_init_dma(&live.c,&live.saved);
+    if(state>0){*report=live.report;return 0;}
+    int error=state? -1:0;
+    if(!error&&read_rings(&live.c))error=-1;
+    if(!error&&!checkpoint(&live.c,"wfdma-live-dyn-map"))error=-1;
+    if(!error&&dyn_copy(&live.c,regions,count))error=-1;
+    if(!error&&!checkpoint(&live.c,"wfdma-live-fw-start"))error=-1;
+    if(!error)error=send_fw_start(&live.c);
+    lk_u32 value;
+    if(!error){
+        for(live.report.polls=0;live.report.polls<3000;++live.report.polls){
+            if(rd(&live.c,WFDMA_READY_REG,&value)){error=-1;break;}
+            live.report.ready_value=value;
+            if((value&WFDMA_READY_BITS)==WFDMA_READY_BITS){live.report.ready=1;break;}
+            wait_ms(&live.c,1);
+        }
+        if(!live.report.ready)failed(&live.c,WFDMA_READY_REG);
+    }
+    if(!error){
+        wait_ms(&live.c,20);
+        live.started=1;
+        *report=live.report;
+        return 1;
+    }
+    int restored=shutdown_dma(&live.c,&live.saved);
+    *report=live.report;
+    return restored?0:-1;
+}
+struct pearl_wfdma_live *pearl_wfdma_live_get(void)
+{
+    return live.started?(struct pearl_wfdma_live *)&live:0;
+}
+int pearl_wfdma_live_send(struct pearl_wfdma_live *owner,const void *packet,
+                          unsigned bytes,unsigned slot)
+{
+    (void)owner;
+    if(!live.started||!packet||!bytes||bytes>LIVE_BUF_SIZE||slot>=LIVE_TX_SLOTS)return -1;
+    struct context *c=&live.c;
+    lk_u32 packet_off=LIVE_TX_BUF_OFF+(slot%LIVE_TX_SLOTS)*LIVE_BUF_SIZE;
+    lk_u32 desc_off=LIVE_TX_DESC_OFF+slot*16U;
+    if((lk_u64)packet_off+bytes>c->dma_size)return -1;
+    for(unsigned i=0;i<bytes;i+=4){
+        lk_u32 word=0;
+        for(unsigned j=0;j<4&&i+j<bytes;++j)word|=(lk_u32)((const unsigned char *)packet)[i+j]<<(8*j);
+        if(dwrite(c,packet_off+i,word))return -1;
+    }
+    if(dwrite(c,desc_off+0,(lk_u32)(c->dma_base+packet_off))||
+       dwrite(c,desc_off+4,(bytes<<DESC_SDLEN0_SHIFT)|TXD_LASTSEC0)||
+       dwrite(c,desc_off+8,0)||dwrite(c,desc_off+12,0))return -1;
+    if(wr(c,TX_RING(TX_CMD_RING)+8,(slot+1U)%PEARL_WFDMA_TX_RING_SIZE))return -1;
+    for(unsigned i=0;i<2000;++i){
+        lk_u32 desc;
+        if(dread(c,desc_off+4,&desc))return -1;
+        if(desc&DESC_DMADONE){++live.report.cmd_sent;return 0;}
+        wait_ms(c,1);
+    }
+    failed(c,TX_RING(TX_CMD_RING)+12);
+    return -1;
+}
+static int live_poll_ring(struct context *c,unsigned ring,void *out,
+                          unsigned capacity,unsigned *bytes)
+{
+    unsigned desc_off=ring ? LIVE_RX2_DESC_OFF:LIVE_RX0_DESC_OFF;
+    unsigned buf_off=ring ? LIVE_RX2_BUF_OFF:LIVE_RX0_BUF_OFF;
+    unsigned count=ring ? LIVE_RX2_COUNT:LIVE_RX0_COUNT;
+    lk_u32 *saved_cidx=&live.rx_cidx[ring ? 1:0];
+    lk_u32 didx;
+    if(rd(c,RX_RING(ring ? RX_EVT_RING:0)+12,&didx))return -1;
+    lk_u32 pending=(didx+count-1U-*saved_cidx)%count;
+    if(!pending)return 0;
+    lk_u32 cidx=(*saved_cidx+1U)%count;
+    unsigned desc=desc_off+cidx*16U;
+    lk_u32 buffer,flags;
+    if(dread(c,desc,&buffer)||dread(c,desc+4,&flags))return -1;
+    if(!(flags&DESC_DMADONE))return 0;
+    unsigned length=(flags>>DESC_SDLEN0_SHIFT)&DESC_SDLEN_MASK;
+    if(!buffer||buffer<c->dma_base||length>LIVE_BUF_SIZE||
+       (lk_u64)buffer+length>c->dma_base+c->dma_size||length>capacity){
+        failed(c,(lk_u32)(c->dma_base+desc+4));
+        return -1;
+    }
+    lk_u32 offset=buffer-(lk_u32)c->dma_base;
+    if(offset<buf_off||offset>=buf_off+count*LIVE_BUF_SIZE){
+        failed(c,buffer);return -1;
+    }
+    for(unsigned i=0;i<length;i+=4){
+        lk_u32 word;
+        if(dread(c,offset+i,&word))return -1;
+        unsigned n=length-i<4?length-i:4;
+        for(unsigned j=0;j<n;++j)((unsigned char *)out)[i+j]=(unsigned char)(word>>(8*j));
+    }
+    if(dwrite(c,desc+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
+       dwrite(c,desc+8,0)||dwrite(c,desc+12,0))return -1;
+    *saved_cidx=cidx;
+    if(!(cidx&(LIVE_RX_GROUP-1U))){
+        c->report->rx_cidx=cidx;
+        if(wr(c,RX_RING(ring ? RX_EVT_RING:0)+8,cidx))return -1;
+    }
+    *bytes=length;
+    return 1;
+}
+int pearl_wfdma_live_poll(struct pearl_wfdma_live *owner,void *out,
+                          unsigned capacity,unsigned *bytes,unsigned *ring)
+{
+    (void)owner;
+    if(!live.started||!out||!bytes||!ring||capacity<64)return -1;
+    *bytes=0;
+    int e=live_poll_ring(&live.c,0,out,capacity,bytes);
+    if(e){*ring=0;return e;}
+    e=live_poll_ring(&live.c,2,out,capacity,bytes);
+    if(e){*ring=2;return e;}
+    return 0;
+}
+int pearl_wfdma_live_sync(struct pearl_wfdma_live *owner,lk_u32 *value)
+{
+    (void)owner;
+    if(!live.started||!value)return -1;
+    int e=rd(&live.c,WFDMA_READY_REG,value);
+    live.c.report->ready_value=*value;
+    return e;
+}
+void pearl_wfdma_live_stop(struct pearl_wfdma_live *owner)
+{
+    (void)owner;
+    if(!live.started)return;
+    (void)shutdown_dma(&live.c,&live.saved);
+    live.started=0;
 }
