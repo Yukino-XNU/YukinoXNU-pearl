@@ -89,9 +89,9 @@ int lk_xnu_load_with_tail(const void *source, lk_u64 source_size, struct lk_memo
 /* Called once before the menu. A loaded image alone is NOT a ready handoff:
  * Apple ADT, boot_args and secondary-CPU ownership are mandatory too. */
 /* Apply per-boot advanced-menu options to the already prepared boot_args.
- * cdc replaces yukino-usb=; preset 1/2 force or remove -v/debug=0x9, while
- * preset 3/4 selects the Wi-Fi probe stage. */
-int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc, int preset)
+ * The default XNU handoff is verbose; replace yukino-usb= and remove the
+ * experimental yukino-wifi-probe= token. */
+int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc)
     __attribute__((visibility("hidden")));
 void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
                           const struct lk_xnu_environment *environment, struct lk_xnu_boot *boot);

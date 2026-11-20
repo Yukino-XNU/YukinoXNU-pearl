@@ -5,7 +5,7 @@
 #include <lk/pearl_options.h>
 #include <lk/pearl_power.h>
 
-struct lk_boot_options lk_boot_options = {.cdc = 1, .xnu_args = 0};
+struct lk_boot_options lk_boot_options = {.cdc = 1};
 
 _Noreturn void lk_pearl_power_off(void *context)
 {

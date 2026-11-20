@@ -74,9 +74,13 @@ invalid:
 
 /* Runtime XNU boot-argument filter for the LK advanced menu.  The prepared
  * boot_args block is plain RAM; rewrite only its bounded command_line field.
- * CDC and Wi-Fi tokens are removed and re-added from the chosen per-boot
- * options.  The XNU args preset controls -v/debug=0x9: Default leaves the
- * payload's own value intact, Verbose forces it on, Quiet removes it. */
+ * The XNU handoff stays verbose; yukino-usb= follows the CDC setting.  The
+ * experimental yukino-wifi-probe stage is removed by default and only added
+ * by a dedicated XNU_WIFI_PROBE=10/11 test build. */
+#ifndef LK_XNU_WIFI_PROBE
+#define LK_XNU_WIFI_PROBE 0
+#endif
+
 static int prefix_word(const char *word, lk_u32 length,
                        const char *prefix, lk_u32 prefix_length)
 {
@@ -96,7 +100,7 @@ static int append_word(char *out, lk_u32 *used, const char *word, lk_u32 length)
     return 0;
 }
 
-int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc, int preset)
+int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc)
 {
     if (!boot || !boot->args) return -1;
     struct lk_xnu_boot_args *args =
@@ -104,31 +108,31 @@ int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc, int preset)
     char out[LK_XNU_COMMAND_LINE_SIZE];
     lk_u32 used = 0;
     const char *p = args->command_line;
-    int want_verbose = preset == 1 ? 1 : preset == 2 ? 0 : -1;
     while (*p) {
         while (*p == ' ') ++p;
         const char *word = p;
         while (*p && *p != ' ') ++p;
         lk_u32 length = (lk_u32)(p - word);
         if (!length) break;
-        if ((want_verbose >= 0 &&
-             ((length == 2 && prefix_word(word, length, "-v", 2)) ||
-              (length == 9 && prefix_word(word, length, "debug=0x9", 9)))) ||
+        if ((length == 2 && prefix_word(word, length, "-v", 2)) ||
+            (length == 9 && prefix_word(word, length, "debug=0x9", 9)) ||
             (length >= 11 && prefix_word(word, length, "yukino-usb=", 11)) ||
             (length >= 18 && prefix_word(word, length, "yukino-wifi-probe=", 18)))
             continue;
         if (append_word(out, &used, word, length)) return -1;
     }
-    if (want_verbose == 1) {
-        if (append_word(out, &used, "-v", 2) ||
-            append_word(out, &used, "debug=0x9", 9)) return -1;
-    }
+    if (append_word(out, &used, "-v", 2) ||
+        append_word(out, &used, "debug=0x9", 9))
+        return -1;
     const char *usb = cdc ? "yukino-usb=1" : "yukino-usb=0";
     if (append_word(out, &used, usb, 12)) return -1;
-    if (preset == 3 && append_word(out, &used, "yukino-wifi-probe=10", 20))
-        return -1;
-    if (preset == 4 && append_word(out, &used, "yukino-wifi-probe=11", 20))
-        return -1;
+#if LK_XNU_WIFI_PROBE == 10
+    if (append_word(out, &used, "yukino-wifi-probe=10", 20)) return -1;
+#elif LK_XNU_WIFI_PROBE == 11
+    if (append_word(out, &used, "yukino-wifi-probe=11", 20)) return -1;
+#elif LK_XNU_WIFI_PROBE != 0
+#error "LK_XNU_WIFI_PROBE must be 0, 10 or 11"
+#endif
     if (used >= LK_XNU_COMMAND_LINE_SIZE) return -1;
     out[used] = 0;
     for (lk_u32 i = 0; i <= used; ++i) args->command_line[i] = out[i];

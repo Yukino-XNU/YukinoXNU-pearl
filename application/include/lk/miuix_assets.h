@@ -45,3 +45,36 @@ extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_key_confirm[];
 #define LK_MIUIX_GEAR_ICON_W 64
 #define LK_MIUIX_GEAR_ICON_H 64
 extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_gear_icon[];
+#define LK_MIUIX_COUNTDOWN_10_W 290
+#define LK_MIUIX_COUNTDOWN_10_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_10[];
+#define LK_MIUIX_COUNTDOWN_9_W 276
+#define LK_MIUIX_COUNTDOWN_9_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_9[];
+#define LK_MIUIX_COUNTDOWN_8_W 276
+#define LK_MIUIX_COUNTDOWN_8_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_8[];
+#define LK_MIUIX_COUNTDOWN_7_W 276
+#define LK_MIUIX_COUNTDOWN_7_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_7[];
+#define LK_MIUIX_COUNTDOWN_6_W 276
+#define LK_MIUIX_COUNTDOWN_6_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_6[];
+#define LK_MIUIX_COUNTDOWN_5_W 276
+#define LK_MIUIX_COUNTDOWN_5_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_5[];
+#define LK_MIUIX_COUNTDOWN_4_W 276
+#define LK_MIUIX_COUNTDOWN_4_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_4[];
+#define LK_MIUIX_COUNTDOWN_3_W 276
+#define LK_MIUIX_COUNTDOWN_3_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_3[];
+#define LK_MIUIX_COUNTDOWN_2_W 276
+#define LK_MIUIX_COUNTDOWN_2_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_2[];
+#define LK_MIUIX_COUNTDOWN_1_W 276
+#define LK_MIUIX_COUNTDOWN_1_H 24
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_countdown_1[];
+#define LK_MIUIX_APPLE_LOGO_W 512
+#define LK_MIUIX_APPLE_LOGO_H 512
+extern LK_MIUIX_HIDDEN const unsigned char lk_miuix_apple_logo[];

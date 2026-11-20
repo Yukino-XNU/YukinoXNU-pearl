@@ -163,6 +163,7 @@ static void yukino_pstore_stage(unsigned stage)
 
 extern volatile uint32_t yukino_cpu_stage[];
 extern volatile int yukino_secondary_stage_target;
+extern void pearl_boot_progress(int) __attribute__((weak));
 
 void yukino_trace_stage(unsigned stage)
 {
@@ -173,6 +174,18 @@ void yukino_trace_stage(unsigned stage)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     if (stage < 0x100) yukino_pstore_stage(stage);
+    if (stage < 0x100 && pearl_boot_progress) {
+        int progress = 0;
+        if (stage >= 0xe0 && stage <= 0xe3) progress = 70;
+        else if (stage >= 0x80 && stage < 0xa0) progress = 55;
+        else if (stage >= 0x70 && stage < 0x80) progress = 45;
+        else if (stage >= 0x60 && stage < 0x70) progress = 35;
+        else if (stage >= 0x50 && stage < 0x60) progress = 25;
+        else if (stage >= 0x40 && stage < 0x50) progress = 15;
+        else if (stage >= 0x30 && stage < 0x40) progress = 10;
+        else if (stage < 0x10) progress = 5;
+        if (progress) pearl_boot_progress(progress);
+    }
     if (!trace || trace[0] != LK_XNU_TRACE_MAGIC || trace[3] != 1 || !trace[1]) return;
     void (*callback)(lk_u64, lk_u64, lk_u64, lk_u64) = (void *)(lk_uptr)trace[1];
     callback(stage, 0, 0, 0);
@@ -335,6 +348,18 @@ void yukino_trace_disable(void)
     } else {
         trace = 0;
     }
+}
+
+/* Quiet handoff teardown: restore the normal exception vectors and drop the
+ * trace sink without drawing the stage dot or moving the boot progress. */
+void yukino_trace_disable_quiet(void)
+{
+    yukino_pstore_init();
+    trace_characters = 0;
+    yukino_trace_fault_leave();
+    yukino_trace_fault_capsule[0] = 0;
+    yukino_trace_fault_capsule[1] = 0;
+    trace = 0;
 }
 
 void yukino_trace_putc(char ch)

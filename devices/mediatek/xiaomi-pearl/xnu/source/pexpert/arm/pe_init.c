@@ -518,8 +518,8 @@ PE_create_console(void)
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 	{
 		int verbose = 0;
-		if (PE_state.video.v_baseAddr &&
-		    PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
+		if (!PE_state.video.v_baseAddr) return;
+		if (PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
 			/* Map and initialise the panel while the previous console still
 			 * owns kprintf: initialize_screen() itself prints, and switching
 			 * cons_ops before the mapping exists would fault. */
@@ -535,7 +535,20 @@ PE_create_console(void)
 			yukino_trace_disable();
 			return;
 		}
-		/* Without -v keep LK's framebuffer console in charge. */
+		/* Quiet graphical mode: initialize the native video state so userland
+		 * can take over, but keep text output off.  Rebuild the Apple splash
+		 * after initialize_screen() acquires the panel, then let
+		 * pearl_boot_progress() fill the bar.  The quiet trace teardown
+		 * restores the normal exception vectors without painting a dot. */
+		extern void pearl_boot_graphics_init(void);
+		extern void yukino_trace_disable_quiet(void);
+		extern int disableConsoleOutput;
+		disableConsoleOutput = TRUE;
+		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+		(void)switch_to_video_console();
+		initialize_screen(NULL, kPEAcquireScreen);
+		pearl_boot_graphics_init();
+		yukino_trace_disable_quiet();
 		return;
 	}
 #endif

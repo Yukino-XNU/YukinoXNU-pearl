@@ -134,6 +134,17 @@ endif
 ifneq ($(strip $(DISPLAY_CANVAS_WIDTH)),)
 TARGET_FLAGS += -DLK_DISPLAY_CANVAS_WIDTH=$(DISPLAY_CANVAS_WIDTH) -DLK_DISPLAY_CANVAS_HEIGHT=$(DISPLAY_CANVAS_HEIGHT) -DLK_DISPLAY_CANVAS_DPI=$(DISPLAY_CANVAS_DPI)
 endif
+# Diagnostic-only LK override: re-add the XNU Wi-Fi probe token for a dedicated
+# stage-10/11 test image. The normal image leaves it out.
+LK_XNU_WIFI_PROBE ?= 0
+ifeq ($(LK_XNU_WIFI_PROBE),0)
+else ifeq ($(LK_XNU_WIFI_PROBE),10)
+TARGET_FLAGS += -DLK_XNU_WIFI_PROBE=10
+else ifeq ($(LK_XNU_WIFI_PROBE),11)
+TARGET_FLAGS += -DLK_XNU_WIFI_PROBE=11
+else
+$(error LK_XNU_WIFI_PROBE must be 0, 10 or 11)
+endif
 XNU_BUNDLE ?=
 WIFI_FIRMWARE_BUNDLE ?=
 GPU_CSF_BUNDLE ?=

@@ -1550,11 +1550,15 @@ int
 pearl_usb_log_checkpoint_line(const char *line)
 {
     unsigned n=0;
-    if(!line)return -1;
+    if(!line)return 0;
     while(n<256 && line[n])++n;
-    if(!n || n==256)return -1;
+    if(!n || n==256)return 0;
+    /* Diagnostic mirror only.  The synchronous UFS raw-log flush is not safe
+     * from the Wi-Fi probe: it can stall behind storage I/O and the last
+     * screen checkpoint is then mistaken for a probe hang.  The console ring
+     * already carries this line for the normal periodic raw-log sync. */
     pearl_usb_console_write(line,(int)n);
-    return pearl_usb_log_checkpoint();
+    return 0;
 }
 
 static void

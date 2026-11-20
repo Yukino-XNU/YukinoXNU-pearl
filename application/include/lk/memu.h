@@ -29,6 +29,10 @@ struct lk_memu {
     lk_u32 count, selected;
     int committed;
     int page; /* Renderer-owned page: 0=main selector, 1=advanced. */
+    /* Auto-boot the selected ready entry after this many seconds without a
+     * key press. 0 disables it. Any key cancels it permanently. */
+    int auto_boot_seconds;
+    int auto_boot_remaining; /* Renderer-visible seconds, 0 when cancelled. */
     /* Optional idle poll while waiting for input. It may publish a deferred
      * console scroll or repaint an idle UI region, but must not print,
      * allocate or block. */
@@ -52,6 +56,9 @@ void lk_memu_render_miuix(const struct lk_memu *menu, void *context);
 /* Earliest branded frame, used as soon as the framebuffer is safe to draw.
  * Does not require or mutate the menu cache. */
 void lk_memu_splash_miuix(void *context);
+/* Apple-logo + empty progress track for the XNU handoff.  The XNU quiet
+ * framebuffer console keeps this frame and fills the bar. */
+void lk_memu_ios_splash(void *context);
 /* Hides the key hint bar after the idle timeout; safe as menu->idle. */
 void lk_memu_idle_miuix(void *context);
 /* Nonblocking, edge-triggered device input. -2 means no verified backend.
@@ -59,4 +66,9 @@ void lk_memu_idle_miuix(void *context);
 int lk_device_memu_input_init(void);
 enum lk_memu_key lk_device_memu_poll(void);
 int lk_device_pmic_shutdown(void) __attribute__((visibility("hidden")));
+/* Persist only the tiny advanced-menu state in the MT6685 RTC spare field.
+ * The RTC battery keeps it across a full power cycle; 0 on success. */
+struct lk_boot_options;
+int lk_device_settings_load(struct lk_boot_options *options);
+int lk_device_settings_save(const struct lk_boot_options *options);
 _Noreturn void lk_memu_run(struct lk_memu *menu);

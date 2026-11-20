@@ -166,24 +166,10 @@ static int same_name(const char *a, const char *b)
     return !*a && !*b;
 }
 
-static const char *xnu_preset_name(int preset)
-{
-    /* Literal returns avoid a pointer table and its absolute relocations. */
-    switch (preset) {
-    case 1: return "Verbose";
-    case 2: return "Quiet";
-    case 3: return "WiFi 10";
-    case 4: return "WiFi 11";
-    default: return "Default";
-    }
-}
-
 static const char *row_value(const char *name)
 {
     if (same_name(name, "CDC serial"))
         return lk_boot_options.cdc ? "On" : "Off";
-    if (same_name(name, "XNU args"))
-        return xnu_preset_name(lk_boot_options.xnu_args);
     return 0;
 }
 
@@ -248,6 +234,27 @@ void lk_memu_splash_miuix(void *context)
     fb->column = fb->row = 0;
 }
 
+/* The XNU handoff uses the same geometry as pearl_boot_progress() in the
+ * kernel: 22% Apple logo near 36% height, 40% x 8 px progress track at 55%
+ * height.  XNU fills only the track; the logo stays untouched. */
+void lk_memu_ios_splash(void *context)
+{
+    struct lk_fb_console *fb = context;
+    if (!fb || !fb->pixels) return;
+    int W = (int)fb->framebuffer.width;
+    int H = (int)fb->framebuffer.height;
+    lk_fb_fill_rect(fb, 0, 0, W, H, C_PAGE);
+    int logo = W * 18 / 100;
+    draw_mask(fb, (W - logo) / 2, H * 40 / 100, lk_miuix_apple_logo,
+              LK_MIUIX_APPLE_LOGO_W, LK_MIUIX_APPLE_LOGO_H, C_TEXT, C_PAGE);
+    int bar_w = W * 40 / 100;
+    int bar_h = 8;
+    lk_fb_fill_round_rect(fb, (W - bar_w) / 2, H * 55 / 100, bar_w, bar_h,
+                          bar_h / 2, C_DIVIDER, C_PAGE);
+    lk_simplefb_flush(fb);
+    fb->column = fb->row = 0;
+}
+
 static void draw_advanced_rows(struct lk_fb_console *fb,
                                const struct lk_memu *menu, int W, int H)
 {
@@ -286,6 +293,32 @@ static void draw_gear(struct lk_fb_console *fb, int W, int margin, int selected)
                           C_CARD, outline);
     draw_mask(fb, x + 8, y + 8, lk_miuix_gear_icon,
               LK_MIUIX_GEAR_ICON_W, LK_MIUIX_GEAR_ICON_H, C_TEXT, C_CARD);
+}
+
+/* Initial-choice countdown.  The sentence masks are generated at 24 px so the
+ * Chinese prompt stays inside the same notice band as error messages. */
+static void draw_countdown(struct lk_fb_console *fb, const struct lk_memu *menu,
+                           int W, int H)
+{
+    const unsigned char *mask = 0;
+    unsigned w = 0, h = 0;
+    switch (menu->auto_boot_remaining) {
+    case 10: mask = lk_miuix_countdown_10; w = LK_MIUIX_COUNTDOWN_10_W; h = LK_MIUIX_COUNTDOWN_10_H; break;
+    case 9: mask = lk_miuix_countdown_9; w = LK_MIUIX_COUNTDOWN_9_W; h = LK_MIUIX_COUNTDOWN_9_H; break;
+    case 8: mask = lk_miuix_countdown_8; w = LK_MIUIX_COUNTDOWN_8_W; h = LK_MIUIX_COUNTDOWN_8_H; break;
+    case 7: mask = lk_miuix_countdown_7; w = LK_MIUIX_COUNTDOWN_7_W; h = LK_MIUIX_COUNTDOWN_7_H; break;
+    case 6: mask = lk_miuix_countdown_6; w = LK_MIUIX_COUNTDOWN_6_W; h = LK_MIUIX_COUNTDOWN_6_H; break;
+    case 5: mask = lk_miuix_countdown_5; w = LK_MIUIX_COUNTDOWN_5_W; h = LK_MIUIX_COUNTDOWN_5_H; break;
+    case 4: mask = lk_miuix_countdown_4; w = LK_MIUIX_COUNTDOWN_4_W; h = LK_MIUIX_COUNTDOWN_4_H; break;
+    case 3: mask = lk_miuix_countdown_3; w = LK_MIUIX_COUNTDOWN_3_W; h = LK_MIUIX_COUNTDOWN_3_H; break;
+    case 2: mask = lk_miuix_countdown_2; w = LK_MIUIX_COUNTDOWN_2_W; h = LK_MIUIX_COUNTDOWN_2_H; break;
+    case 1: mask = lk_miuix_countdown_1; w = LK_MIUIX_COUNTDOWN_1_W; h = LK_MIUIX_COUNTDOWN_1_H; break;
+    default: return;
+    }
+    int divider_y = H * 82 / 100;
+    draw_mask(fb, (W - (int)w) / 2,
+              divider_y - 70 + (52 - (int)h) / 2,
+              mask, w, h, C_TEXT, C_PAGE);
 }
 
 void lk_memu_render_miuix(const struct lk_memu *menu, void *context)
@@ -364,6 +397,8 @@ void lk_memu_render_miuix(const struct lk_memu *menu, void *context)
                               C_NOTICE_BG, C_PAGE);
         lk_fb_draw_text(fb, margin + 16, divider_y - 58, menu->notice,
                         C_NOTICE, C_NOTICE_BG, 1);
+    } else {
+        draw_countdown(fb, menu, W, H);
     }
 
     lk_simplefb_discard_pending(fb);

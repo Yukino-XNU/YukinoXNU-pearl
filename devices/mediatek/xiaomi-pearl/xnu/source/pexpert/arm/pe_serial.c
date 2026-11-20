@@ -28,6 +28,7 @@
 #include <arm64/proc_reg.h>
 #include <pexpert/arm/protos.h>
 #include <kern/sched_prim.h>
+#include "pearl_apple_logo.h"
 #if HIBERNATION
 #include <machine/pal_hibernate.h>
 #endif /* HIBERNATION */
@@ -719,6 +720,7 @@ static volatile uint32_t *fbcon_base;
 static uint32_t fbcon_width, fbcon_height, fbcon_stride;
 static uint32_t fbcon_cols, fbcon_rows, fbcon_col, fbcon_row;
 static uint32_t fbcon_va_offset;
+static int fbcon_quiet;
 
 static void
 fbcon_clear_row(uint32_t row)
@@ -746,7 +748,7 @@ fbcon_init(void)
 	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
 	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
 	fbcon_col = fbcon_row = 0;
-	if (!fbcon_cols || !fbcon_rows) {
+	if (!fbcon_cols || !fbcon_rows || fbcon_quiet) {
 		return;
 	}
 	for (uint32_t r = 0; r < fbcon_rows; r++) {
@@ -763,7 +765,7 @@ fbcon_transmit_ready(void)
 static void
 fbcon_transmit_data(uint8_t c)
 {
-	if (!fbcon_base) {
+	if (!fbcon_base || fbcon_quiet) {
 		return;
 	}
 	if (c == '\r') {
@@ -833,6 +835,84 @@ pearl_fbcon_relocate(uintptr_t alias_base, uintptr_t phys_base)
 	fbcon_base = (volatile uint32_t *)(alias_base + fbcon_va_offset);
 }
 
+/* Fill the Apple boot progress track that LK drew before the handoff.  This
+ * runs only in quiet graphical mode; text mode keeps the fbcon terminal. */
+void
+pearl_boot_progress(int percent)
+{
+	if (!fbcon_quiet || !fbcon_base || !fbcon_width || !fbcon_height ||
+	    fbcon_stride < fbcon_width * 4) {
+		return;
+	}
+	if (percent <= 0) {
+		return;
+	}
+	if (percent > 100) {
+		percent = 100;
+	}
+	uint32_t bar_w = fbcon_width * 40U / 100U;
+	uint32_t bar_h = 8;
+	uint32_t x = (fbcon_width - bar_w) / 2U;
+	uint32_t y = fbcon_height * 55U / 100U;
+	uint32_t fill = bar_w * (uint32_t)percent / 100U;
+	if (!fill || !bar_h || y + bar_h > fbcon_height) {
+		return;
+	}
+	for (uint32_t row = 0; row < bar_h; ++row) {
+		volatile uint32_t *line =
+		    fbcon_base + (y + row) * (fbcon_stride / 4U) + x;
+		for (uint32_t col = 0; col < fill; ++col) {
+			line[col] = 0xffffffffU;
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+/* Rebuild the quiet splash after the native video console has acquired the
+ * panel.  The Apple logo is a generated 256x256 alpha mask; the progress track
+ * is the same geometry pearl_boot_progress() fills. */
+void
+pearl_boot_graphics_init(void)
+{
+	if (!fbcon_quiet || !fbcon_base || !fbcon_width || !fbcon_height ||
+	    fbcon_stride < fbcon_width * 4) {
+		return;
+	}
+	for (uint32_t row = 0; row < fbcon_height; ++row) {
+		volatile uint32_t *line =
+		    fbcon_base + row * (fbcon_stride / 4U);
+		for (uint32_t col = 0; col < fbcon_width; ++col) {
+			line[col] = 0xff000000U;
+		}
+	}
+	uint32_t logo = fbcon_width * 18U / 100U;
+	uint32_t lx = (fbcon_width - logo) / 2U;
+	uint32_t ly = fbcon_height * 40U / 100U;
+	for (uint32_t py = 0; py < logo; ++py) {
+		uint32_t sy = py * 256U / logo;
+		volatile uint32_t *line =
+		    fbcon_base + (ly + py) * (fbcon_stride / 4U) + lx;
+		for (uint32_t px = 0; px < logo; ++px) {
+			uint32_t sx = px * 256U / logo;
+			if (pearl_apple_logo[sy * 256U + sx] >= 128U) {
+				line[px] = 0xffffffffU;
+			}
+		}
+	}
+	uint32_t bar_w = fbcon_width * 40U / 100U;
+	uint32_t bar_h = 8;
+	uint32_t bx = (fbcon_width - bar_w) / 2U;
+	uint32_t by = fbcon_height * 55U / 100U;
+	for (uint32_t row = 0; row < bar_h; ++row) {
+		volatile uint32_t *line =
+		    fbcon_base + (by + row) * (fbcon_stride / 4U) + bx;
+		for (uint32_t col = 0; col < bar_w; ++col) {
+			line[col] = 0xff393939U;
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 static void
 fbcon_probe(void)
 {
@@ -870,13 +950,15 @@ fbcon_probe(void)
 	fbcon_va_offset = (uint32_t)(phys & (ARM_TT_L2_SIZE - 1));
 	/* V=P until arm_vm_init relocates this to the TTBR1 alias. */
 	fbcon_base = (volatile uint32_t *)phys;
+	int verbose = 0;
+	fbcon_quiet = !PE_parse_boot_argn("-v", &verbose, sizeof(verbose));
 	register_serial_functions(&pearl_fbcon_serial_functions);
 	yukino_trace_stage(0x44);
 	/* Unambiguous proof that the panel path works before kprintf routing is
 	 * trusted: draw a banner the moment the console is registered. */
 	fbcon_init();
 	yukino_trace_stage(0x45);
-	{
+	if (!fbcon_quiet) {
 		static const char banner[] = "PEARL FBCON OK\n";
 		for (unsigned i = 0; banner[i]; ++i) {
 			fbcon_transmit_data((uint8_t)banner[i]);

@@ -80,6 +80,7 @@
  */
 
 #include <sys/param.h>
+extern void pearl_boot_progress(int) __attribute__((weak));
 #include <sys/filedesc.h>
 #include <sys/kernel.h>
 #include <sys/mount_internal.h>
@@ -1121,6 +1122,7 @@ bsd_init(void)
 #endif /* DEVELOPMENT || DEBUG */
 
 	bsd_init_kprintf("done\n");
+	if (pearl_boot_progress) pearl_boot_progress(80);
 }
 
 void
@@ -1145,6 +1147,7 @@ bsdinit_task(void)
 	pearl_audio_devfs_init();
 	pearl_write_bgra_pref();
 #endif
+	if (pearl_boot_progress) pearl_boot_progress(90);
 	vm_init_before_launchd();
 
 #if CONFIG_XNUPOST
@@ -1157,6 +1160,7 @@ bsdinit_task(void)
 
 	bsd_init_kprintf("bsd_do_post - done");
 
+	if (pearl_boot_progress) pearl_boot_progress(100);
 	load_init_program(p);
 	lock_trace = 1;
 }

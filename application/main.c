@@ -122,7 +122,7 @@ static struct lk_smp_result smp_result;
 static struct lk_xnu_boot xnu_boot;
 static struct lk_memu boot_menu;
 static struct lk_memu_entry boot_entries[3];
-static struct lk_memu_entry advanced_entries[5];
+static struct lk_memu_entry advanced_entries[4];
 #if defined(LK_XNU_BOOTSTRAP) && defined(LK_DEBUG)
 static void trace_hex(char *p, lk_u64 v)
 {
@@ -274,12 +274,24 @@ static void attach_live_console(void *context)
         lk_debug_event("console.live_attach.status", 1);
 }
 
+static void load_settings(void *context)
+{
+    (void)context;
+    (void)lk_device_settings_load(&lk_boot_options);
+}
+
+static void prepare_graphical_menu(void *context)
+{
+    load_settings(context);
+    attach_live_console(context);
+}
+
 static void open_advanced(void *context)
 {
     struct lk_memu *menu = context;
     menu->page = 1;
     menu->entries = advanced_entries;
-    menu->count = 5;
+    menu->count = 4;
     menu->selected = 0;
 }
 
@@ -296,18 +308,12 @@ static void toggle_cdc(void *context)
 {
     (void)context;
     lk_boot_options.cdc = !lk_boot_options.cdc;
-}
-
-static void cycle_xnu_args(void *context)
-{
-    (void)context;
-    lk_boot_options.xnu_args = (lk_boot_options.xnu_args + 1) % 5;
+    (void)lk_device_settings_save(&lk_boot_options);
 }
 
 static void boot_ios(void *context)
 {
-    if (lk_xnu_patch_options(&xnu_boot, lk_boot_options.cdc,
-                             lk_boot_options.xnu_args))
+    if (lk_xnu_patch_options(&xnu_boot, lk_boot_options.cdc))
         lk_puts("YukinoXNU: XNU bootargs patch refused; using prepared args\n");
     lk_xnu_enter(context);
 }
@@ -840,16 +846,17 @@ static _Noreturn void main_continue(void)
         .action = open_advanced, .context = &boot_menu};
     advanced_entries[0] = (struct lk_memu_entry){.name = "CDC serial",
         .action = toggle_cdc};
-    advanced_entries[1] = (struct lk_memu_entry){.name = "XNU args",
-        .action = cycle_xnu_args};
-    advanced_entries[2] = (struct lk_memu_entry){.name = "Recovery",
+    advanced_entries[1] = (struct lk_memu_entry){.name = "Recovery",
         .boot = lk_pearl_android_recovery_enter,
         .context = (void *)boot_tree.data};
-    advanced_entries[3] = (struct lk_memu_entry){.name = "Power off",
+    advanced_entries[2] = (struct lk_memu_entry){.name = "Power off",
         .boot = lk_pearl_power_off};
-    advanced_entries[4] = (struct lk_memu_entry){.name = "Back",
+    advanced_entries[3] = (struct lk_memu_entry){.name = "Back",
         .action = close_advanced, .context = &boot_menu};
     if (lk_memu_open(&boot_menu, boot_entries, 3)) lk_halt();
+    /* Boot the selected ready entry after ten seconds without a key press;
+     * any key restarts the interval. */
+    boot_menu.auto_boot_seconds = 10;
     /* Default to the real XNU/iOS path; Android is a chainload target. */
     boot_menu.selected = 1;
     if ((lk_boot_status.framebuffer_status == 1 ||
@@ -859,12 +866,13 @@ static _Noreturn void main_continue(void)
          * idle callback is installed for this menu.  The prepare hook attaches
          * future log output only after key init, so the first visible frame is
          * the selector, not the boot log. */
-        boot_menu.prepare = attach_live_console;
+        boot_menu.prepare = prepare_graphical_menu;
         boot_menu.prepare_context = &framebuffer_console;
         boot_menu.render = render_miuix;
         boot_menu.render_context = &framebuffer_console;
         boot_menu.idle = 0;
     } else {
+        boot_menu.prepare = load_settings;
         boot_menu.idle = menu_idle;
         boot_menu.idle_context = &framebuffer_console;
     }

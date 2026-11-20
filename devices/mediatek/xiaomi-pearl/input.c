@@ -1,6 +1,7 @@
 #include <lk/memu.h>
 #include <lk/cpu.h>
 #include <lk/log.h>
+#include <lk/pearl_options.h>
 #include <lk/pmif.h>
 #include <lk/probe.h>
 #include <platform/mt6895.h>
@@ -26,6 +27,7 @@
 #define PMIC_HOME_BIT  0x08U
 
 static struct lk_pmif pmif;
+static struct lk_pmif settings_pmif;
 static struct lk_key_edges edges;
 static lk_u64 interval, last_poll;
 static lk_u32 supported;
@@ -105,7 +107,16 @@ int lk_device_memu_input_init(void)
     }
 
     unsigned char status = 0;
-    if (!pmif_open(&pmif) && !lk_pmif_read8(&pmif, 4, PMIC_ID_REG, &pmic_id) &&
+    int pmif_status = pmif_open(&pmif);
+    if (!pmif_status) {
+        /* A separate bus state keeps an absent RTC spare from poisoning the
+         * key poll's PMIF failure flag. */
+        settings_pmif = pmif;
+        settings_pmif.failed = 0;
+        settings_pmif.stage = 0;
+        settings_pmif.status = 0;
+    }
+    if (!pmif_status && !lk_pmif_read8(&pmif, 4, PMIC_ID_REG, &pmic_id) &&
         pmic_id == PMIC_ID_MT6363 && !lk_pmif_read8(&pmif, 4, PMIC_KEY_REG, &status)) {
         supported |= LK_KEY_UP | LK_KEY_POWER;
         lk_puts("YukinoXNU: pmic TOPSTATUS="); lk_puthex(status); lk_puts("\n");
@@ -159,4 +170,35 @@ int lk_device_pmic_shutdown(void)
 {
     if (!(supported & LK_KEY_POWER)) return -1;
     return lk_pmif_write8(&pmif, 4, 0x14b, 1);
+}
+
+/* Advanced-menu persistence.  The MT6685 RTC driver's rtc_spare_reg table maps
+ * spare field 2 to RTC base 0x580 + 0x38; the PMIC SPMI slave is 9.  A single
+ * byte is enough for the remaining CDC setting and the RTC battery keeps it
+ * across a full power cycle.  Unknown bytes leave the built-in default. */
+#define PMIC_MT6685_SLAVE       9U
+#define PMIC_RTC_SPARE2_REG     0x5b8U
+#define PMIC_SETTINGS_MAGIC     0xa0U
+#define PMIC_SETTINGS_CDC       0x01U
+
+int lk_device_settings_load(struct lk_boot_options *options)
+{
+    if (!options || !settings_pmif.read32 || !settings_pmif.write32 ||
+        settings_pmif.failed) return -1;
+    unsigned char value = 0;
+    if (lk_pmif_read8(&settings_pmif, PMIC_MT6685_SLAVE,
+                      PMIC_RTC_SPARE2_REG, &value)) return -1;
+    if ((value & 0xfcU) != PMIC_SETTINGS_MAGIC) return -2;
+    options->cdc = !!(value & PMIC_SETTINGS_CDC);
+    return 0;
+}
+
+int lk_device_settings_save(const struct lk_boot_options *options)
+{
+    if (!options || !settings_pmif.read32 || !settings_pmif.write32 ||
+        settings_pmif.failed) return -1;
+    unsigned char value = PMIC_SETTINGS_MAGIC;
+    if (options->cdc) value |= PMIC_SETTINGS_CDC;
+    return lk_pmif_write8(&settings_pmif, PMIC_MT6685_SLAVE,
+                          PMIC_RTC_SPARE2_REG, value);
 }
