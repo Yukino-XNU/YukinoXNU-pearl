@@ -88,6 +88,7 @@ static struct {
     unsigned ready;
     unsigned thread_started;
     volatile unsigned display_on;
+    volatile unsigned display_awake;
     volatile unsigned busy;
     unsigned display_reinit;
     unsigned frame_seq;
@@ -702,7 +703,7 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
 {
     unsigned last_irq = 0, edges = 0, highs = 0, reads = 0, bad = 0;
     unsigned diag = 0, quiet_ticks = 0;
-    unsigned goods = 0, stuck = 0, recoveries = 0;
+    unsigned goods = 0, idle = 0, stuck = 0, recoveries = 0;
     uint32_t force_poll = 0;
     PE_parse_boot_argn("nvt-force-poll", &force_poll, sizeof(force_poll));
     unsigned pin = touch.pins[4], group = pin / 32;
@@ -713,6 +714,17 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
            rd(touch.gpio, 0x200 + group * 0x10), force_poll);
     nvt_bringup();
     for (;;) {
+        if (!__atomic_load_n(&touch.display_awake, __ATOMIC_ACQUIRE)) {
+            /* A dark display must not generate touches or reset the scanning
+             * engine merely because its event page contains an idle report. */
+            if (touch.frame_mask) {
+                touch.frame_mask = 0;
+                __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
+            }
+            stuck = recoveries = 0;
+            IOSleep(20);
+            continue;
+        }
         if (__atomic_load_n(&touch.busy, __ATOMIC_ACQUIRE)) {
             IOSleep(1);
             continue;
@@ -722,7 +734,7 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
          * work loop. */
         if (__atomic_exchange_n(&touch.display_on, 0, __ATOMIC_ACQ_REL)) {
             nvt_display_reinit();
-            stuck = 0;
+            stuck = recoveries = 0;
         }
         if (!touch.ready) {
             /* The bring-up above did not reach the event page.  Keep the
@@ -744,7 +756,7 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
         if (asserted)
             ++highs;
         last_irq = asserted;
-        for (unsigned ms = 0; !asserted && ms < 200; ++ms) {
+        for (unsigned ms = 0; !asserted && ms < 10; ++ms) {
             IOSleep(1);
             int now = pin_in(touch.pins[4]);
             if (now) {
@@ -758,11 +770,10 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
         touch.irq_highs = highs;
         touch.irq_edges = edges;
         touch.irq_din = rd(touch.gpio, 0x200 + group * 0x10);
-        /* One read every two seconds even when the line never asserts, so
-         * "no touch" and "missed edge" stay apart.  The window above has
-         * already taken the 200 ms, so the quiet path skips the delay. */
+        /* A short assertion may fall between GPIO samples. Poll at least
+         * every20ms while awake instead of delaying a missed tap for2s. */
         if (!asserted && !force_poll) {
-            if (++quiet_ticks < 10)
+            if (++quiet_ticks < 2)
                 continue;
             quiet_ticks = 0;
         } else {
@@ -775,6 +786,11 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
         if (nvt_read_event(NVT_EVENT_BUF_B, report)) {
             ++touch.errors;
             ++bad;
+            if (asserted) ++stuck;
+            if (stuck >= 3 && touch.frame_mask) {
+                touch.frame_mask = 0;
+                __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
+            }
         } else {
             ++reads;
             ++touch.packets;
@@ -799,9 +815,10 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
             }
             if (valid)
                 ++goods;
-            if (valid)
-                stuck = 0;
-            else if (asserted)
+            if (valid || csum_ok) {
+                stuck = recoveries = 0;
+                if (!valid) ++idle;
+            } else if (asserted)
                 ++stuck;
             if (stuck >= 50 && recoveries < 2) {
                 /* INT is asserted and every report read is garbage: the
@@ -820,22 +837,24 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
                 if (touch.delay_ms)
                     touch.delay_ms(20);
             }
-            /* Publish every report, including one with no active point.
-             * A release report carries only states 0/3; dropping it left
-             * HID holding the last finger-down frame forever. */
-            touch.frame_mask = frame.mask;
-            for (unsigned i = 0; i < 10; ++i) {
-                touch.frame_x[i] = frame.x[i];
-                touch.frame_y[i] = frame.y[i];
+            /* Valid zero-contact packets release immediately. A malformed
+             * empty packet does not turn a transient read race into a lift;
+             * repeated bad reads still release stale contacts after30ms. */
+            if (valid || csum_ok || (stuck >= 3 && touch.frame_mask)) {
+                touch.frame_mask = frame.mask;
+                for (unsigned i = 0; i < 10; ++i) {
+                    touch.frame_x[i] = frame.x[i];
+                    touch.frame_y[i] = frame.y[i];
+                }
+                __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
             }
-            __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
-            if (!valid)
+            if (!valid && !csum_ok)
                 ++bad;
         }
         if (reads && (reads % 10) == 0) {
-            printf("YukinoXNU: NVT reads=%u goods=%u bad=%u edges=%u "
+            printf("YukinoXNU: NVT reads=%u goods=%u bad=%u idle=%u edges=%u "
                    "highs=%u stuck=%u xy=%u,%u\n",
-                   reads, goods, bad, edges, highs, stuck,
+                   reads, goods, bad, idle, edges, highs, stuck,
                    touch.last_vx, touch.last_vy);
         }
         /* Let the next GPIO assertion wake the poll loop after a release.
@@ -844,7 +863,7 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
         if (points)
             IOSleep(10);
         else if (pin_in(pin))
-            IOSleep(200);
+            IOSleep(10);
     }
 }
 
@@ -1171,6 +1190,16 @@ static void nvt_display_reinit(void)
             __atomic_store_n(&touch.busy, 0, __ATOMIC_RELEASE);
             return;
         }
+    }
+    /* FWINFO is advisory. Reuse a baseline at the vendor's running state on
+     * B; subsequent report validation still detects an unresponsive image. */
+    if (!nvt_wait_state(0xa1, 1)) {
+        (void)nvt_set_page(touch.event_base);
+        touch.ready = 1;
+        __atomic_store_n(&touch.busy, 0, __ATOMIC_RELEASE);
+        printf("YukinoXNU: NVT display-on baseline still running status=%02x; no download\n",
+               touch.fw_reset_status);
+        return;
     }
     printf("YukinoXNU: NVT display-on reinit\n");
     int ret = nvt_fw_update();
@@ -1530,6 +1559,7 @@ int yukino_touch_open(void (*delay_ms)(unsigned))
     PE_parse_boot_argn("nvt-display-reinit", &display_reinit,
                        sizeof(display_reinit));
     touch.display_reinit = display_reinit != 0;
+    touch.display_awake = 1;
     /* xaga starts one kernel thread and does the probe, the firmware push
      * and the report loop there.  The HID work loop only sees an empty
      * poll result until the baseline finishes, so a ten-second bit-bang
@@ -1599,6 +1629,12 @@ void yukino_touch_display_on(void)
     if (!touch.display_reinit)
         return;
     __atomic_store_n(&touch.display_on, 1, __ATOMIC_RELEASE);
+}
+
+void yukino_touch_display_power(int on)
+{
+    unsigned before = __atomic_exchange_n(&touch.display_awake, on != 0, __ATOMIC_ACQ_REL);
+    if (on && !before) yukino_touch_display_on();
 }
 
 void yukino_touch_diagnostics(struct lk_touch_diagnostics *out)

@@ -1,0 +1,33 @@
+--- a/bsd/sys/mount_internal.h
++++ b/bsd/sys/mount_internal.h
+@@ -484,6 +484,7 @@
+ #define KERNEL_MOUNT_DEVFS             0x100 /* kernel startup mount of devfs */
+ #define KERNEL_MOUNT_FMOUNT            0x200 /* is fmount() system call */
+ #define KERNEL_MOUNT_KMOUNT            0x400 /* is kernel_mount() call */
++#define KERNEL_MOUNT_KDEVPATH          0x800 /* kernel_mount passes a kernel char * device path */
+ 
+ /* mask for checking if any of the "mount volume by role" flags are set */
+ #define KERNEL_MOUNT_VOLBYROLE_MASK (KERNEL_MOUNT_DATAVOL | KERNEL_MOUNT_VMVOL | KERNEL_MOUNT_PREBOOTVOL | KERNEL_MOUNT_RECOVERYVOL)
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -1329,6 +1329,12 @@
+ 		}
+ #endif // CONFIG_BASESYSTEMROOT
+ 
++		if (internal_flags & KERNEL_MOUNT_KDEVPATH) {
++			/* fsmountargs is a kernel-space char * to the device path. */
++			devpath = CAST_USER_ADDR_T((char *)fsmountargs);
++			do_copyin_devpath = false;
++			fsmountargs = USER_ADDR_NULL;
++		}
+ 		if (do_copyin_devpath) {
+ 			if (vfs_context_is64bit(ctx)) {
+ 				if ((error = copyin(fsmountargs, (caddr_t)&devpath, sizeof(devpath)))) {
+@@ -1357,6 +1363,7 @@
+ 			}
+ #endif // CONFIG_BASESYSTEMROOT
+ 
++			if (internal_flags & KERNEL_MOUNT_KDEVPATH) seg = UIO_SYSSPACE;
+ 			NDINIT(&nd, LOOKUP, OP_MOUNT, FOLLOW, seg, devpath, ctx);
+ 			if ((error = namei(&nd))) {
+ 				goto out1;

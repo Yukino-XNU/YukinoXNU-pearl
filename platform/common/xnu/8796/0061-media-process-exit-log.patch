@@ -1,0 +1,28 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1850,6 +1850,25 @@
+ 	}
+ #endif
+ 	mach_exception_data_type_t code = 0, subcode = 0;
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Observe clean, killed and NO_CRASH_REPORT media exits alike. Never
++	 * read the current thread's user registers for another exiting task. */
++	int media_log = 0;
++	static unsigned media_exit_reports;
++	if (PE_parse_boot_argn("yukino-crash-log", &media_log, sizeof(media_log)) && media_log == 1 &&
++	    (!strcmp(p->p_comm, "mediaserverd") || !strcmp(p->p_comm, "PosterBoard") ||
++	    !strcmp(p->p_comm, "PaperBoard")) &&
++	    __atomic_fetch_add(&media_exit_reports, 1, __ATOMIC_RELAXED) < 32U) {
++		char *desc = PROC_HAS_EXITREASON(p) ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++		printf("MEDIA EXIT %s[%d] status=%#x exit=%d signal=%d ns=%u code=%#llx reason_flags=%#llx csflags=%#x current=%d: %.200s\n",
++		    p->p_comm, proc_getpid(p), (unsigned int)rv,
++		    WIFEXITED(rv) ? WEXITSTATUS(rv) : -1, WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++		    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0,
++		    (unsigned long long)(PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_code : 0),
++		    (unsigned long long)(PROC_HAS_EXITREASON(p) ? PROC_EXITREASON_FLAGS(p) : 0),
++		    (unsigned int)proc_getcsflags(p), p == current_proc(), desc ? desc : "(none)");
++	}
++#endif
+ 	exception_type_t etype;
+ 
+ 	struct uthread *ut;

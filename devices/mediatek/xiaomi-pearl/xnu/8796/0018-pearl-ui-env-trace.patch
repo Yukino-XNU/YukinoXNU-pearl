@@ -1,6 +1,14 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -5817,6 +5817,49 @@
+@@ -84,6 +84,7 @@
+ #include <sys/cdefs.h>
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <lk/pearl_dyld_policy.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
+ #include <sys/proc_internal.h>
+@@ -5817,6 +5818,60 @@
  	}
  #endif
  
@@ -28,9 +36,20 @@
 +			PE_parse_boot_argn("pearl-ui-inject", &requested, sizeof(requested));
 +			const char *setting = i == 3 ?
 +				"DYLD_INSERT_LIBRARIES=/usr/lib/pearl/libpearl-statusbar.dylib" :
-+				"DYLD_INSERT_LIBRARIES=/usr/lib/pearl/libpearl-wallpaper-h20.dylib";
++				"DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY;
++			const char *library = i == 3 ?
++				"/usr/lib/pearl/libpearl-statusbar.dylib" : PEARL_POSTER_DIAGNOSTIC_LIBRARY;
++			bool expected = present && pearl_dyld_insert_contains(env, library);
++			/* A missing optional dylib must not make a signed UI process fail
++			 * to exec after the scoped dyld policy begins honoring insertions. */
++			vnode_t library_vnode = NULL;
++			bool library_file = false;
++			if (!vnode_lookup(library, VNODE_LOOKUP_NOFOLLOW, &library_vnode, vfs_context_current())) {
++				library_file = vnode_vtype(library_vnode) == VREG;
++				vnode_put(library_vnode);
++			}
 +			bool added = false;
-+			if (!present && requested == 1 &&
++			if (!present && requested == 1 && library_file &&
 +			    imgp->ip_argspace >= (int)strlen(setting)+1+3*new_ptr_size-1) {
 +				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
 +				if (error) goto bad;
@@ -39,8 +58,8 @@
 +				added = true;
 +			}
 +			if (__atomic_fetch_add(&reports[i],1,__ATOMIC_RELAXED)<8) {
-+				printf("PearlUIEnv: program=%u envc=%d insert-present=%d expected=%d added=%d requested=%d\n",
-+				    i, imgp->ip_envc, present, present && !strcmp(env,setting), added, requested);
++				printf("PearlUIEnv: program=%u envc=%d insert-present=%d fixed-library=%d library-file=%d added=%d requested=%d\n",
++				    i, imgp->ip_envc, present, expected || added, library_file, added, requested);
 +			}
 +			break;
 +		}

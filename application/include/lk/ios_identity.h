@@ -10,7 +10,7 @@ static const unsigned char lk_ios_boot_manifest[48] = {
 static const char lk_ios_product[] = "iPhone10,3";
 static const char lk_ios_board[] = "D22AP";
 static const char lk_ios_target[] = "D22";
-/* Firmware protocol compatibility ID; not the MT6985 hardware ID. */
+/* Firmware protocol compatibility ID; not the MT6895 hardware ID. */
 static const unsigned lk_ios_chip_id = 0x8015U;
 /* Local development identity, not a hardware ECID. */
 static const unsigned long long lk_ios_development_id = 0x963ecc0762b044bULL;

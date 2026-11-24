@@ -50,6 +50,10 @@ int main(int argc,char **argv)
     struct lk_xnu_environment env={.tree=&tree};struct lk_adt_writer w;
     assert(!lk_adt_init(&w,adt,sizeof(adt))&&!lk_adt_begin(&w,"device-tree")&&!lk_device_xnu_power(&w,&env));
     assert(!lk_adt_end(&w)&&!lk_adt_finish(&w,&adt_bytes));
+    const void *wdt_value;unsigned wdt_bytes;lk_u64 wdt_range[2];
+    assert(!lk_adt_lookup(adt,adt_bytes,"/yukino-power","watchdog-registers",&wdt_value,&wdt_bytes));
+    assert(wdt_bytes==sizeof(wdt_range));memcpy(wdt_range,wdt_value,wdt_bytes);
+    assert(wdt_range[0]==0x1c007000&&wdt_range[1]==0x100);
     /* Actual captured gauge reference:100%,4.338V,22.7C,492 cycles. */
     hw_gauge[0x2c]=100;hw_gauge[6]=2957;hw_gauge[8]=4338;hw_gauge[0xa]=32;
     hw_gauge[0x10]=4622;hw_gauge[0x12]=4624;hw_gauge[0x3c]=5080;hw_gauge[0x2a]=492;

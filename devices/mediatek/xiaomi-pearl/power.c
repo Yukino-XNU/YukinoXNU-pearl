@@ -15,6 +15,7 @@
 #include <lk/adt.h>
 #include <lk/fdt.h>
 #include <lk/memory.h>
+#include <platform/watchdog.h>
 
 static int same(const char *a, const char *b)
 {
@@ -95,8 +96,11 @@ int lk_device_xnu_power(struct lk_adt_writer *w,
         0x11280000, 0, 0, 33, 34, 1,
         0x11d04000, 0x11d07000, 4, 29, 30, 1,
     };
+    struct lk_memory_range watchdog;
+    int have_watchdog = !mt6895_watchdog_resource(env->tree, &watchdog);
     return lk_adt_begin(w, "yukino-power") ||
         lk_adt_string(w, "compatible", "xiaomi,pearl-power") ||
         lk_adt_property(w, "i2c-resources", resources, sizeof(resources)) ||
+        (have_watchdog && lk_adt_u64_pair(w, "watchdog-registers", watchdog.base, watchdog.size)) ||
         lk_adt_end(w);
 }

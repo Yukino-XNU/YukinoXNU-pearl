@@ -129,6 +129,13 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         if(lk_adt_begin(&w,"buttons") || lk_adt_property(&w,"home-button-type",&home,4) ||
            lk_adt_property(&w,"opposed-power-vol-buttons",&opposed,4) || lk_adt_end(&w))return -1;
         if(lk_adt_begin(&w,"product"))return -1;
+        /* iOS 16 mobileactivationd has a built-in Hactivation short circuit:
+         * with these product properties it reports Activated instead of
+         * loading/verifying an activation record. This is a development-only
+         * activation-state override; no Apple binary or certificate changes. */
+        lk_u32 hactivate=1;
+        if(lk_adt_property(&w,"allow-hactivation",&hactivate,4) ||
+           lk_adt_property(&w,"ShouldHactivate",&hactivate,4))return -1;
         for(unsigned i=0;i<sizeof(lk_ios_product_ui)/sizeof(lk_ios_product_ui[0]);++i)
             if(lk_adt_property(&w,lk_ios_product_ui[i].name,lk_ios_product_ui[i].data,
                                lk_ios_product_ui[i].size))return -1;

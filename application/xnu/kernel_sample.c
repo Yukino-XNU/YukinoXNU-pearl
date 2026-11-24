@@ -43,12 +43,14 @@ static int sample_process(proc_t process, __unused void *context)
 
 static void sample_worker(__unused void *context, __unused wait_result_t result)
 {
-    /* Capture startup waits within a two-minute diagnostic boot. */
+    /* UI diagnostics must also cover an app opened after userland settles.
+     * Sampling remains opt-in and stops after at most ten minutes. */
+    unsigned rounds=wanted("Preferences")?40:6;
     (void)tsleep(&channel,PZERO,"yukinosample",15*hz);
-    for(unsigned i=0;i<6;++i){
+    for(unsigned i=0;i<rounds;++i){
         printf("SAMPLE round=%u targets=%s\n",i,names);
         proc_iterate(PROC_ALLPROCLIST,sample_process,NULL,NULL,NULL);
-        if(i<5)(void)tsleep(&channel,PZERO,"yukinosample",15*hz);
+        if(i+1<rounds)(void)tsleep(&channel,PZERO,"yukinosample",15*hz);
     }
     thread_terminate(current_thread());
 }
@@ -57,6 +59,12 @@ void yukino_sample_start(void)
 {
     if(!PE_parse_boot_argn("yukino-sample",names,sizeof(names)) || !names[0])return;
     names[sizeof(names)-1]=0;
+    if(wanted("Preferences")) {
+        const char *ui[]={"backboardd","SpringBoard","PosterBoard","PaperBoard","mediaserverd"};
+        for(unsigned i=0;i<sizeof(ui)/sizeof(ui[0]);++i)if(!wanted(ui[i])){
+            strlcat(names,",",sizeof(names));strlcat(names,ui[i],sizeof(names));
+        }
+    }
     thread_t thread;
     if(kernel_thread_start(sample_worker,NULL,&thread)==KERN_SUCCESS)thread_deallocate(thread);
 }

@@ -76,7 +76,8 @@ pearl_cpufreq_probe(void)
 {
     int enabled = 0;
     static unsigned started;
-    if (!PE_parse_boot_argn("hw-freq-log", &enabled, sizeof(enabled)) || enabled != 1 ||
+    if (!(PE_parse_boot_argn("hw-freq-log", &enabled, sizeof(enabled)) ||
+          PE_parse_boot_argn("freqlog", &enabled, sizeof(enabled))) || enabled != 1 ||
         __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) {
         return;
     }

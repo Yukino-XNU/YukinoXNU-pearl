@@ -4,6 +4,7 @@ int yukino_touch_open(void (*delay_ms)(unsigned));
 int yukino_touch_poll(struct lk_touch_frame *);
 void yukino_touch_bounds(lk_u32 *,lk_u32 *);
 void yukino_touch_display_on(void);
+void yukino_touch_display_power(int on);
 /* Independent atomic counters: diagnostics, not input events or a snapshot
  * transaction. Only the opt-in native framebuffer overlay reads these. */
 struct lk_touch_diagnostics {

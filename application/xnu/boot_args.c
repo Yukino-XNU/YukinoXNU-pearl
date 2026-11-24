@@ -72,11 +72,9 @@ invalid:
     return -1;
 }
 
-/* Runtime XNU boot-argument filter for the LK advanced menu.  The prepared
- * boot_args block is plain RAM; rewrite only its bounded command_line field.
- * The XNU handoff stays verbose; yukino-usb= follows the CDC setting.  The
- * experimental yukino-wifi-probe stage is removed by default and only added
- * by a dedicated XNU_WIFI_PROBE=10/11 test build. */
+/* Rewrite only the bounded command_line field. Carry the prepared USB
+ * speed preference in yukino-usb=2 so mode selection does not consume
+ * extra space needed by the iOS development boot profile. */
 #ifndef LK_XNU_WIFI_PROBE
 #define LK_XNU_WIFI_PROBE 0
 #endif
@@ -100,13 +98,14 @@ static int append_word(char *out, lk_u32 *used, const char *word, lk_u32 length)
     return 0;
 }
 
-int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc)
+int lk_xnu_patch_options(struct lk_xnu_boot *boot, int usb_mode)
 {
     if (!boot || !boot->args) return -1;
     struct lk_xnu_boot_args *args =
         (struct lk_xnu_boot_args *)(lk_uptr)boot->args;
     char out[LK_XNU_COMMAND_LINE_SIZE];
     lk_u32 used = 0;
+    int usb_high_speed = 0;
     const char *p = args->command_line;
     while (*p) {
         while (*p == ' ') ++p;
@@ -114,9 +113,16 @@ int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc)
         while (*p && *p != ' ') ++p;
         lk_u32 length = (lk_u32)(p - word);
         if (!length) break;
+        if ((length == 12 && prefix_word(word, length, "yukino-usb=2", 12)) ||
+            (length == 14 && prefix_word(word, length, "-usb-highspeed", 14))) {
+            usb_high_speed = 1;
+            continue;
+        }
         if ((length == 2 && prefix_word(word, length, "-v", 2)) ||
             (length == 9 && prefix_word(word, length, "debug=0x9", 9)) ||
             (length >= 11 && prefix_word(word, length, "yukino-usb=", 11)) ||
+            (length == 10 && prefix_word(word, length, "-usb-apple", 10)) ||
+            (length == 9 && prefix_word(word, length, "-usb-both", 9)) ||
             (length >= 18 && prefix_word(word, length, "yukino-wifi-probe=", 18)))
             continue;
         if (append_word(out, &used, word, length)) return -1;
@@ -124,8 +130,18 @@ int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc)
     if (append_word(out, &used, "-v", 2) ||
         append_word(out, &used, "debug=0x9", 9))
         return -1;
-    const char *usb = cdc ? "yukino-usb=1" : "yukino-usb=0";
-    if (append_word(out, &used, usb, 12)) return -1;
+    if (usb_mode == 0) {
+        if (append_word(out, &used, "yukino-usb=0", 12)) return -1;
+    } else {
+        if (append_word(out, &used, usb_high_speed ? "yukino-usb=2" : "yukino-usb=1", 12)) return -1;
+        if (usb_mode == 2 &&
+            append_word(out, &used, "-usb-apple", 10)) return -1;
+        if (usb_mode == 3 &&
+            append_word(out, &used, "-usb-both", 9)) return -1;
+    }
+    /* Hactivation is advertised through the synthetic ADT /product node in
+     * lk_xnu_prepare(). Keep it out of command_line so the lk27 profile stays
+     * below LK_XNU_COMMAND_LINE_SIZE. */
 #if LK_XNU_WIFI_PROBE == 10
     if (append_word(out, &used, "yukino-wifi-probe=10", 20)) return -1;
 #elif LK_XNU_WIFI_PROBE == 11

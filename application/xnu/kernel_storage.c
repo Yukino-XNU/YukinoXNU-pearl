@@ -7,6 +7,9 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/namei.h>
+#include <sys/mount_internal.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/locks.h>
 #include <kern/clock.h>
@@ -37,10 +40,12 @@ static struct {
     struct lk_block source;
     lk_u64 partition_first;
     struct lk_block disk;
-    uint32_t sector;
-    int bmajor, cmajor, initialized, error, root_rw, statistics;
+    lk_u64 data_first;
+    struct lk_block data_disk;
+    uint32_t sector, data_sector;
+    int bmajor, cmajor, data_bmajor, data_cmajor, initialized, error, root_rw, statistics;
     uint64_t io_bytes[2], io_us[2], io_calls[2], io_errors, queue_us, next_sample;
-    dev_t device;
+    dev_t device, data_device;
     _Alignas(64) unsigned char scratch[8192];
 } storage;
 static LCK_GRP_DECLARE(storage_group,"yukino-storage");
@@ -178,6 +183,21 @@ static int partition_write(void *context,lk_u64 lba,lk_u32 count,const void *inp
     if(!storage.source.write)return LK_BLOCK_READ_ONLY;
     if(lba>storage.disk.count || count>storage.disk.count-lba)return LK_BLOCK_INVALID;
     return storage.source.write(storage.source.context,storage.partition_first+lba,count,input);
+}
+static int data_partition_read(void *context,lk_u64 lba,lk_u32 count,void *out)
+{
+    (void)context;
+    if(!storage.data_disk.count || lba>storage.data_disk.count ||
+       count>storage.data_disk.count-lba) return LK_BLOCK_INVALID;
+    return storage.source.read(storage.source.context,storage.data_first+lba,count,out);
+}
+static int data_partition_write(void *context,lk_u64 lba,lk_u32 count,const void *input)
+{
+    (void)context;
+    if(!storage.source.write)return LK_BLOCK_READ_ONLY;
+    if(!storage.data_disk.count || lba>storage.data_disk.count ||
+       count>storage.data_disk.count-lba)return LK_BLOCK_INVALID;
+    return storage.source.write(storage.source.context,storage.data_first+lba,count,input);
 }
 int
 yukino_storage_capacity(lk_u64 *out)
@@ -371,15 +391,47 @@ static int scan_ufs(const struct lk_dma_io *io,unsigned *available)
             partition.first,partition.count,report.used_backup ? "backup":"primary");
         storage.source=disk; storage.partition_first=partition.first;
         storage.disk=(struct lk_block){NULL,partition.count,disk.size,partition_read,NULL,NULL};
+        struct lk_gpt_partition data_partition;
+        struct lk_gpt_report data_report;
+        if (!lk_gpt_find_report(&storage.source,"iosdata",storage.scratch,sizeof(storage.scratch),
+            &data_partition,&data_report) && data_partition.count) {
+            storage.data_first=data_partition.first;
+            storage.data_disk=(struct lk_block){NULL,data_partition.count,storage.source.size,
+                data_partition_read,data_partition_write,NULL};
+            printf("YukinoXNU: UFS LUN%u partition=iosdata first=%llu blocks=%llu GPT=%s\n",lun,
+                data_partition.first,data_partition.count,
+                data_report.used_backup ? "backup":"primary");
+        }
     }
     if (!wanted[0]) printf("YukinoXNU: UFS probe complete; no root partition selected\n");
     if(matches!=1)return LK_BLOCK_NOT_FOUND;
+    if(storage.data_disk.count && storage.data_disk.read){
+        lk_u32 signature=0;
+        unsigned char header[512];
+        int read_error=lk_block_read_bytes(&storage.data_disk,1024,sizeof(header),header,
+            storage.scratch,sizeof(storage.scratch));
+        if(!read_error){
+            signature=((lk_u32)header[0]<<8)|header[1];
+            printf("YukinoXNU: UFS data HFS signature=%04x block-size=%u blocks=%u\n",signature,
+                ((lk_u32)header[40]<<24)|((lk_u32)header[41]<<16)|((lk_u32)header[42]<<8)|header[43],
+                ((lk_u32)header[44]<<24)|((lk_u32)header[45]<<16)|((lk_u32)header[46]<<8)|header[47]);
+        } else {
+            printf("YukinoXNU: UFS data HFS header read error=%d\n",read_error);
+        }
+    }
     if(storage.root_rw){
+        lk_u64 write_end=storage.partition_first+storage.disk.count;
+        if(storage.data_disk.count && storage.data_first+storage.data_disk.count>write_end)
+            write_end=storage.data_first+storage.data_disk.count;
         int error=lk_ufs_device_enable_writes(storage.source.context,&storage.source,
-            storage.partition_first,storage.disk.count);
+            storage.partition_first,write_end-storage.partition_first);
         if(error)return error;
         storage.disk.write=partition_write;storage.disk.flush=partition_flush;
-        printf("YukinoXNU: UFS write window armed for GPT partition=%s only\n",wanted);
+        if(storage.data_disk.count){
+            storage.data_disk.write=data_partition_write;storage.data_disk.flush=partition_flush;
+        }
+        printf("YukinoXNU: UFS write window armed first=%llu blocks=%llu root+data\n",
+            storage.partition_first,write_end-storage.partition_first);
     }
     return 0;
 }
@@ -568,6 +620,95 @@ static const struct cdevsw cops={.d_open=open_disk,.d_close=close_disk,.d_read=r
     .d_write=write_disk,.d_ioctl=cioctl,.d_stop=eno_stop,.d_reset=eno_reset,.d_select=eno_select,
     .d_mmap=eno_mmap,.d_strategy=eno_strat,.d_reserved_1=eno_getc,.d_reserved_2=eno_putc,.d_type=D_DISK};
 
+/* The second block device is the writable HFS data partition. It shares the
+ * UFS controller, DMA scratch and lock with the root device; only the GPT
+ * window and bdev sector size differ. */
+static void data_strategy(buf_t bp)
+{
+    uint32_t count=buf_count(bp);
+    uint64_t total=storage.data_disk.count*storage.data_disk.size;
+    uint64_t block=(uint64_t)buf_blkno(bp), offset;
+    caddr_t pointer=NULL;
+    int error=0;
+    buf_setresid(bp,count);
+    if (buf_blkno(bp)<0 || block>UINT64_MAX/storage.data_sector) { error=EINVAL; goto done; }
+    offset=block*storage.data_sector;
+    if (offset>total || count>total-offset) { error=EINVAL; goto done; }
+    if (!count) goto done;
+    if (buf_map(bp,&pointer)) { error=EIO; goto done; }
+    lck_mtx_lock(&storage_lock);
+    if (buf_flags(bp)&B_READ)
+        error=lk_block_read_bytes(&storage.data_disk,offset,count,pointer,storage.scratch,sizeof(storage.scratch));
+    else if (!storage.data_disk.write)
+        error=LK_BLOCK_READ_ONLY;
+    else
+        error=lk_block_write_bytes(&storage.data_disk,offset,count,pointer,storage.scratch,sizeof(storage.scratch));
+    if(storage.ufs.direct_active)
+        panic("YukinoXNU: UFS DMA could not be stopped; refusing to recycle a live BSD buffer");
+    lck_mtx_unlock(&storage_lock);
+    buf_unmap(bp);
+    error=native_error(error);
+    if (!error) buf_setresid(bp,0);
+done:
+    if (error) buf_seterror(bp,error);
+    buf_biodone(bp);
+}
+static int data_ioctl(dev_t d,u_long cmd,caddr_t data,int flags,struct proc *p,int character)
+{
+    uint32_t *small=(void *)data;
+    uint64_t *large=(void *)data;
+    (void)d;(void)flags;(void)p;
+    switch (cmd) {
+    case DKIOCGETBLOCKSIZE: *small=storage.data_sector; return 0;
+    case DKIOCSETBLOCKSIZE:
+        if (character || *small<512 || *small>4096 || (*small&(*small-1))) return EINVAL;
+        storage.data_sector=*small; return 0;
+    case DKIOCGETPHYSICALBLOCKSIZE: *small=storage.data_disk.size; return 0;
+    case DKIOCGETBLOCKCOUNT: *large=storage.data_disk.count*storage.data_disk.size/storage.data_sector; return 0;
+    case DKIOCISWRITABLE: *small=storage.data_disk.write!=NULL; return 0;
+    case DKIOCGETMAXBLOCKCOUNTREAD:
+    case DKIOCGETMAXBLOCKCOUNTWRITE: *large=0x100000/storage.data_sector; return 0;
+    case DKIOCGETMAXSEGMENTCOUNTREAD:
+    case DKIOCGETMAXSEGMENTCOUNTWRITE: *large=1; return 0;
+    case DKIOCGETFEATURES: *small=0; return 0;
+    case DKIOCSYNCHRONIZE: {
+        const dk_synchronize_t *request=(const void *)data;
+        uint64_t capacity=storage.data_disk.count*storage.data_disk.size;
+        if((request->options & ~DK_SYNCHRONIZE_OPTION_BARRIER) ||
+           request->offset>capacity || request->length>capacity-request->offset)return EINVAL;
+        if(!storage.data_disk.flush)return ENOTSUP;
+        lck_mtx_lock(&storage_lock);
+        int error=storage.data_disk.flush(storage.data_disk.context);
+        lck_mtx_unlock(&storage_lock);
+        return native_error(error);
+    }
+    case DKIOCSYNCHRONIZECACHE:
+        if (!storage.data_disk.flush) return ENOTSUP;
+        lck_mtx_lock(&storage_lock);
+        int error=storage.data_disk.flush(storage.data_disk.context);
+        lck_mtx_unlock(&storage_lock);
+        return native_error(error);
+    default: return ENOTTY;
+    }
+}
+static int data_open(dev_t d,int flags,int kind,struct proc *p)
+{ (void)d;(void)kind;(void)p;return !storage.data_disk.count ? ENXIO : (flags&FWRITE)&&!storage.data_disk.write ? EROFS:0; }
+static int data_close(dev_t d,int flags,int kind,struct proc *p)
+{ (void)d;(void)flags;(void)kind;(void)p;return 0; }
+static int data_psize(dev_t d)
+{ (void)d;return storage.data_disk.count ? (int)MIN(storage.data_disk.count*storage.data_disk.size/storage.data_sector,INT_MAX) : -1; }
+static int data_bioctl(dev_t d,u_long c,caddr_t a,int f,struct proc *p) { return data_ioctl(d,c,a,f,p,0); }
+static int data_cioctl(dev_t d,u_long c,caddr_t a,int f,struct proc *p) { return data_ioctl(d,c,a,f,p,1); }
+static int data_read_disk(dev_t d,struct uio *u,int f)
+{ (void)f;return physio(data_strategy,NULL,d,B_READ,minphys,u,(int)storage.data_sector); }
+static int data_write_disk(dev_t d,struct uio *u,int f)
+{ (void)f;return storage.data_disk.write ? physio(data_strategy,NULL,d,B_WRITE,minphys,u,(int)storage.data_sector):EROFS; }
+static const struct bdevsw data_bops={.d_open=data_open,.d_close=data_close,.d_strategy=data_strategy,
+    .d_ioctl=data_bioctl,.d_dump=eno_dump,.d_psize=data_psize,.d_type=D_DISK};
+static const struct cdevsw data_cops={.d_open=data_open,.d_close=data_close,.d_read=data_read_disk,
+    .d_write=data_write_disk,.d_ioctl=data_cioctl,.d_stop=eno_stop,.d_reset=eno_reset,.d_select=eno_select,
+    .d_mmap=eno_mmap,.d_strategy=eno_strat,.d_reserved_1=eno_getc,.d_reserved_2=eno_putc,.d_type=D_DISK};
+
 static int initialize(void)
 {
     if(!storage.initialized){
@@ -576,7 +717,7 @@ static int initialize(void)
         storage.next_sample=64ULL*1024*1024;
     }
     if (storage.initialized) return storage.error;
-    storage.initialized=1; storage.error=ENXIO; storage.sector=512;
+    storage.initialized=1; storage.error=ENXIO; storage.sector=512; storage.data_sector=512;
     DTEntry node;
     const void *value;
     unsigned size;
@@ -641,9 +782,23 @@ static int initialize(void)
     storage.device=makedev(storage.bmajor,0);
     if (!devfs_make_node(storage.device,DEVFS_BLOCK,UID_ROOT,GID_OPERATOR,0640,"yukino0") ||
         !devfs_make_node(makedev(storage.cmajor,0),DEVFS_CHAR,UID_ROOT,GID_OPERATOR,0640,"ryukino0")) return ENXIO;
+    if (storage.data_disk.count) {
+        storage.data_bmajor=bdevsw_add(-1,&data_bops);
+        if (storage.data_bmajor<0) return ENXIO;
+        storage.data_cmajor=cdevsw_add_with_bdev(-1,&data_cops,storage.data_bmajor);
+        if (storage.data_cmajor<0) return ENXIO;
+        storage.data_device=makedev(storage.data_bmajor,0);
+        if (!devfs_make_node(storage.data_device,DEVFS_BLOCK,UID_ROOT,GID_OPERATOR,0640,"yukino1") ||
+            !devfs_make_node(makedev(storage.data_cmajor,0),DEVFS_CHAR,UID_ROOT,GID_OPERATOR,0640,"ryukino1"))
+            return ENXIO;
+    }
     storage.error=0;
     printf("YukinoXNU: block root %s %llu MiB %s\n",virtio ? "virtio":"UFS",storage.disk.count*storage.disk.size>>20,
            storage.disk.write ? "read-write":"read-only");
+    if (storage.data_disk.count)
+        printf("YukinoXNU: block data UFS %llu MiB %s device=yukino1\n",
+            storage.data_disk.count*storage.data_disk.size>>20,
+            storage.data_disk.write ? "read-write":"read-only");
     return 0;
 }
 int yukino_storage_rootdev(dev_t *device)
@@ -667,4 +822,73 @@ void yukino_storage_probe(void)
     if (!PE_parse_boot_argn("yukino-storage-probe",&probe,sizeof(probe)) || probe!=1) return;
     int error=initialize(); storage.error=error;
     printf("YukinoXNU: storage probe status=%d\n",error);
+}
+
+/* Create a directory below an already mounted root. The data volume is first
+ * exposed at /Volumes/Data; /private/var migration is a separate step. */
+static int ensure_root_dir(const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    if (!vnode_lookup(path, 0, &vp, ctx)) {
+        int error = vnode_vtype(vp) == VDIR ? 0 : ENOTDIR;
+        vnode_put(vp);
+        return error;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1]) return EINVAL;
+    char parent_path[256];
+    size_t length = (size_t)(slash - path);
+    if (length == 0) {
+        parent_path[0] = '/';
+        parent_path[1] = 0;
+    } else {
+        if (length >= sizeof(parent_path)) return ENAMETOOLONG;
+        memcpy(parent_path, path, length);
+        parent_path[length] = 0;
+    }
+    vnode_t parent = NULL;
+    int error = vnode_lookup(parent_path, 0, &parent, ctx);
+    if (error) return error;
+    struct componentname cn;
+    memset(&cn, 0, sizeof(cn));
+    cn.cn_nameiop = CREATE;
+    cn.cn_flags = ISLASTCN;
+    cn.cn_nameptr = cn.cn_pnbuf = __DECONST(char *, slash + 1);
+    cn.cn_namelen = (int)strlen(slash + 1);
+    cn.cn_pnlen = cn.cn_namelen + 1;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_SET(&va, va_mode, 0755);
+    VATTR_SET(&va, va_uid, 0);
+    VATTR_SET(&va, va_gid, 0);
+    vnode_t created = NULL;
+    error = VNOP_MKDIR(parent, &created, &cn, &va, ctx);
+    if (!error) {
+        cache_purge_negatives(parent);
+        (void)VNOP_FSYNC(parent, MNT_WAIT, ctx);
+    }
+    if (created) vnode_put(created);
+    vnode_put(parent);
+    return error;
+}
+
+int yukino_data_mount(void)
+{
+    if (!storage.data_disk.count || !storage.data_device) {
+        printf("YukinoXNU: data mount unavailable (no iosdata)\n");
+        return ENODEV;
+    }
+    int error = ensure_root_dir("/Volumes");
+    if (!error) error = ensure_root_dir("/Volumes/Data");
+    if (error) {
+        printf("YukinoXNU: data mountpoint error=%d\n", error);
+        return error;
+    }
+    char *device = "/dev/yukino1";
+    error = kernel_mount("hfs", NULLVP, NULLVP, "/Volumes/Data", device, 0, 0,
+        KERNEL_MOUNT_NOAUTH | KERNEL_MOUNT_KDEVPATH, vfs_context_kernel());
+    printf("YukinoXNU: data mount /Volumes/Data error=%d capacity=%llu MiB\n",
+        error, storage.data_disk.count * storage.data_disk.size >> 20);
+    return error;
 }

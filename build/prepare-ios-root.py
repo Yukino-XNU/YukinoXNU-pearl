@@ -188,7 +188,7 @@ def desktop_state(nodes, work):
     return list(nodes)
 
 
-def assemble(mounts, boot_identity, gui=False, build=None, host_uuid=None):
+def assemble(mounts, boot_identity, gui=False, desktop=False, build=None, host_uuid=None):
     nodes = {}
     for role, prefix in [('OS', ''), ('SystemOS', '/private/preboot/Cryptexes/OS'),
                          ('AppOS', '/private/preboot/Cryptexes/App')]:
@@ -253,6 +253,18 @@ def assemble(mounts, boot_identity, gui=False, build=None, host_uuid=None):
     if gui:
         if not build:raise ValueError('GUI root needs an explicit firmware build')
         gui_restore(nodes,build,host_uuid)
+    if desktop:
+        desktop_state(nodes, WORK/'gui-desktop')
+    # The original OS root stages AppOS apps under private/var/staged_system_apps.
+    # The restore-created home screen expects the same bundles under /Applications.
+    staged_prefix='/private/var/staged_system_apps/'
+    for name,item in list(nodes.items()):
+        if not name.startswith(staged_prefix): continue
+        rel=name[len(staged_prefix):]
+        if not rel: continue
+        target='/Applications/'+rel
+        if target not in nodes:
+            nodes[target]=(*item[:4], target, *item[5:])
     for name in list(nodes):
         parent = Path(name).parent.as_posix()
         while parent != '/':
@@ -276,6 +288,7 @@ def main():
     parser.add_argument('--size-mib', type=int)
     parser.add_argument('--plan-only', action='store_true', help='validate all source entries without creating the image')
     parser.add_argument('--gui', action='store_true', help='prepare restore-created GUI directories and CPU-renderer settings')
+    parser.add_argument('--desktop', action='store_true', help='bake development Setup completion preferences into the fresh image')
     args = parser.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     pin = json.loads((ROOT/'ipsw/source.json').read_text())
@@ -301,7 +314,7 @@ def main():
                     raise ValueError('APFS read-only mount failed: '+role)
                 points[role] = point
             boot_hashes = bootstrap_check(points)
-            items, data, aliases = assemble(points, boot_identity,args.gui,pin['build'],host_uuid)
+            items, data, aliases = assemble(points, boot_identity,args.gui,args.desktop,pin['build'],host_uuid)
             provenance = {'firmware': pin, 'components': report['components'],
                           'local_boot_identity_sha384': boot_identity,
                           'cryptex_aliases': aliases, 'bootstrap_cdhashes': boot_hashes,

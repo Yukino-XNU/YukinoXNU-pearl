@@ -91,7 +91,7 @@ int lk_xnu_load_with_tail(const void *source, lk_u64 source_size, struct lk_memo
 /* Apply per-boot advanced-menu options to the already prepared boot_args.
  * The default XNU handoff is verbose; replace yukino-usb= and remove the
  * experimental yukino-wifi-probe= token. */
-int lk_xnu_patch_options(struct lk_xnu_boot *boot, int cdc)
+int lk_xnu_patch_options(struct lk_xnu_boot *boot, int usb_mode)
     __attribute__((visibility("hidden")));
 void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
                           const struct lk_xnu_environment *environment, struct lk_xnu_boot *boot);

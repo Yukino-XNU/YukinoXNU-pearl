@@ -9,6 +9,12 @@
 #include <lk/xnu_power.h>
 #include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
+#include <kern/locks.h>
+
+static LCK_GRP_DECLARE(power_lock_group, "pearl_power");
+static LCK_MTX_DECLARE(power_lock, &power_lock_group);
+static struct lk_battery_sample last_sample;
+static int last_valid;
 
 static struct lk_power_bus gauge;
 static struct lk_power_bus charger;
@@ -88,10 +94,17 @@ int yukino_power_open(void)
 
 int yukino_power_sample(struct lk_battery_sample *sample)
 {
-    if (!ready || !sample)
+    if (!sample)
         return -1;
-    if (read_gauge(sample))
+    lck_mtx_lock(&power_lock);
+    if (!ready) {
+        lck_mtx_unlock(&power_lock);
         return -1;
+    }
+    if (read_gauge(sample)) {
+        lck_mtx_unlock(&power_lock);
+        return -1;
+    }
 
     /* Cable presence/charging comes from PMU status. A separate Type-C
      * advertisement is not needed for observation and is not a charge limit. */
@@ -116,5 +129,20 @@ int yukino_power_sample(struct lk_battery_sample *sample)
         sample->charge_limit_ma = 0;
         sample->charge_inhibit |= LK_CHARGE_NO_INPUT;
     }else charger_errors=0;
+    last_sample = *sample;
+    last_valid = 1;
+    lck_mtx_unlock(&power_lock);
     return 0;
+}
+
+int yukino_power_last(struct lk_battery_sample *sample)
+{
+    if (!sample)
+        return -1;
+    lck_mtx_lock(&power_lock);
+    int valid = last_valid;
+    if (valid)
+        *sample = last_sample;
+    lck_mtx_unlock(&power_lock);
+    return valid ? 0 : -1;
 }

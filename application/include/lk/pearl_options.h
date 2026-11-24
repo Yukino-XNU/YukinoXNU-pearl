@@ -7,3 +7,7 @@ struct lk_boot_options {
 
 extern struct lk_boot_options lk_boot_options
     __attribute__((visibility("hidden")));
+
+/* Per-boot USB mode: 0=off, 1=CDC, 2=Apple gadget. */
+extern int lk_usb_mode
+    __attribute__((visibility("hidden")));

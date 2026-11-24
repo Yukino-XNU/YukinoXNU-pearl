@@ -22,7 +22,7 @@ class DyldPolicyTests(unittest.TestCase):
 #include <lk/pearl_dyld_policy.h>
 #define ENOPOLICY 103
 #define CS_VALID 1U
-#define CS_PLATFORM_BINARY 4U
+#define CS_PLATFORM_BINARY 0x04000000U
 #define MNT_ROOTFS 1U
 #define VREG 1
 typedef uintptr_t user_addr_t;
@@ -58,17 +58,32 @@ static int query(struct proc *p,unsigned input,int call){
  flags=UINT64_C(0xaabbccdd);return pearl_dyld_query(p,call,(uintptr_t)&args);
 }
 int main(void){
+ assert(pearl_dyld_insert_contains("DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY,PEARL_POSTER_DIAGNOSTIC_LIBRARY));
+ assert(pearl_dyld_insert_contains("DYLD_INSERT_LIBRARIES=/usr/lib/a.dylib:" PEARL_POSTER_DIAGNOSTIC_LIBRARY ":/usr/lib/b.dylib",PEARL_POSTER_DIAGNOSTIC_LIBRARY));
+ assert(!pearl_dyld_insert_contains("DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY "-extra",PEARL_POSTER_DIAGNOSTIC_LIBRARY));
+ assert(!pearl_dyld_insert_contains("DYLD_INSERT_LIBRARIES=/usr/lib/pearl/libpearl-wallpaper-h20.dylib",PEARL_POSTER_DIAGNOSTIC_LIBRARY));
+ assert(!pearl_dyld_insert_contains(NULL,PEARL_POSTER_DIAGNOSTIC_LIBRARY));
  const char *paths[]={"/usr/sbin/mediaserverd","/Applications/PosterBoard.app/PosterBoard","/Applications/PaperBoard.app/PaperBoard","/System/Library/CoreServices/SpringBoard.app/SpringBoard"};
  struct mount m={MNT_ROOTFS};struct vnode v={&m,paths[0],0,0755,VREG,3,0,0};struct proc p={&v,CS_VALID|CS_PLATFORM_BINARY};
- for(unsigned i=0;i<4;++i){v.path=paths[i];assert(!query(&p,0,90)&&flags==0x42);assert(!query(&p,2,90)&&flags==0x42);}
+ for(unsigned i=0;i<4;++i){
+  v.path=paths[i];p.csflags=CS_VALID|CS_PLATFORM_BINARY;
+  assert(!query(&p,0,90)&&flags==0x42);assert(!query(&p,2,90)&&flags==0x42);
+  p.csflags=0x22000301; /* live60: valid code without platform identity */
+  assert(!(p.csflags&CS_PLATFORM_BINARY));assert(!query(&p,0,90)&&flags==0x42);
+  p.csflags=CS_VALID;assert(!query(&p,2,90)&&flags==0x42);
+ }
  unsigned prior=p.csflags;
  enabled=0;assert(!query(&p,0,90)&&!flags);enabled=1;
  ios=0;assert(!query(&p,0,90)&&!flags);ios=1;
- for(unsigned f=0;f<5;++f){p.csflags=f;assert(!query(&p,0,90)&&!flags);}p.csflags=prior;
+ for(unsigned f=0;f<8;++f){p.csflags=f;assert(!query(&p,0,90)&&flags==((f&CS_VALID)?0x42:0));}
+ p.csflags=CS_PLATFORM_BINARY;assert(!query(&p,0,90)&&!flags);p.csflags=prior;
  m.flags=0;assert(!query(&p,0,90)&&!flags);m.flags=MNT_ROOTFS;
+ v.mount=NULL;assert(!query(&p,0,90)&&!flags);v.mount=&m;
  v.uid=501;assert(!query(&p,0,90)&&!flags);v.uid=0;
  v.mode=0775;assert(!query(&p,0,90)&&!flags);v.mode=0755;
+ v.mode=0757;assert(!query(&p,0,90)&&!flags);v.mode=0755;
  v.support=1;assert(!query(&p,0,90)&&!flags);v.support=3;
+ v.support=2;assert(!query(&p,0,90)&&!flags);v.support=3;
  v.type=2;assert(!query(&p,0,90)&&!flags);v.type=VREG;
  v.attr_error=EIO;assert(!query(&p,0,90)&&!flags);v.attr_error=0;
  v.path_error=EIO;assert(!query(&p,0,90)&&!flags);v.path_error=0;
@@ -81,7 +96,7 @@ int main(void){
  output_fault=1;assert(query(&p,0,90)==EFAULT&&flags==UINT64_C(0xaabbccdd));output_fault=0;
  p.p_textvp=NULL;assert(!query(&p,0,90)&&!flags);assert(!query(NULL,0,90)&&!flags);
  assert(p.csflags==prior);
- puts("Scoped dyld query: four valid roots, denied callers, malformed ABI, copy faults, code flags unchanged PASS");
+ puts("Scoped dyld query: valid non-platform whitelist, invalid/encrypted callers, root attributes, ABI/copy faults, only 0x42, code flags unchanged PASS");
 }
 '''
         directory=ROOT/'out/tests/pearl-dyld';directory.mkdir(parents=True,exist_ok=True)

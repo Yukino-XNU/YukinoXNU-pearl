@@ -9,7 +9,7 @@
  #include <sys/priv.h>
  #include <sys/systm.h>
  #include <sys/ubc_internal.h>
-@@ -323,6 +325,49 @@
+@@ -323,6 +325,62 @@
  };
  static mac_policy_handle_t yukino_sandbox_handle;
  
@@ -30,23 +30,36 @@
 +    vnode_t executable=p ? p->p_textvp:NULL;
 +    char path[256];int length=sizeof(path);
 +    if(executable && !vn_getpath(executable,path,&length))program=pearl_dyld_program(path);
-+    if(yukino_ios_enabled() && enabled==1 && program>=0 && !(request.input&4U) &&
-+        (proc_getcsflags(p)&(CS_VALID|CS_PLATFORM_BINARY))==(CS_VALID|CS_PLATFORM_BINARY)){
++    uint32_t csflags=p ? proc_getcsflags(p):0;
++    unsigned reason=PEARL_DYLD_ALLOWED;
++    if(!yukino_ios_enabled())reason=PEARL_DYLD_NOT_IOS;
++    else if(enabled!=1)reason=PEARL_DYLD_DISABLED;
++    else if(program<0)reason=PEARL_DYLD_PATH;
++    else if(request.input&4U)reason=PEARL_DYLD_ENCRYPTED;
++    else if(!(csflags&CS_VALID))reason=PEARL_DYLD_SIGNATURE;
++    else {
++        /* These exact development targets remain signature/page validated.
++         * CS_PLATFORM_BINARY is not granted or required by this dyld query. */
 +        mount_t mount=vnode_mount(executable);
 +        struct vnode_attr attrs;
 +        VATTR_INIT(&attrs);
 +        VATTR_WANTED(&attrs,va_uid);VATTR_WANTED(&attrs,va_mode);
-+        if(mount && (vfs_flags(mount)&MNT_ROOTFS) && vnode_vtype(executable)==VREG &&
-+            !vnode_getattr(executable,&attrs,vfs_context_current()) &&
-+            VATTR_IS_SUPPORTED(&attrs,va_uid) && VATTR_IS_SUPPORTED(&attrs,va_mode) &&
-+            attrs.va_uid==0 && !(attrs.va_mode&022))flags=PEARL_DYLD_UI_FLAGS;
++        if(!mount || !(vfs_flags(mount)&MNT_ROOTFS))reason=PEARL_DYLD_MOUNT;
++        else if(vnode_vtype(executable)!=VREG)reason=PEARL_DYLD_TYPE;
++        else if(vnode_getattr(executable,&attrs,vfs_context_current()))reason=PEARL_DYLD_ATTRIBUTES;
++        else if(!VATTR_IS_SUPPORTED(&attrs,va_uid) || !VATTR_IS_SUPPORTED(&attrs,va_mode))
++            reason=PEARL_DYLD_UNSUPPORTED_ATTRIBUTES;
++        else if(attrs.va_uid!=0)reason=PEARL_DYLD_OWNER;
++        else if(attrs.va_mode&022)reason=PEARL_DYLD_WRITABLE;
++        else flags=PEARL_DYLD_UI_FLAGS;
 +    }
 +    error=copyout(&flags,(user_addr_t)request.output_address,sizeof(flags));
 +    if(program>=0){
 +        static unsigned reports[4];
 +        if(__atomic_fetch_add(&reports[program],1,__ATOMIC_RELAXED)<8)
-+            printf("PearlDyld: program=%d input=%llu flags=%llu status=%d\n",
-+                program,(unsigned long long)request.input,(unsigned long long)flags,error);
++            printf("PearlDyld: program=%d input=%llu flags=%llu csflags=%08x reason=%s status=%d\n",
++                program,(unsigned long long)request.input,(unsigned long long)flags,
++                csflags,pearl_dyld_reason_name(reason),error);
 +    }
 +    return error;
 +}
@@ -59,7 +72,7 @@
  static const struct mac_policy_ops yukino_amfi_mac_ops = {
  	.mpo_vnode_check_signature = yukino_amfi_vnode_check_signature,
  };
-@@ -343,6 +388,11 @@
+@@ -343,6 +401,11 @@
  {
  	if (!yukino_ios_enabled()) return;
  	int error = mac_policy_register(&yukino_amfi_mac_conf, &yukino_amfi_mac_handle, NULL);

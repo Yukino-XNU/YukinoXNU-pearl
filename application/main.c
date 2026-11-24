@@ -36,18 +36,31 @@ extern char __core_end[] __attribute__((visibility("hidden")));
 volatile struct lk_boot_status lk_boot_status;
 
 #ifdef LK_DIAGNOSTIC_RAMOOPS
+static char previous_pstore_tail[4096];
+static unsigned previous_pstore_bytes,previous_pstore_captured;
+const char *lk_previous_pstore_tail(unsigned *bytes)
+{
+    if(bytes)*bytes=previous_pstore_bytes;
+    return previous_pstore_tail;
+}
 /* Read the previous boot's ramoops console tail before LK reinitialises it. */
 static void report_last_pstore(void)
 {
-    volatile const unsigned char *base = (volatile const unsigned char *)0x48120000ULL;
-    volatile const lk_u32 *header = (volatile const lk_u32 *)base;
-    lk_u32 size = header[2];
-    if (header[0] != 0x43474244U || !size || size > 0x40000U - 12U) return;
-    lk_u32 begin = size > 4096U ? size - 4096U : 0;
+    if(!previous_pstore_captured){
+        previous_pstore_captured=1;
+        volatile const unsigned char *base = (volatile const unsigned char *)0x48120000ULL;
+        volatile const lk_u32 *header = (volatile const lk_u32 *)base;
+        lk_u32 size = header[2];
+        if (header[0] != 0x43474244U || !size || size > 0x40000U - 12U) return;
+        lk_u32 begin = size > sizeof(previous_pstore_tail) ? size - sizeof(previous_pstore_tail) : 0;
+        previous_pstore_bytes=size-begin;
+        for(unsigned i=0;i<previous_pstore_bytes;++i)previous_pstore_tail[i]=(char)base[12+begin+i];
+    }
+    if(!previous_pstore_bytes)return;
     lk_puts("YukinoXNU: last pstore tail:\n");
     char line[129]; lk_u32 n = 0;
-    for (lk_u32 i = begin; i < size; ++i) {
-        char c = (char)base[12 + i];
+    for (lk_u32 i = 0; i < previous_pstore_bytes; ++i) {
+        char c = previous_pstore_tail[i];
         line[n++] = c;
         if (c == '\n' || n == sizeof(line) - 1) {
             line[n] = 0;
@@ -59,6 +72,11 @@ static void report_last_pstore(void)
 }
 #else
 static void report_last_pstore(void) {}
+const char *lk_previous_pstore_tail(unsigned *bytes)
+{
+    if(bytes)*bytes=0;
+    return 0;
+}
 #endif
 
 #ifdef LK_DIAGNOSTIC_PROBE
@@ -122,7 +140,7 @@ static struct lk_smp_result smp_result;
 static struct lk_xnu_boot xnu_boot;
 static struct lk_memu boot_menu;
 static struct lk_memu_entry boot_entries[3];
-static struct lk_memu_entry advanced_entries[4];
+static struct lk_memu_entry advanced_entries[5];
 #if defined(LK_XNU_BOOTSTRAP) && defined(LK_DEBUG)
 static void trace_hex(char *p, lk_u64 v)
 {
@@ -278,6 +296,7 @@ static void load_settings(void *context)
 {
     (void)context;
     (void)lk_device_settings_load(&lk_boot_options);
+    lk_usb_mode = lk_boot_options.cdc ? 3 : 0;
 }
 
 static void prepare_graphical_menu(void *context)
@@ -291,7 +310,7 @@ static void open_advanced(void *context)
     struct lk_memu *menu = context;
     menu->page = 1;
     menu->entries = advanced_entries;
-    menu->count = 4;
+    menu->count = 5;
     menu->selected = 0;
 }
 
@@ -301,19 +320,18 @@ static void close_advanced(void *context)
     menu->page = 0;
     menu->entries = boot_entries;
     menu->count = 3;
-    menu->selected = 2;
+    menu->selected = 1;
 }
 
-static void toggle_cdc(void *context)
+static void cycle_usb_mode(void *context)
 {
     (void)context;
-    lk_boot_options.cdc = !lk_boot_options.cdc;
-    (void)lk_device_settings_save(&lk_boot_options);
+    lk_usb_mode = lk_usb_mode == 1 ? 2 : (lk_usb_mode == 2 ? 3 : (lk_usb_mode == 3 ? 0 : 1));
 }
 
 static void boot_ios(void *context)
 {
-    if (lk_xnu_patch_options(&xnu_boot, lk_boot_options.cdc))
+    if (lk_xnu_patch_options(&xnu_boot, lk_usb_mode))
         lk_puts("YukinoXNU: XNU bootargs patch refused; using prepared args\n");
     lk_xnu_enter(context);
 }
@@ -844,20 +862,24 @@ static _Noreturn void main_continue(void)
         .boot = boot_ios, .context = &xnu_boot};
     boot_entries[2] = (struct lk_memu_entry){.name = "Advanced",
         .action = open_advanced, .context = &boot_menu};
-    advanced_entries[0] = (struct lk_memu_entry){.name = "CDC serial",
-        .action = toggle_cdc};
-    advanced_entries[1] = (struct lk_memu_entry){.name = "Recovery",
+    advanced_entries[0] = (struct lk_memu_entry){.name = "USB mode",
+        .action = cycle_usb_mode};
+    advanced_entries[1] = (struct lk_memu_entry){.name = "Android",
+        .kernel_present = lk_pearl_android_present(),
+        .boot = lk_pearl_android_enter, .context = (void *)boot_tree.data};
+    advanced_entries[2] = (struct lk_memu_entry){.name = "Recovery",
         .boot = lk_pearl_android_recovery_enter,
         .context = (void *)boot_tree.data};
-    advanced_entries[2] = (struct lk_memu_entry){.name = "Power off",
+    advanced_entries[3] = (struct lk_memu_entry){.name = "Power off",
         .boot = lk_pearl_power_off};
-    advanced_entries[3] = (struct lk_memu_entry){.name = "Back",
+    advanced_entries[4] = (struct lk_memu_entry){.name = "Back",
         .action = close_advanced, .context = &boot_menu};
     if (lk_memu_open(&boot_menu, boot_entries, 3)) lk_halt();
     /* Boot the selected ready entry after ten seconds without a key press;
      * any key restarts the interval. */
     boot_menu.auto_boot_seconds = 10;
-    /* Default to the real XNU/iOS path; Android is a chainload target. */
+    /* Normal boot and watchdog recovery return to Android. iOS remains a
+     * manual selection on the same menu. */
     boot_menu.selected = 1;
     if ((lk_boot_status.framebuffer_status == 1 ||
          lk_boot_status.framebuffer_status == 4) && framebuffer_console.pixels) {

@@ -29,6 +29,10 @@ static void reset(void){
     distributor=(struct lk_memory_range){(uintptr_t)registers,sizeof(registers)};reject=busy=0;
 }
 int main(void){
+    reset();assert(!yukino_gic_mask_unhandled_spi(183));
+    assert(registers[0x114/4]==(0xffffffffU&~(1U<<23)));
+    reset();assert(yukino_gic_mask_unhandled_spi(27));assert(!memcmp(registers,original,sizeof(registers)));
+    reset();reject=1;assert(yukino_gic_mask_unhandled_spi(183));
     reset();assert(!yukino_gic_mask_spi(183));assert(registers[0x114/4]==(0xffffffffU&~(1U<<23)));
     for(unsigned i=0;i<sizeof(registers)/4;++i)if(i!=0x114/4&&i!=0x194/4)assert(registers[i]==original[i]);
     reset();reject=1;assert(yukino_gic_mask_spi(183));
@@ -53,8 +57,10 @@ int main(void){
             subprocess.run([os.environ.get('HOST_CC','cc'),'-std=c11','-Wall','-Wextra','-Werror',
                 '-Wno-misleading-indentation','-g','-fsanitize=address,undefined',
                 '-I'+str(p),'-I'+str(ROOT/'application/include'),
+                '-I'+str(ROOT/'platform/mediatek/MT6895/include'),
                 *[str(ROOT/f) for f in ['build/tests/pearl_power_handoff_test.c',
-                    'devices/mediatek/xiaomi-pearl/power.c','application/xnu/adt.c','application/fdt/fdt.c',
+                    'devices/mediatek/xiaomi-pearl/power.c','platform/mediatek/MT6895/watchdog.c',
+                    'application/xnu/adt.c','application/fdt/fdt.c','application/fdt/resources.c',
                     'application/power/bq28z610.c','application/power/mt6375.c']],'-o',str(p/'handoff')],check=True)
             subprocess.run([str(p/'handoff'),str(ROOT/'out/pearl/inputs/live.dtb')],check=True,timeout=20)
     def test_protocol_and_readonly_charger(self):

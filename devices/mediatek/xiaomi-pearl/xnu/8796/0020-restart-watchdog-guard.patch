@@ -1,0 +1,16 @@
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -191,6 +191,13 @@
+ 		return EBUSY;
+ 	}
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Pearl's ordinary reboot can stall while unmounting iosroot. Arm the
++	 * board-owned watchdog before shutdown starts, retaining sync/unmount
++	 * and the existing CDC reset deadline. Halt and panic are excluded. */
++	extern int pearl_cdc_restart_guard(int);
++	(void)pearl_cdc_restart_guard(howto);
++#endif
+ 	lck_mtx_lock(&vm_swap_data_lock);
+ 
+ 	/* Turn OFF future swapfile reclaimation / compaction etc.*/
