@@ -1,0 +1,20 @@
+{
+  "name": "yukino-xnu-site",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Yukino-XNU documentation site",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview",
+    "check": "node scripts/check.mjs",
+    "validate": "npm run check && npm run build"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  }
+}

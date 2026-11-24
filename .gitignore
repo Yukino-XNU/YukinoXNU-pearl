@@ -11,3 +11,21 @@ __pycache__/
 *.md
 .DS_Store
 
+
+# Public documentation site and guides are tracked.
+!site/**/*.md
+!site/*.md
+!docs/**/*.md
+!docs/*.md
+
+# Site dependencies and local output.
+/site/node_modules/
+/site/.vitepress/cache/
+/site/.vitepress/dist/
+
+# Generated kernel-side wallpaper/CoreImage update blobs.
+/devices/mediatek/xiaomi-pearl/xnu/source/libkern/yukino/*.inc
+
+# Local release bundles and site source snapshots.
+/dist/
+/*.zip
