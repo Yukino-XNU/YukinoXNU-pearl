@@ -11,6 +11,7 @@ from test_pearl_wifi_power import ROOT
 MODEL = r'''
 static uint32_t rgu[1024],cfg_on[1024],ckgen[1024],host[1024],sleep_regs[1024],wf_cfg[1024];
 static unsigned wf_maps,wf_reads,wf_on,wf_off,coex_writes;
+static unsigned wf_runtime_reads_only;
 static int wf_requested,wf_ever_on;
 static uint32_t initial_coex0=0x80400040,initial_coex1=0x80804040;
 static vm_offset_t wf_map(vm_offset_t pa){
@@ -28,6 +29,10 @@ static vm_offset_t wf_map(vm_offset_t pa){
     return is("wf_map_cfg")?0:(uintptr_t)wf_cfg;
 }
 static uint32_t wf_read(vm_offset_t base,unsigned off){
+    if(wf_runtime_reads_only){
+        assert(base!=(uintptr_t)rgu);
+        assert(base!=(uintptr_t)cfg_on||off!=0x444);
+    }
     if(base==(uintptr_t)wf_cfg){
         assert(off==0x10&&!(rgu[0x120/4]&1));
         assert((host[0xa10/4]&(1U<<30))&&!(cfg_on[0x444/4]&0xa0000000U));
@@ -114,10 +119,82 @@ def harness(source):
 
 
 class WfsysTests(unittest.TestCase):
+    def test_live_cpu_owner_and_ordered_shutdown(self):
+        src=(ROOT/'devices/mediatek/xiaomi-pearl/xnu_wifi_power.c').read_text()
+        src='\n'.join(l for l in src.splitlines() if not l.startswith('#include'))
+        src=src.replace('return *(volatile uint32_t *)(base+off);','return checked_read(base,off);')
+        src=src.replace('uint32_t value=*(volatile uint32_t *)(base+off);','uint32_t value=checked_read(base,off);')
+        model=harness(src)
+        # Staging validates WFSYS identity; runtime readiness avoids deep reads.
+        model=model.replace('assert(off==0x10&&!(rgu[0x120/4]&1));','assert(off==0x10);')
+        model=model.replace(
+            'int pearl_wifi_start_rom_live(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}',
+            '''static void *retained_owner;
+static int (*retained_ready)(void *);
+int pearl_wifi_start_rom_live(void *arg,int (*ready)(void *)){
+    retained_owner=arg;retained_ready=ready;
+    assert(ready(arg));
+    assert(arg==&live_gate&&live_gate.p==&live_power);
+    if(is("wf_live_rom_rejected"))return 0;
+    wifi_write(live_gate.rgu,0x120,wifi_read(live_gate.rgu,0x120)|1);
+    assert(ready(arg));return 1;
+}''')
+        model=model[:model.index('    pearl_wifi_power_probe();pearl_wifi_power_probe();')]+r'''
+    spm[0xebc/4]|=0xc0000000U;
+    int error=pearl_wifi_power_begin_live();
+    if(is("wf_live_rom_rejected")){
+        assert(error==-1&&!live_active&&off==1&&wf_off==1);
+        assert(spm[0xe04/4]==0x12&&!(rgu[0x120/4]&1));
+        return 0;
+    }
+    assert(error==0&&live_active&&on==1&&!off&&wf_on==1&&!wf_off);
+    assert(spm[0xe04/4]==0xc000000dU&&(rgu[0x120/4]&1));
+    assert(retained_owner==&live_gate&&live_gate.p==&live_power);
+    /* This call happens after wifi_power_run's stack frame has returned. */
+    assert(retained_ready(retained_owner));
+    unsigned reads_before=wf_reads;
+    uint32_t saved_ip=wf_cfg[0x10/4];
+    wf_cfg[0x10/4]=UINT32_MAX;sleep_regs[0xc/4]|=(1U<<23)|(1U<<21);
+    cfg_on[0x444/4]=0xa0000000U;
+    assert(!wifi_stage_ready(retained_owner));
+    /* Both reset and sleep-protection status have stalled before HIF wake. */
+    wf_runtime_reads_only=1;
+    assert(retained_ready(retained_owner)&&wf_reads==reads_before);
+    wf_runtime_reads_only=0;
+    cfg_on[0x444/4]=0;
+    wf_cfg[0x10/4]=saved_ip;sleep_regs[0xc/4]=0;
+    error=pearl_wifi_power_end_live();
+    if(is("wf_live_success")){
+        assert(error==0&&!live_active&&off==1&&wf_off==1);
+        assert(spm[0xe04/4]==0x12&&!(rgu[0x120/4]&1));
+        assert(ckgen[0x60/4]==initial_coex0&&ckgen[0x70/4]==initial_coex1);
+        assert(spm[0xebc/4]==0xc0001112U);
+        assert(pearl_wifi_power_end_live()==0);
+    }else {
+        assert(error==-1&&live_active&&!off);
+        assert(spm[0xe04/4]==0xc000000dU);
+        assert(strstr(text,"live cleanup uncertain; CONN retained"));
+    }
+    return 0;
+}
+'''
+        cases=['wf_live_success','wf_live_rom_rejected','wf_protect_timeout',
+               'wf_off_timeout','wf_clock_restore_fail','cleanup_protect_timeout']
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d);(p/'live.c').write_text(model)
+            subprocess.run([os.environ.get('HOST_CC','cc'),'-std=c11','-Wall','-Wextra','-Werror',
+                            '-Wno-misleading-indentation','-Wno-parentheses','-fsanitize=address,undefined','-g',
+                            str(p/'live.c'),'-o',str(p/'live')],check=True)
+            for case in cases:
+                with self.subTest(case=case):
+                    r=subprocess.run([str(p/'live'),case],capture_output=True,text=True,timeout=10)
+                    self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+
     def test_power_id_reset_and_retention(self):
         src=(ROOT/'devices/mediatek/xiaomi-pearl/xnu_wifi_power.c').read_text()
         src='\n'.join(l for l in src.splitlines() if not l.startswith('#include'))
         src=src.replace('return *(volatile uint32_t *)(base+off);','return checked_read(base,off);')
+        src=src.replace('uint32_t value=*(volatile uint32_t *)(base+off);','uint32_t value=checked_read(base,off);')
         cases=['wf_success','wf_recorded_xaga52','wf_override','wf_ip_delayed','wf_wrong_ip','wf_ip_invalid','wf_owned','wf_cpu_running','wf_unprotected','wf_invalid',
                'wf_map_rgu','wf_map_on','wf_map_clk','wf_map_host','wf_map_sleep','wf_map_cfg','wf_clock_fail','wf_on_timeout',
                'wf_release_timeout','wf_dma_tx_stuck','wf_dma_rx_stuck','wf_protect_timeout','wf_off_timeout','wf_clock_restore_fail','wf_power_lost']

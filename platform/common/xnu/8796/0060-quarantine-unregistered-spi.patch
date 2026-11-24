@@ -1,0 +1,18 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1883,8 +1883,11 @@
+ 	}
+ 	if (intid != 27 && intid != 1) {
+-		/* External IRQ/IPI dispatch is a separate platform service. Never call
+-		 * an unregistered handler or misreport an unknown interrupt as timer. */
+-		panic("YukinoXNU: unsupported Group1 INTID %u", intid);
++		/* Polling drivers have no external dispatch registration. Mask only
++		 * the SPI actually delivered; preserve the normal interrupt epilogue.
++		 * SGI/PPI and failed masking remain fatal. */
++		extern int yukino_gic_mask_unhandled_spi(unsigned);
++		if (yukino_gic_mask_unhandled_spi(intid))
++			panic("YukinoXNU: unsupported Group1 INTID %u", intid);
+ 	}
+ #else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);

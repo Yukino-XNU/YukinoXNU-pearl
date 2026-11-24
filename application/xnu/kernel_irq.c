@@ -36,6 +36,20 @@ int yukino_gic_mask_spi(unsigned irq)
     return -1;
 }
 
+int yukino_gic_mask_unhandled_spi(unsigned irq)
+{
+    if(irq<32||irq>=1020)return -1;
+    int error=yukino_gic_mask_spi(irq);
+    static unsigned logged;
+    if(__atomic_fetch_add(&logged,1,__ATOMIC_RELAXED)<8){
+        extern void pearl_usb_console_write(const char *,int) __attribute__((weak));
+        char line[96];
+        int n=snprintf(line,sizeof(line),"YukinoXNU: unregistered GIC SPI INTID=%u mask rc=%d\n",irq,error);
+        if(pearl_usb_console_write&&n>0&&(unsigned)n<sizeof(line))pearl_usb_console_write(line,n);
+    }
+    return error;
+}
+
 static void selftest_timer(timer_call_param_t unused0, timer_call_param_t unused1)
 {
     (void)unused0; (void)unused1;

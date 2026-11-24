@@ -71,11 +71,14 @@ static void *parallel_checkpoint(void *unused)
 int main(void)
 {
     reset();
-    assert(pearl_usb_log_checkpoint_line(NULL)==-1&&!writes);
+    assert(pearl_usb_log_checkpoint_line(NULL)==0&&!writes&&!usb_console_committed);
+    assert(pearl_usb_log_checkpoint_line("")==0&&!writes&&!usb_console_committed);
     char long_line[257];memset(long_line,'a',256);long_line[256]=0;
-    assert(pearl_usb_log_checkpoint_line(long_line)==-1&&!writes);
+    assert(pearl_usb_log_checkpoint_line(long_line)==0&&!writes&&!usb_console_committed);
     const char line[]="WiFi W4 checkpoint=before-primary-power\n";
     assert(!pearl_usb_log_checkpoint_line(line));
+    assert(!writes&&usb_console_committed==strlen(line)&&!memcmp(usb_console_ring,line,strlen(line)));
+    assert(!pearl_usb_log_checkpoint()); /* Only the explicit flush touches storage. */
     struct usb_raw_log_header h;memcpy(&h,disk+64,sizeof(h));
     assert(h.committed==strlen(line)&&!memcmp(disk+64+4096,line,strlen(line)));
     reset();capacity_error=1;append(20);assert(pearl_usb_log_checkpoint()==-1&&!writes);

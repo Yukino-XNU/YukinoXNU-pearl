@@ -16,7 +16,7 @@ static const uint32_t bases[]={0x18000000,0x18010000,0x18048000,0x18050000,
 static uint32_t pages[BASE_COUNT][4096],original[BASE_COUNT][4096],dma_page[4096];
 static unsigned events,fail_event,gate_calls,lose_at,waits,checkpoints,fail_checkpoint;
 static unsigned released,release_event,restore_event,restore_fail,timeout_mode;
-static unsigned map_calls,fail_map,live_maps,peak_maps,live[BASE_COUNT+1],verified;
+static unsigned map_calls,fail_map,live_maps,peak_maps,map_live[BASE_COUNT+1],verified;
 static unsigned extension_calls,extension_mode;
 static int cb_ready(void *arg){assert(arg==(void *)0x1234);++gate_calls;return !lose_at||gate_calls<lose_at;}
 static uint32_t *ptr(uint32_t a){
@@ -68,7 +68,7 @@ static void reset_model(void){
     memcpy(original,pages,sizeof(pages));
     events=fail_event=gate_calls=lose_at=waits=checkpoints=fail_checkpoint=0;
     released=release_event=restore_event=restore_fail=timeout_mode=0;
-    map_calls=fail_map=live_maps=peak_maps=0;memset(live,0,sizeof(live));verified=1;
+    map_calls=fail_map=live_maps=peak_maps=0;memset(map_live,0,sizeof(map_live));verified=1;
     memset(dma_page,0,sizeof(dma_page));extension_calls=extension_mode=0;
 }
 static int cb_extension(void *arg){
@@ -85,21 +85,23 @@ static void restored(void){
         for(unsigned i=0;i<BASE_COUNT;++i)if((a&~16383U)==bases[i])assert(*ptr(a)==original[i][(a&16383U)/4]);}
 }
 #ifdef NATIVE_ADAPTER
+void pearl_wifi_progress_mark(unsigned operation,unsigned address){(void)operation;(void)address;}
 #define __atomic_thread_fence(order) native_tick()
+#define pearl_wifi_log printf
 #include "devices/mediatek/xiaomi-pearl/xnu_wifi_rom.c"
 #undef __atomic_thread_fence
 vm_offset_t ml_io_map_unmappable(vm_offset_t pa,vm_size_t n,unsigned flags){
     assert(n==16384&&flags==7&&!(pa&16383));
     if(++map_calls==fail_map)return 0;
-    if(pa==0x18024000){assert(!live[BASE_COUNT]);live[BASE_COUNT]=1;if(++live_maps>peak_maps)peak_maps=live_maps;return (uintptr_t)dma_page;}
-    for(unsigned i=0;i<BASE_COUNT;++i)if(bases[i]==pa){assert(!live[i]);live[i]=1;
+    if(pa==0x18024000){assert(!map_live[BASE_COUNT]);map_live[BASE_COUNT]=1;if(++live_maps>peak_maps)peak_maps=live_maps;return (uintptr_t)dma_page;}
+    for(unsigned i=0;i<BASE_COUNT;++i)if(bases[i]==pa){assert(!map_live[i]);map_live[i]=1;
         if(++live_maps>peak_maps)peak_maps=live_maps;return (uintptr_t)pages[i];}
     abort();
 }
 void ml_io_unmap(vm_offset_t va,vm_size_t n){
     assert(n==16384);
-    if(va==(uintptr_t)dma_page){assert(live[BASE_COUNT]&&live_maps);live[BASE_COUNT]=0;--live_maps;return;}
-    for(unsigned i=0;i<BASE_COUNT;++i)if((uintptr_t)pages[i]==va){assert(live[i]&&live_maps);live[i]=0;--live_maps;return;}
+    if(va==(uintptr_t)dma_page){assert(map_live[BASE_COUNT]&&live_maps);map_live[BASE_COUNT]=0;--live_maps;return;}
+    for(unsigned i=0;i<BASE_COUNT;++i)if((uintptr_t)pages[i]==va){assert(map_live[i]&&live_maps);map_live[i]=0;--live_maps;return;}
     abort();
 }
 void delay(int us){cb_wait_us((void *)0x1234,us);}
@@ -116,6 +118,15 @@ int pearl_wfdma_start_n9(const struct pearl_wfdma_io *io,lk_u64 base,
                          lk_u32 size,const struct pearl_wfdma_dyn_region *regions,
                          unsigned count,struct pearl_wfdma_report *report)
 {(void)io;(void)base;(void)size;(void)regions;(void)count;(void)report;return 0;}
+int pearl_wfdma_scan_test(const struct pearl_wfdma_io *io,lk_u64 base,
+                         lk_u32 size,const struct pearl_wfdma_dyn_region *regions,
+                         unsigned count,struct pearl_wfdma_report *report)
+{(void)io;(void)base;(void)size;(void)regions;(void)count;(void)report;return 0;}
+int pearl_wfdma_live_start(const struct pearl_wfdma_io *io,lk_u64 base,
+                          lk_u32 size,const struct pearl_wfdma_dyn_region *regions,
+                          unsigned count,struct pearl_wfdma_report *report)
+{(void)io;(void)base;(void)size;(void)regions;(void)count;(void)report;return 0;}
+void pearl_wifi_power_trace_begin(void){}
 int pearl_usb_log_checkpoint_line(const char *line){
     if(strstr(line,"result="))return 0;
     return cb_checkpoint((void *)0x1234,line);
@@ -156,7 +167,7 @@ int main(void){
 }
 #else
 int main(void){
-    struct pearl_wifi_rom_io io={(void *)0x1234,cb_ready,cb_read_reg,cb_write_reg,cb_wait_us,cb_checkpoint,NULL};
+    struct pearl_wifi_rom_io io={(void *)0x1234,cb_ready,cb_read_reg,cb_write_reg,cb_wait_us,cb_checkpoint,NULL,0};
     struct pearl_wifi_rom_result r;
     reset_model();assert(pearl_wifi_rom_probe(&io,0x8e500000,&r)==1);
     assert(r.released&&r.ready&&r.reset_restored&&r.config_restored&&waits==3);restored();

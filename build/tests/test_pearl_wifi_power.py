@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-HARNESS = r'''
+HARNESS = '#include "'+str(ROOT/'application/include/lk/pearl_wifi_checkpoint.h')+'"\n'+r'''
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,9 +26,11 @@ static uint64_t mach_absolute_time(void);
 static void clock_interval_to_deadline(unsigned,unsigned,uint64_t *);
 static void model_tick(void);
 static int test_printf(const char *,...);
+void pearl_wifi_progress_mark(unsigned operation,unsigned address){(void)operation;(void)address;}
 int pearl_usb_log_checkpoint(void);
 int pearl_usb_log_checkpoint_line(const char *);
 #define printf test_printf
+#define pearl_wifi_log test_printf
 #define __atomic_thread_fence(order) model_tick()
 ACTUAL_SOURCE
 #undef printf
@@ -56,6 +58,8 @@ int pearl_wifi_stage_firmware(void *arg,int (*ready)(void *)){
 int pearl_wifi_start_rom_hif_owned(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom_hif(arg,ready);}
 int pearl_wifi_start_rom_n9(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
 int pearl_wifi_start_rom_ring(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
+int pearl_wifi_start_rom_scan(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
+int pearl_wifi_start_rom_live(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
 static int deferred(void){return is("recorded_clock_deferred")||is("deferred_primary_timeout");}
 static int test_printf(const char *f,...){va_list ap;va_start(ap,f);int n=vsnprintf(text+used,sizeof(text)-used,f,ap);va_end(ap);assert(n>=0&&(unsigned)n<sizeof(text)-used);used+=n;return n;}
 static int PE_parse_boot_argn(const char *n,void *v,unsigned z){assert(!strcmp(n,"yukino-wifi-probe")&&z==sizeof(int));*(int *)v=is("disabled")?1:2;return !is("missing_arg");}
@@ -144,8 +148,13 @@ int main(int argc,char **argv){
     if(is("powered_protect_timeout"))infra[0xc9c/4]&=~1U;
     if(is("sparse_ready"))infra[0xc9c/4]=infra[0xc5c/4]=infra[0xc4c/4]=0;
     uint32_t saved_clock=top[0x150/4];
+    uint32_t saved_mfg=spm[0xebc/4];
+    if(is("gpu_retained"))assert(pearl_wifi_power_ready());
+    if(is("owned_conn")||is("partial_conn")||is("bad_power"))assert(!pearl_wifi_power_ready());
     pearl_wifi_power_probe();pearl_wifi_power_probe();
-    int success=is("success")||is("zero_en")||is("recorded_baseline")||is("sparse_ready")||is("unprotected")||is("unprotected_ready")||is("recorded_clock_deferred")||is("conn2ap_rx_rdy_sticky")||is("conn2ap_tx_rdy_sticky")||is("conn2ap_both_rdy_sticky");
+    assert(spm[0xebc/4]==saved_mfg);
+    if(is("gpu_retained"))assert(strstr(text,"persistent GPU owner"));
+    int success=is("success")||is("gpu_retained")||is("zero_en")||is("recorded_baseline")||is("sparse_ready")||is("unprotected")||is("unprotected_ready")||is("recorded_clock_deferred")||is("conn2ap_rx_rdy_sticky")||is("conn2ap_tx_rdy_sticky")||is("conn2ap_both_rdy_sticky");
     int retained=is("cleanup_protect_timeout")||is("off_timeout")||is("clock_restore_timeout")||is("final_protect_lost")||is("powered_protect_timeout")||is("deferred_primary_timeout");
     if(success){
         assert(on==1&&off==1&&clocks==2&&spm[0]==0x8004&&spm[0xe04/4]==0x12&&top[0x150/4]==saved_clock);

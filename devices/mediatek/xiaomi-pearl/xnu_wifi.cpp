@@ -12,6 +12,9 @@
 extern "C" {
 #include <lk/xnu_wifi.h>
 #include <lk/wifi_ios.h>
+#include <lk/pearl_wifi_checkpoint.h>
+int pearl_wifi_power_ready(void);
+int yukino_console_graphics_active(void);
 }
 
 class YukinoWiFiHardware : public IO80211Controller {
@@ -24,12 +27,24 @@ class YukinoWiFiHardware : public IO80211Controller {
     void quiesce() {
         OSCompareAndSwap(1,0,&running);
         for(unsigned i=0;i<250 && !OSCompareAndSwap(1,1,&workerDone);++i)IOSleep(20);
-        if(!OSCompareAndSwap(1,1,&workerDone))IOLog("YukinoXNU: WiFi worker shutdown timeout\n");
+        if(!OSCompareAndSwap(1,1,&workerDone))pearl_wifi_log("YukinoXNU: WiFi worker shutdown timeout\n");
     }
     static void run(void *arg,wait_result_t) {
         YukinoWiFiHardware *self=(YukinoWiFiHardware *)arg;
-        /* Let display/touch/userland settle before the CONN power cycle. */
-        IOSleep(12000);
+        /* Match the validated stage-11 order: wait for the first graphical
+         * frame, then let display/touch settle before the CONN power cycle. */
+        for(unsigned i=0;i<120&&OSCompareAndSwap(1,1,&self->running);++i){
+            if(yukino_console_graphics_active())break;
+            IOSleep(500);
+        }
+        if(!yukino_console_graphics_active())
+            pearl_wifi_log("YukinoXNU: WiFi no graphical frame after 60s; probing CONN anyway\n");
+        else
+            IOSleep(10000);
+        for(unsigned i=0;i<120&&OSCompareAndSwap(1,1,&self->running);++i){
+            if(pearl_wifi_power_ready())break;
+            IOSleep(500);
+        }
         struct lk_wifi_probe *s=&self->probe;
         memset(s,0,sizeof(*s));
         s->cancel_context=self;s->cancelled=cancelled;
@@ -37,7 +52,7 @@ class YukinoWiFiHardware : public IO80211Controller {
         self->setProperty("ProbeError",(unsigned)error,32);
         self->setProperty("ProbeStage",s->stage,32);
         if(error||!s->runtime_ready){
-            IOLog("YukinoXNU: WiFi board probe failed rc=%d stage=%u\n",error,s->stage);
+            pearl_wifi_log("YukinoXNU: WiFi board probe failed rc=%d stage=%u\n",error,s->stage);
             OSCompareAndSwap(0,1,&self->workerDone);self->release();return;
         }
         self->setProperty("FactoryNVRAMValid",s->nvram_stage==5&&!s->nvram_error);
@@ -50,22 +65,29 @@ class YukinoWiFiHardware : public IO80211Controller {
         int e=yukino_wifi_network_start(self,s);
         self->setProperty("BSDControlError",(unsigned)e,32);
         self->setProperty("BSDControlReady",e==0);
-        IOLog("YukinoXNU: WiFi iOS frontend rc=%d\n",e);
+        pearl_wifi_log("YukinoXNU: WiFi iOS frontend rc=%d\n",e);
         if(e){yukino_wifi_board_stop();OSCompareAndSwap(0,1,&self->workerDone);self->release();return;}
         self->setProperty("WiFiNetworkingReady",true);
-        unsigned ticks=0;
-        while(OSCompareAndSwap(1,1,&self->running)){
+        unsigned ticks=0,traceTicks=0,traceProperties=0;
+        for(;;){
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker loop check begin\n");
+            if(!OSCompareAndSwap(1,1,&self->running))break;
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker power queue begin\n");
             unsigned enabled;
             if(yukino_wifi_network_request(&enabled)){
                 int rc=yukino_wifi_runtime_enable(s,enabled);
                 yukino_wifi_network_complete(rc,enabled);
                 if(rc){s->error=rc;break;}
             }
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker power queue end; scan queue begin\n");
             if(yukino_wifi_network_scan_request()){
+                traceTicks=3;traceProperties=2;
                 int rc=yukino_wifi_runtime_scan(s);
                 if(rc)yukino_wifi_network_scan_complete(rc,0,0);
             }
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker scan queue end; disconnect queue begin\n");
             if(yukino_wifi_network_disconnect_request())yukino_wifi_runtime_disconnect();
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker disconnect queue end; join queue begin\n");
             {
                 lk_wifi_join join;lk_wifi_bss ap;
                 if(yukino_wifi_network_join_request(&join,&ap)){
@@ -77,28 +99,39 @@ class YukinoWiFiHardware : public IO80211Controller {
                     }
                 }
             }
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker join queue end; TX queue begin\n");
             {
                 unsigned char frame[LK_WIFI_STATION_FRAME];unsigned bytes;
                 for(unsigned i=0;i<16&&yukino_wifi_network_transmit(frame,sizeof(frame),&bytes);++i){
                     if(yukino_wifi_runtime_output(frame,bytes))break;
                 }
             }
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker TX queue end; runtime poll begin\n");
             int rc=yukino_wifi_runtime_poll(s);
-            if(rc){s->error=rc;break;}
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker poll returned rc=%d active=%u\n",rc,s->scan_active);
+            if(rc){pearl_wifi_log("YukinoXNU: WiFi runtime poll failed rc=%d; beginning teardown\n",rc);s->error=rc;break;}
             if(++ticks==250){
                 ticks=0;
+                if(traceProperties)pearl_wifi_log("YukinoXNU: WiFi runtime properties begin\n");
                 self->setProperty("RuntimeEventsReceived",s->runtime_events,32);
                 self->setProperty("ScanResults",s->scan_received,32);
                 self->setProperty("ScanRejected",s->scan_rejected,32);
                 self->setProperty("ScanDone",s->scan_done,32);
                 self->setProperty("CommandStatus",s->command_status,32);
+                if(traceProperties){pearl_wifi_log("YukinoXNU: WiFi runtime properties end\n");--traceProperties;}
             }
+            if(traceTicks)pearl_wifi_log("YukinoXNU: WiFi worker sleep begin\n");
+            pearl_wifi_progress_mark(PEARL_WIFI_SLEEP_BEGIN,0);
             IOSleep(20);
+            pearl_wifi_progress_mark(PEARL_WIFI_SLEEP_END,0);
+            if(traceTicks){pearl_wifi_log("YukinoXNU: WiFi worker sleep end\n");--traceTicks;}
         }
+        pearl_wifi_log("YukinoXNU: WiFi frontend teardown begin\n");
         yukino_wifi_network_stop();
+        pearl_wifi_log("YukinoXNU: WiFi frontend teardown complete; stopping radio\n");
         int cleanup=yukino_wifi_board_stop();if(!s->error)s->error=cleanup;
         self->setProperty("RuntimeError",(unsigned)s->error,32);
-        IOLog("YukinoXNU: WiFi runtime stopped rc=%d; radio restored\n",s->error);
+        pearl_wifi_log("YukinoXNU: WiFi runtime stopped rc=%d; radio restored\n",s->error);
         OSCompareAndSwap(0,1,&self->workerDone);self->release();
     }
 public:

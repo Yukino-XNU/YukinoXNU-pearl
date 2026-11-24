@@ -20,6 +20,10 @@ static struct lk_fdt fdt;
 static struct lk_memory_map original_map;
 static struct pearl_wifi_memory original_memory;
 static unsigned checkpoint_calls,fail_checkpoint;
+const char *lk_previous_pstore_tail(unsigned *bytes){
+    static const char previous[]="WIFI t=123 us RX returned\n";
+    *bytes=sizeof(previous)-1;return previous;
+}
 int pearl_usb_log_checkpoint(void){return ++checkpoint_calls==fail_checkpoint?-1:0;}
 int pearl_usb_log_checkpoint_line(const char *line){assert(strstr(line,"WiFi W4"));return pearl_usb_log_checkpoint();}
 static struct {vm_offset_t address;vm_size_t size;} active_maps[2];
@@ -75,6 +79,12 @@ static void handoff(int mode)
     assert(!lk_adt_begin(&w,"yukino-memory"));
     assert(!lk_adt_property(&w,"usable-ranges",map.usable,map.usable_count*sizeof(map.usable[0])));
     assert(!lk_adt_end(&w)&&!lk_adt_end(&w)&&!lk_adt_finish(&w,&adt_bytes));
+    if(mode!=1){
+        const void *previous;unsigned bytes,expected;
+        const char *source=lk_previous_pstore_tail(&expected);
+        assert(!lk_adt_lookup(adt,adt_bytes,"/yukino-wifi-memory","previous-pstore-tail",&previous,&bytes));
+        assert(bytes==expected&&!memcmp(previous,source,bytes));
+    }
     if(mode>=2){
         const void *value;unsigned n;
         const char *path=mode==3?"/yukino-memory":"/yukino-wifi-memory";
@@ -90,6 +100,47 @@ static void handoff(int mode)
 }
 static unsigned char *load(const char *path,unsigned *size)
 {FILE *f=fopen(path,"rb");assert(f&&!fseek(f,0,SEEK_END));long n=ftell(f);assert(n>0);rewind(f);unsigned char *p=malloc(n);assert(p&&fread(p,1,n,f)==(unsigned)n);fclose(f);*size=n;return p;}
+static unsigned char *irq_parent,*irq_cells,*irq_phandle,*irq_spec,*irq_reg;
+static unsigned irq_node;
+static int find_irq_properties(const struct lk_fdt_event *e,void *unused)
+{
+    (void)unused;
+    if(e->depth==1&&e->type==LK_FDT_NODE_BEGIN)
+        irq_node=!strcmp(e->name,"interrupt-controller")?1:!strcmp(e->name,"wifi@18000000")?2:0;
+    if(e->type!=LK_FDT_PROPERTY)return 0;
+    unsigned char *p=(unsigned char *)e->value;
+    if(!e->depth&&!strcmp(e->name,"interrupt-parent"))irq_parent=p;
+    if(e->depth==1&&irq_node==1){
+        if(!strcmp(e->name,"#interrupt-cells"))irq_cells=p;
+        if(!strcmp(e->name,"phandle"))irq_phandle=p;
+    }
+    if(e->depth==1&&irq_node==2){
+        if(!strcmp(e->name,"interrupts"))irq_spec=p;
+        if(!strcmp(e->name,"reg"))irq_reg=p;
+    }
+    return 0;
+}
+static void check_irq_handoff(void)
+{
+    lk_u32 ids[2];assert(!pearl_wifi_irq_read(&fdt,ids)&&ids[0]==554&&ids[1]==569);
+    assert(!lk_fdt_visit(&fdt,find_irq_properties,NULL));
+    assert(irq_parent&&irq_cells&&irq_phandle&&irq_spec&&irq_reg);
+    unsigned char *targets[]={irq_parent,irq_cells,irq_phandle,irq_spec,irq_spec+4,
+        irq_spec+8,irq_spec+12,irq_spec+20,irq_reg+4};
+    lk_u32 values[]={2,3,2,1,988,1,1,522,0x18010000};
+    for(unsigned i=0;i<sizeof(values)/sizeof(values[0]);++i){
+        unsigned char saved[4];memcpy(saved,targets[i],4);
+        for(unsigned j=0;j<4;++j)targets[i][j]=(unsigned char)(values[i]>>(24-8*j));
+        ids[0]=0xdead;ids[1]=0xbeef;
+        assert(pearl_wifi_irq_read(&fdt,ids)<0&&ids[0]==0xdead&&ids[1]==0xbeef);
+        memcpy(targets[i],saved,4);
+    }
+    handoff(0);const void *value;unsigned bytes;
+    assert(!lk_adt_lookup(adt,adt_bytes,"/yukino-wifi-memory","poll-gic-intids",&value,&bytes));
+    assert(bytes==sizeof(ids));memcpy(ids,value,bytes);assert(ids[0]==554&&ids[1]==569);
+    assert(lk_adt_lookup(adt,adt_bytes,"/wlan","interrupts",&value,&bytes));
+    assert(lk_adt_lookup(adt,adt_bytes,"/wlan","poll-gic-intids",&value,&bytes));
+}
 int main(int argc,char **argv)
 {
     assert(argc==3);unsigned fdt_bytes;unsigned char *tree=load(argv[1],&fdt_bytes),*raw=load(argv[2],&bundle_bytes);
@@ -99,6 +150,7 @@ int main(int argc,char **argv)
     struct lk_memory_range image={0x40080000,0x1800000};
     assert(!lk_device_memory_discover(&fdt,&image,1,&original_map));
     assert(!pearl_wifi_memory_owned(&original_map,&original_memory));
+    check_irq_handoff();
     emi=malloc(0x800000);assert(emi);
     for(int mode=0;mode<=8;++mode){
         handoff(mode<=6?mode:0);memset(emi,0xa5,0x800000);emi_maps=source_maps=gates=drop_gate=0;

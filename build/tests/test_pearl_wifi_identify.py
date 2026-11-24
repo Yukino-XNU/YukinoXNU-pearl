@@ -84,6 +84,7 @@ class IdentifyTests(unittest.TestCase):
         source = (ROOT/'devices/mediatek/xiaomi-pearl/xnu_wifi_power.c').read_text()
         source = '\n'.join(l for l in source.splitlines() if not l.startswith('#include'))
         source = source.replace('return *(volatile uint32_t *)(base+off);', 'return checked_read(base,off);')
+        source = source.replace('uint32_t value=*(volatile uint32_t *)(base+off);', 'uint32_t value=checked_read(base,off);')
         cases = ['success','ip_delayed','wrong_ip','ip_all_ones','bus_clock_missing','osc_missing',
                  'clocks_missing','debug_all_ones','bus_irq','irq_all_ones','map_debug','map_cfg',
                  'power_lost_before_ip','protect_changed_before_ip','primary_timeout','secondary_timeout',

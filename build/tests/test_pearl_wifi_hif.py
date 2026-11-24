@@ -16,6 +16,7 @@ class HifTests(unittest.TestCase):
         src=(ROOT/'devices/mediatek/xiaomi-pearl/xnu_wifi_power.c').read_text()
         src='\n'.join(l for l in src.splitlines() if not l.startswith('#include'))
         src=src.replace('return *(volatile uint32_t *)(base+off);','return checked_read(base,off);')
+        src=src.replace('uint32_t value=*(volatile uint32_t *)(base+off);','uint32_t value=checked_read(base,off);')
         h=harness(src).replace('*(int *)v=4;','*(int *)v=8;')
         h=h.replace('W3 result=1; CONN off/protected','W7 result=1; CONN off/protected').replace('W3 result=0; CONN off/protected','W7 result=0; CONN off/protected')
         h=h.replace('assert(ready(arg));return 1;',

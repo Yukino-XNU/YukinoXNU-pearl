@@ -41,6 +41,8 @@ int dlil_post_msg(struct ifnet *,u_int32_t,u_int32_t,struct net_event_data *,u_i
 int bpfopen(dev_t,int,int,struct proc *);
 extern const int nchrdev;
 int proto_plumb(protocol_family_t,ifnet_t);
+int yukino_wifi_stack_start(void *,uint64_t,unsigned);
+void yukino_wifi_stack_stop(void);
 }
 static_assert(sizeof(lk_wifi_ios_request)==40,"iOS16 ioctl size");
 static_assert(__builtin_offsetof(lk_wifi_ios_request,data)==32,"iOS16 user pointer");
@@ -247,7 +249,7 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
                 ++net.status.scans;net.status.results=0;net.status.scan_error=0;
             }
             IOLockUnlock(net.lock);
-            IOLog("YukinoXNU: Apple80211 scan request length=%u passive channels1..11 rc=%d\n",r.length,error);
+            IOLog("YukinoXNU: Apple80211 scan request length=%u channels1..11 rc=%d\n",r.length,error);
             return result(r.type,true,error);
         }
         if(r.type!=19)return result(r.type,true,EOPNOTSUPP);
@@ -334,6 +336,7 @@ extern "C" int yukino_wifi_network_start(void *provider,const struct lk_wifi_pro
     net.service->setProperty("IOInterfaceUnit",ifnet_unit(net.interface),32);
     net.service->setProperty("IOInterfaceType",IFT_ETHER,32);
     net.service->setProperty("IOInterfaceSubType",IFNET_SUBFAMILY_WIFI,32);
+    net.service->setProperty("IOInterfaceState",1,32); /* Already registered with BSD. */
     /* Original iOS __isInfraInterface rejects a service without this role,
      * even when its class and BSD name match. */
     net.service->setProperty("IO80211InterfaceRole","Infrastructure");
@@ -345,31 +348,34 @@ extern "C" int yukino_wifi_network_start(void *provider,const struct lk_wifi_pro
     /* configd reads the controller dictionary, not the child's MAC. */
     if(!controller_mac((IOService *)provider,net.mac)){yukino_wifi_network_stop();return failed(ENOMEM);}
     IOLockLock(net.lock);net.alive=true;net.status.stage=4;IOLockUnlock(net.lock);
+    if(yukino_wifi_stack_start(provider,net.service->getRegistryEntryID(),ifnet_unit(net.interface))){
+        yukino_wifi_network_stop();return failed(ENOMEM);
+    }
     net.service->registerService();
     IOLog("YukinoXNU: iOS IO80211Interface %s attached; BSD/BPF ready, link down (station pending)\n",net.name);
     return 0;
 }
 extern "C" int yukino_wifi_network_scan_request(void)
 {
-    if(!net.lock)return 0;
-    IOLockLock(net.lock);int pending=net.alive && net.scan_pending;
+    if(!net.lock || !IOLockTryLock(net.lock))return 0;
+    int pending=net.alive && net.scan_pending;
     if(pending)net.scan_pending=false;IOLockUnlock(net.lock);return pending;
 }
 extern "C" int yukino_wifi_network_join_request(struct lk_wifi_join *j,struct lk_wifi_bss *b)
 {
-    if(!net.lock || !j || !b)return 0;
-    IOLockLock(net.lock);int pending=net.alive && net.join_pending;
+    if(!net.lock || !j || !b || !IOLockTryLock(net.lock))return 0;
+    int pending=net.alive && net.join_pending;
     if(pending){*j=net.join;*b=net.join_ap;net.join_pending=false;lk_wifi_secret_clear(&net.join,sizeof(net.join));}
     IOLockUnlock(net.lock);return pending;
 }
 extern "C" int yukino_wifi_network_disconnect_request(void)
 {
-    if(!net.lock)return 0;IOLockLock(net.lock);int pending=net.disconnect_pending;
+    if(!net.lock || !IOLockTryLock(net.lock))return 0;int pending=net.disconnect_pending;
     net.disconnect_pending=false;IOLockUnlock(net.lock);return pending;
 }
 extern "C" int yukino_wifi_network_transmit(void *p,unsigned capacity,unsigned *bytes)
 {
-    if(!net.lock || !p || !bytes)return 0;IOLockLock(net.lock);int ready=net.alive && net.tx_count;
+    if(!net.lock || !p || !bytes || !IOLockTryLock(net.lock))return 0;int ready=net.alive && net.tx_count;
     if(ready){auto &slot=net.tx[net.tx_head];if(slot.size>capacity)ready=0;
         else {*bytes=slot.size;memcpy(p,slot.data,slot.size);net.tx_head=(net.tx_head+1)%64;--net.tx_count;}}
     IOLockUnlock(net.lock);return ready;
@@ -678,8 +684,10 @@ extern "C" int yukino_wifi_network_selftest(void *provider)
 }
 extern "C" int yukino_wifi_network_request(unsigned *enabled)
 {
-    if(!net.lock || !enabled)return 0;
-    IOLockLock(net.lock);int request=net.alive && net.pending;
+    /* The MCU poll owner must keep draining events while a user ioctl owns
+     * the short queue lock. A contended request remains queued for next tick. */
+    if(!net.lock || !enabled || !IOLockTryLock(net.lock))return 0;
+    int request=net.alive && net.pending;
     if(request){*enabled=net.requested;net.pending=false;net.inflight=true;}
     IOLockUnlock(net.lock);return request;
 }
@@ -699,6 +707,7 @@ extern "C" void yukino_wifi_network_stop(void)
     IOLockLock(net.lock);net.alive=false;net.pending=false;net.scan_pending=net.scan_busy=false;net.error=ENXIO;
     net.join_pending=false;net.tx_count=0;lk_wifi_secret_clear(&net.join,sizeof(net.join));
     IOLockWakeup(net.lock,&net.completed,false);IOLockUnlock(net.lock);
+    yukino_wifi_stack_stop();
     if(net.service){net.service->setProperty("IO80211ControlReady",false);
         net.service->terminate();net.service->release();net.service=NULL;}
     if(net.interface){ifnet_detach(net.interface);net.interface=NULL;}

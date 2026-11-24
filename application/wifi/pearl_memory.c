@@ -97,6 +97,82 @@ int pearl_wifi_memory_read(const struct lk_fdt *tree,struct pearl_wifi_memory *o
     if(pearl_wifi_memory_valid(&s.result))return -1;
     *out=s.result;return 0;
 }
+
+struct irq_node {
+    const unsigned char *compat,*reg,*irqs;
+    unsigned compat_bytes,reg_bytes,irq_bytes,seen,enabled;
+    lk_u32 parent,phandle,cells;
+};
+struct irq_state {
+    struct irq_node node;
+    lk_u32 root_parent,gic_phandle,gic_cells,wifi_parent,intids[2];
+    unsigned root_seen,gic,wifi;
+};
+static int has_compatible(const unsigned char *p,unsigned bytes,const char *wanted)
+{
+    int found=0;
+    for(unsigned at=0;at<bytes;){
+        unsigned end=at;while(end<bytes&&p[end])++end;
+        if(end==bytes)return -1;
+        if(equal((const char *)p+at,wanted))found=1;
+        at=end+1;
+    }
+    return found;
+}
+static int irq_visit(const struct lk_fdt_event *e,void *context)
+{
+    struct irq_state *s=context;struct irq_node *n=&s->node;
+    if(e->depth>1)return 0;
+    if(!e->depth){
+        if(e->type==LK_FDT_PROPERTY&&equal(e->name,"interrupt-parent")){
+            if(s->root_seen++||e->size!=4||!(s->root_parent=be32(e->value)))return -1;
+        }
+        return 0;
+    }
+    if(e->type==LK_FDT_NODE_BEGIN){memset(n,0,sizeof(*n));n->enabled=1;}
+    else if(e->type==LK_FDT_PROPERTY){
+        unsigned bit=0;
+        if(equal(e->name,"compatible")){bit=1;n->compat=e->value;n->compat_bytes=e->size;}
+        else if(equal(e->name,"reg")){bit=2;n->reg=e->value;n->reg_bytes=e->size;}
+        else if(equal(e->name,"interrupts")){bit=4;n->irqs=e->value;n->irq_bytes=e->size;}
+        else if(equal(e->name,"status")){bit=8;n->enabled=text(e,"okay")||text(e,"ok");}
+        else if(equal(e->name,"interrupt-parent")){bit=16;if(e->size!=4)return -1;n->parent=be32(e->value);if(!n->parent)return -1;}
+        else if(equal(e->name,"phandle")){bit=32;if(e->size!=4)return -1;n->phandle=be32(e->value);}
+        else if(equal(e->name,"#interrupt-cells")){bit=64;if(e->size!=4)return -1;n->cells=be32(e->value);}
+        else if(equal(e->name,"interrupt-controller")){bit=128;if(e->size)return -1;}
+        if(bit){if(n->seen&bit)return -1;n->seen|=bit;}
+    }else if(e->type==LK_FDT_NODE_END&&n->enabled&&n->compat){
+        int gic=has_compatible(n->compat,n->compat_bytes,"arm,gic-v3");
+        int wifi=has_compatible(n->compat,n->compat_bytes,"mediatek,wifi");
+        if(gic<0||wifi<0)return -1;
+        if(gic){
+            if(s->gic++||!(n->seen&128)||!n->phandle||n->cells!=4)return -1;
+            s->gic_phandle=n->phandle;s->gic_cells=n->cells;
+        }
+        if(wifi){
+            if(s->wifi++||n->reg_bytes!=16||be64(n->reg)!=0x18000000ULL||
+               n->irq_bytes!=32)return -1;
+            s->wifi_parent=n->parent;
+            for(unsigned i=0;i<2;++i){
+                const unsigned char *p=n->irqs+16*i;lk_u32 spi=be32(p+4);
+                /* GICv3 four-cell SPI: type0, SPI number, level-high4,
+                 * no PPI affinity. Never mask timers, SGIs or unrelated SPIs. */
+                if(be32(p)||spi>=988||be32(p+8)!=4||be32(p+12))return -1;
+                s->intids[i]=spi+32;
+            }
+            if(s->intids[0]==s->intids[1])return -1;
+        }
+    }
+    return 0;
+}
+int pearl_wifi_irq_read(const struct lk_fdt *tree,lk_u32 intids[2])
+{
+    if(!tree||!intids)return -1;
+    struct irq_state s={0};
+    if(lk_fdt_visit(tree,irq_visit,&s)||s.gic!=1||s.wifi!=1||s.gic_cells!=4||
+       (s.wifi_parent?s.wifi_parent:s.root_parent)!=s.gic_phandle)return -1;
+    memcpy(intids,s.intids,sizeof(s.intids));return 0;
+}
 int pearl_wifi_memory_valid(const struct pearl_wifi_memory *r)
 {
     if(!r)return -1;

@@ -43,6 +43,7 @@ class StageTests(unittest.TestCase):
         source=(ROOT/'devices/mediatek/xiaomi-pearl/xnu_wifi_power.c').read_text()
         source='\n'.join(l for l in source.splitlines() if not l.startswith('#include'))
         source=source.replace('return *(volatile uint32_t *)(base+off);','return checked_read(base,off);')
+        source=source.replace('uint32_t value=*(volatile uint32_t *)(base+off);','uint32_t value=checked_read(base,off);')
         h=harness(source).replace('*(int *)v=4;','*(int *)v=5;')
         h=h.replace('W3 result=1; CONN off/protected','W4 result=1; CONN off/protected')
         h=h.replace('W3 result=0; CONN off/protected','W4 result=0; CONN off/protected')

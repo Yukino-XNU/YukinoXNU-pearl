@@ -827,6 +827,7 @@ struct live_context {
     struct pearl_wfdma_io io;
     struct pearl_wfdma_report report;
     lk_u32 rx_cidx[2];
+    unsigned tx_next,tx_pending;
     unsigned started;
 };
 static struct live_context live;
@@ -943,6 +944,7 @@ int pearl_wfdma_live_start(const struct pearl_wfdma_io *io,lk_u64 dma_base,
     }
     if(!error){
         wait_ms(&live.c,20);
+        live.tx_next=1; /* Firmware START consumed descriptor zero. */
         live.started=1;
         *report=live.report;
         return 1;
@@ -955,12 +957,44 @@ struct pearl_wfdma_live *pearl_wfdma_live_get(void)
 {
     return live.started?(struct pearl_wfdma_live *)&live:0;
 }
+static int live_driver_own(struct context *c,int refresh)
+{
+    lk_u32 control;
+    if(rd(c,0x18060010U,&control))return -1;
+    if(refresh||(control&4)){
+        if(wr(c,0x18060010U,2))return -1;
+        for(unsigned i=0;i<101;++i){
+            if(rd(c,0x18060010U,&control))return -1;
+            if(!(control&4))break;
+            wait_ms(c,1);
+        }
+        if(control&4){failed(c,0x18060010U);return -1;}
+    }
+    return 0;
+}
+static int live_tx_retire(struct context *c)
+{
+    lk_u32 descriptor,offset=LIVE_TX_DESC_OFF+live.tx_next*16U+4U;
+    if(dread(c,offset,&descriptor))return -1;
+    if(!(descriptor&DESC_DMADONE))return 0;
+    live.tx_pending=0;
+    live.tx_next=(live.tx_next+1U)%PEARL_WFDMA_TX_RING_SIZE;
+    ++c->report->cmd_sent;
+    return 1;
+}
 int pearl_wfdma_live_send(struct pearl_wfdma_live *owner,const void *packet,
-                          unsigned bytes,unsigned slot)
+                          unsigned bytes,unsigned *submitted_slot)
 {
     (void)owner;
-    if(!live.started||!packet||!bytes||bytes>LIVE_BUF_SIZE||slot>=LIVE_TX_SLOTS)return -1;
+    if(submitted_slot)*submitted_slot=live.tx_next;
+    if(!live.started||!packet||!bytes||bytes>LIVE_BUF_SIZE)return -1;
     struct context *c=&live.c;
+    if(live_driver_own(c,0))return -1;
+    /* The 512 descriptor positions share 16 packet buffers. Commands are
+     * serialized through DMADONE before a packet buffer is reused. */
+    if(live.tx_pending&&live_tx_retire(c)<=0)return -1;
+    unsigned slot=live.tx_next;
+    if(submitted_slot)*submitted_slot=slot;
     lk_u32 packet_off=LIVE_TX_BUF_OFF+(slot%LIVE_TX_SLOTS)*LIVE_BUF_SIZE;
     lk_u32 desc_off=LIVE_TX_DESC_OFF+slot*16U;
     if((lk_u64)packet_off+bytes>c->dma_size)return -1;
@@ -972,11 +1006,11 @@ int pearl_wfdma_live_send(struct pearl_wfdma_live *owner,const void *packet,
     if(dwrite(c,desc_off+0,(lk_u32)(c->dma_base+packet_off))||
        dwrite(c,desc_off+4,(bytes<<DESC_SDLEN0_SHIFT)|TXD_LASTSEC0)||
        dwrite(c,desc_off+8,0)||dwrite(c,desc_off+12,0))return -1;
+    live.tx_pending=1; /* A failed doorbell write may have reached the device. */
     if(wr(c,TX_RING(TX_CMD_RING)+8,(slot+1U)%PEARL_WFDMA_TX_RING_SIZE))return -1;
     for(unsigned i=0;i<2000;++i){
-        lk_u32 desc;
-        if(dread(c,desc_off+4,&desc))return -1;
-        if(desc&DESC_DMADONE){++live.report.cmd_sent;return 0;}
+        int retired=live_tx_retire(c);
+        if(retired)return retired>0?0:-1;
         wait_ms(c,1);
     }
     failed(c,TX_RING(TX_CMD_RING)+12);
@@ -989,8 +1023,9 @@ static int live_poll_ring(struct context *c,unsigned ring,void *out,
     unsigned buf_off=ring ? LIVE_RX2_BUF_OFF:LIVE_RX0_BUF_OFF;
     unsigned count=ring ? LIVE_RX2_COUNT:LIVE_RX0_COUNT;
     lk_u32 *saved_cidx=&live.rx_cidx[ring ? 1:0];
-    lk_u32 didx;
-    if(rd(c,RX_RING(ring ? RX_EVT_RING:0)+12,&didx))return -1;
+    lk_u32 didx,producer=RX_RING(ring ? RX_EVT_RING:0)+12;
+    if(rd(c,producer,&didx))return -1;
+    if(didx>=count){failed(c,producer);return -1;}
     lk_u32 pending=(didx+count-1U-*saved_cidx)%count;
     if(!pending)return 0;
     lk_u32 cidx=(*saved_cidx+1U)%count;
@@ -1017,10 +1052,10 @@ static int live_poll_ring(struct context *c,unsigned ring,void *out,
     if(dwrite(c,desc+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
        dwrite(c,desc+8,0)||dwrite(c,desc+12,0))return -1;
     *saved_cidx=cidx;
-    if(!(cidx&(LIVE_RX_GROUP-1U))){
-        c->report->rx_cidx=cidx;
-        if(wr(c,RX_RING(ring ? RX_EVT_RING:0)+8,cidx))return -1;
-    }
+    /* Recycle every consumed descriptor. A short event batch must not leave
+     * its final buffers withheld indefinitely while firmware waits for space. */
+    c->report->rx_cidx=cidx;
+    if(wr(c,RX_RING(ring ? RX_EVT_RING:0)+8,cidx))return -1;
     *bytes=length;
     return 1;
 }
@@ -1030,11 +1065,21 @@ int pearl_wfdma_live_poll(struct pearl_wfdma_live *owner,void *out,
     (void)owner;
     if(!live.started||!out||!bytes||!ring||capacity<64)return -1;
     *bytes=0;
+    /* Refresh the HIF wake/driver-own handshake before reading RX registers,
+     * including when the last cached ownership state was already driver-own. */
+    if(live_driver_own(&live.c,1))return -1;
     int e=live_poll_ring(&live.c,0,out,capacity,bytes);
     if(e){*ring=0;return e;}
     e=live_poll_ring(&live.c,2,out,capacity,bytes);
     if(e){*ring=2;return e;}
     return 0;
+}
+void pearl_wfdma_live_trace_begin(struct pearl_wfdma_live *owner)
+{
+    (void)owner;
+    /* Arming diagnostics must not call ready() before the traced poll. */
+    if(live.started&&live.io.checkpoint)
+        (void)live.io.checkpoint(live.io.context,"runtime-rx-trace");
 }
 int pearl_wfdma_live_sync(struct pearl_wfdma_live *owner,lk_u32 *value)
 {
@@ -1043,6 +1088,17 @@ int pearl_wfdma_live_sync(struct pearl_wfdma_live *owner,lk_u32 *value)
     int e=rd(&live.c,WFDMA_READY_REG,value);
     live.c.report->ready_value=*value;
     return e;
+}
+int pearl_wfdma_live_status(struct pearl_wfdma_live *owner,struct pearl_wfdma_live_status *s)
+{
+    (void)owner;
+    if(!live.started||!s)return -1;
+    struct context *c=&live.c;
+    return rd(c,0x18060010U,&s->ownership)||rd(c,WFDMA_READY_REG,&s->sync)||
+        rd(c,WFDMA_GLO_CFG,&s->global)||
+        rd(c,TX_RING(TX_CMD_RING)+8,&s->tx_cidx)||rd(c,TX_RING(TX_CMD_RING)+12,&s->tx_didx)||
+        rd(c,RX_RING(0)+8,&s->rx0_cidx)||rd(c,RX_RING(0)+12,&s->rx0_didx)||
+        rd(c,RX_RING(2)+8,&s->rx2_cidx)||rd(c,RX_RING(2)+12,&s->rx2_didx)?-1:0;
 }
 void pearl_wfdma_live_stop(struct pearl_wfdma_live *owner)
 {
