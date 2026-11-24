@@ -17,6 +17,8 @@ __pycache__/
 !site/*.md
 !docs/**/*.md
 !docs/*.md
+!ios-userland-hfs/*.md
+!ios-userland-hfs/**/*.md
 
 # Site dependencies and local output.
 /site/node_modules/

@@ -1,0 +1,14 @@
+{
+  "apfs-fuse": {
+    "upstream": "https://github.com/sgan81/apfs-fuse.git",
+    "commit": "66b86bd525e8cb90f9012543be89b1f092b75cf3"
+  },
+  "lzfse": {
+    "upstream": "https://github.com/lzfse/lzfse.git",
+    "commit": "e634ca58b4821d9f3d560cdc6df5dec02ffc93fd"
+  },
+  "libdmg-hfsplus": {
+    "upstream": "https://github.com/planetbeing/libdmg-hfsplus.git",
+    "commit": "7ac55ec64c96f7800d9818ce64c79670e7f02b67"
+  }
+}
