@@ -50,6 +50,7 @@ public:
 };
 static OSObject trueObject;
 static OSObject *kOSBooleanTrue = &trueObject;
+static void (*testPropertyHook)();
 class IOService : public OSObject {
     OSDictionary *properties = OSDictionary::withCapacity(4);
 public:
@@ -60,7 +61,10 @@ public:
     bool attach(IOService *) { retain(); return true; }
     void detach(IOService *) { release(); }
     void registerService() {}
-    bool setProperty(const char *k, OSObject *v) { return properties->setObject(k, v); }
+    bool setProperty(const char *k, OSObject *v) {
+        if(testPropertyHook){auto fn=testPropertyHook;testPropertyHook=nullptr;fn();}
+        return properties->setObject(k, v);
+    }
     OSObject *getProperty(const char *k) { return properties->getObject(k); }
 };
 using IOLock = std::mutex;

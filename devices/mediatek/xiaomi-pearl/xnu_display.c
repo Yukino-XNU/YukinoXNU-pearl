@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* First-graphics-frame MT6895 display observation. No ownership change,
- * interrupt ACK, clock/power write, DMA mapping or panel command is issued. */
+/* MT6895 inherited display: passive first-frame probe plus opt-in CPU MMIO
+ * scanout transactions. The probe remains read-only; scanout owns only EOF
+ * and OVL underflow ACKs, without a GCE/clock/power/panel takeover. */
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
@@ -80,16 +81,384 @@ int pearl_display_scanout_blank(void)
         sample.dsi_mode!=1 || sample.rdma_line_valid_mask!=3 ||
         (sample.ovl_roi_valid_mask&0xaU)!=0xaU) return -1;
 
-    lk_u32 vfp, vact;
-    if (read32(&scanout_mappings,0x14017000,0x28,&vfp) ||
+    lk_u32 con, mode, vsa, vbp, vfp, vact, hfp;
+    if (read32(&scanout_mappings,0x14017000,0x10,&con) ||
+        read32(&scanout_mappings,0x14017000,0x14,&mode) ||
+        read32(&scanout_mappings,0x14017000,0x20,&vsa) ||
+        read32(&scanout_mappings,0x14017000,0x24,&vbp) ||
+        read32(&scanout_mappings,0x14017000,0x28,&vfp) ||
         read32(&scanout_mappings,0x14017000,0x2c,&vact) ||
-        vfp!=1330 || vact!=height) return -1;
+        read32(&scanout_mappings,0x14017000,0x58,&hfp) ||
+        !pearl_scanout_period_us(con,mode,vsa,vbp,vfp,vact,hfp)) return -1;
 
     lk_u32 left=(sample.ovl_roi[1]>>16)&0x1fffU;
     lk_u32 right=(sample.ovl_roi[3]>>16)&0x1fffU;
     lk_u32 out0=sample.rdma_out_line[0],out1=sample.rdma_out_line[1];
     if (left>height || right>height || out0>height || out1>height) return -1;
     return left==height && right==height && out0==height && out1==height;
+}
+
+/* The panel is driven by two OVL blocks on the DSI0 pipe (dual pipe).
+ * MT6895 vendor layout (mediatek_v2/mtk_disp_ovl.c):
+ *   SRC_CON 0x2c, CON 0x30+0x20*l, SRC_SIZE 0x38, OFFSET 0x3c,
+ *   PITCH_MSB 0x40, PITCH 0x44, ADDR 0xf40, ADDR_MSB 0xf4c.
+ * The bootloader scans two separate half buffers: left at the inherited
+ * physical base and right at another base with its own pitch.  A flip points
+ * both pipes at one 1080-wide back buffer (left x=0, right x=540). */
+#define PEARL_OVL_BLOCKS 4U
+#define PEARL_OVL_LAYERS 4U
+#define PEARL_OVL_MAX_LAYERS PEARL_SCANOUT_PLANES
+#define PEARL_OVL_SRC_CON 0x2cU
+#define PEARL_OVL_ADDR 0xf40U
+#define PEARL_OVL_ADDR_MSB 0xf4cU
+#define PEARL_OVL_INTSTA 0x8U
+#define PEARL_OVL_UNDERFLOW ((1U << 2) | (0xfU << 9))
+#define PEARL_OVL_PANEL_WIDTH 1080U
+#define PEARL_OVL_PANEL_HEIGHT 2460U
+#define PEARL_OVL_BACK_PITCH 4352U
+static const lk_u64 scanout_ovl_base[PEARL_OVL_BLOCKS] = {
+    0x14002000ULL, 0x14004000ULL, 0x14402000ULL, 0x14404000ULL
+};
+/* pearl_display_timing contains four OVLs, not the 19-block D0 snapshot. */
+static const unsigned scanout_ovl_timing[PEARL_OVL_BLOCKS] = { 0U, 1U, 2U, 3U };
+static struct pearl_scanout_transaction scanout_flip;
+
+static int write32_scanout(lk_u64 base, lk_u32 offset, lk_u32 value)
+{
+    lk_u32 ignored;
+    if (read32(&scanout_mappings, base, offset, &ignored)) return -1;
+    for (unsigned i = 0; i < scanout_mappings.count; ++i) {
+        if (scanout_mappings.pages[i].physical != base) continue;
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        *(volatile lk_u32 *)(scanout_mappings.pages[i].virtual_address + offset) = value;
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        return 0;
+    }
+    return -1;
+}
+
+static int read_layer(lk_u64 base, unsigned layer, lk_u32 *src_con,
+    lk_u32 *src_size, lk_u32 *offset, lk_u32 *pitch, lk_u64 *source)
+{
+    lk_u32 size = 0, off = 0, pitch_lo = 0, pitch_msb = 0;
+    lk_u32 addr = 0, addr_msb = 0;
+    if (!src_con || !src_size || !offset || !pitch || !source) return -1;
+    if (read32(&scanout_mappings, base, PEARL_OVL_SRC_CON, src_con) ||
+        read32(&scanout_mappings, base, 0x38U + 0x20U * layer, &size) ||
+        read32(&scanout_mappings, base, 0x3cU + 0x20U * layer, &off) ||
+        read32(&scanout_mappings, base, 0x40U + 0x20U * layer, &pitch_msb) ||
+        read32(&scanout_mappings, base, 0x44U + 0x20U * layer, &pitch_lo) ||
+        read32(&scanout_mappings, base, PEARL_OVL_ADDR + 0x20U * layer, &addr) ||
+        read32(&scanout_mappings, base, PEARL_OVL_ADDR_MSB + 0x20U * layer, &addr_msb))
+        return -1;
+    *src_size = size;
+    *offset = off;
+    *pitch = ((pitch_msb & 0xfU) << 16) | (pitch_lo & 0xffffU);
+    /* OFFSET is the destination x/y (vendor mtk_ovl_layer_config), not a
+     * byte offset into the source buffer. */
+    *source = ((lk_u64)(addr_msb & 0xfU) << 32) | addr;
+    return 0;
+}
+
+/* One-time hardware preparation: the bootloader enables an opaque OVL0
+ * layer over OVL0_2L, so both pipes show the same source half.  The query is
+ * read-only; this separate, verified write disables only that duplicate. */
+int pearl_display_prepare(lk_u64 physical)
+{
+    static const lk_u64 top_blocks[2] = { 0x14002000ULL, 0x14402000ULL };
+    struct pearl_display_timing timing;
+    if (pearl_display_timing_capture(read32, &scanout_mappings, &timing) ||
+        !timing.prerequisites_valid || !timing.stable) return 0;
+    unsigned bottom_ok = 0;
+    static const struct { lk_u64 base; unsigned layer; } bottoms[2] = {
+        { 0x14004000ULL, 0U }, { 0x14404000ULL, 0U }
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        lk_u32 src_con = 0, size = 0, off = 0, pitch = 0;
+        lk_u64 source = 0;
+        if (read_layer(bottoms[i].base, bottoms[i].layer, &src_con, &size, &off, &pitch, &source)) continue;
+        if (!(src_con & 1U) || (size & 0x1fffU) != PEARL_OVL_PANEL_WIDTH / 2U ||
+            ((size >> 16) & 0x1fffU) != PEARL_OVL_PANEL_HEIGHT ||
+            (source != physical && source != physical + PEARL_OVL_PANEL_WIDTH * 2U)) continue;
+        ++bottom_ok;
+    }
+    if (bottom_ok != 2) {
+        printf("YukinoXNU: DISP PREP bottom layout unresolved (%u/2); hardware untouched\n", bottom_ok);
+        return 0;
+    }
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        lk_u32 src_con = 0, rdma = 0;
+        if (read32(&scanout_mappings, top_blocks[i], PEARL_OVL_SRC_CON, &src_con)) continue;
+        if (!(src_con & 2U)) { ++changed; continue; }
+        if (read32(&scanout_mappings, top_blocks[i], 0xe0, &rdma)) continue;
+        if (write32_scanout(top_blocks[i], PEARL_OVL_SRC_CON, src_con & ~2U) ||
+            write32_scanout(top_blocks[i], 0xe0, rdma & ~1U)) continue;
+        printf("YukinoXNU: DISP PREP disabled duplicate block=%u src-con=%08x->%08x rdma=%08x->%08x\n",
+            i, src_con, src_con & ~2U, rdma, rdma & ~1U);
+        ++changed;
+    }
+    /* The disabled duplicate OVLs can retain boot-time underflow bits. Clear
+     * them once so the first page-flip health sample is not a stale error. */
+    for (unsigned b = 0; b < PEARL_OVL_BLOCKS; ++b) {
+        lk_u32 status = 0;
+        if (read32(&scanout_mappings, scanout_ovl_base[b], PEARL_OVL_INTSTA, &status)) continue;
+        lk_u32 owned = status & PEARL_OVL_UNDERFLOW;
+        if (!owned) continue;
+        (void)write32_scanout(scanout_ovl_base[b], PEARL_OVL_INTSTA, ~owned);
+        printf("YukinoXNU: DISP PREP W0C block=%u underflow=%08x\n", b, owned);
+    }
+    return changed == 2U;
+}
+
+static void dump_rdma(const char *tag, lk_u64 base)
+{
+    lk_u32 global = 0, size0 = 0, size1 = 0, start = 0, msb = 0, pitch = 0, memcon = 0;
+    if (read32(&scanout_mappings, base, 0x10, &global) ||
+        read32(&scanout_mappings, base, 0x14, &size0) ||
+        read32(&scanout_mappings, base, 0x18, &size1) ||
+        read32(&scanout_mappings, base, 0xf00, &start) ||
+        read32(&scanout_mappings, base, 0xf10, &msb) ||
+        read32(&scanout_mappings, base, 0x2c, &pitch) ||
+        read32(&scanout_mappings, base, 0x24, &memcon)) return;
+    printf("YukinoXNU: DISP RDMA %s base=%llx global=%08x size=%ux%u start=%08x/%x pitch=%u memcon=%08x\n",
+        tag, (unsigned long long)base, global, size0 & 0x1fffU, size1 & 0xfffffU,
+        start, msb & 0xfU, pitch, memcon);
+}
+
+/* Read-only GCE/M4U probe. The inherited display may run with the display
+ * IOMMU bypassed (physical OVL addresses) or through IOVA; a page flip must
+ * not guess. Threads are reported before any packet is built. */
+static void probe_gce(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    for (unsigned gce = 0; gce < 2; ++gce) {
+        const lk_u64 base = gce ? 0x1e990000ULL : 0x1e980000ULL;
+        for (unsigned t = 0; t < 8; ++t) {
+            const lk_u32 off = 0x100U + 0x80U * t;
+            lk_u32 en = 0, st = 0, curr = 0, end = 0, irq = 0, irqen = 0, wait = 0, sec = 0;
+            if (read32(&scanout_mappings, base, off + 0x04, &en) ||
+                read32(&scanout_mappings, base, off + 0x0c, &st) ||
+                read32(&scanout_mappings, base, off + 0x20, &curr) ||
+                read32(&scanout_mappings, base, off + 0x24, &end) ||
+                read32(&scanout_mappings, base, off + 0x10, &irq) ||
+                read32(&scanout_mappings, base, off + 0x14, &irqen) ||
+                read32(&scanout_mappings, base, off + 0x30, &wait) ||
+                read32(&scanout_mappings, base, off + 0x18, &sec)) continue;
+            printf("YukinoXNU: GCE PROBE gce%u t%u en=%08x st=%08x curr=%08x end=%08x irq=%08x/%08x wait=%08x sec=%08x\n",
+                gce, t, en, st, curr, end, irq, irqen, wait, sec);
+        }
+    }
+    lk_u32 ctrl = 0, pt = 0, fault = 0, va = 0;
+    if (!read32(&scanout_mappings, 0x1e802000ULL, 0x210, &ctrl) &&
+        !read32(&scanout_mappings, 0x1e802000ULL, 0x000, &pt) &&
+        !read32(&scanout_mappings, 0x1e802000ULL, 0x224, &fault) &&
+        !read32(&scanout_mappings, 0x1e802000ULL, 0x228, &va))
+        printf("YukinoXNU: M4U PROBE base=1e802000 ctrl=%08x pt=%08x fault=%08x va=%08x\n",
+            ctrl, pt, fault, va);
+}
+
+int pearl_display_scanout_query(lk_u64 physical, struct pearl_display_scanout *info)
+{
+    struct pearl_display_timing timing;
+    const struct pearl_display_scanout empty = {0};
+    struct pearl_display_scanout found = {0};
+    struct pearl_scanout_transaction candidate = {0};
+    static int dumped;
+    unsigned full = 0, left = 0, right = 0, wide = 0;
+    if (!info) return -1;
+    *info = empty;
+    if (scanout_flip.report.phase != PEARL_SCANOUT_IDLE) return -1;
+    probe_gce();
+    if (pearl_display_timing_capture(read32, &scanout_mappings, &timing) ||
+        !timing.prerequisites_valid || !timing.stable) {
+        if (!dumped) printf("YukinoXNU: DISP FLIP timing capture failed\n");
+        return -1;
+    }
+    if (!dumped) {
+        if (timing.rdma_state[0] == PEARL_DISP_COMPLETE) dump_rdma("0", 0x14006000ULL);
+        if (timing.rdma_state[1] == PEARL_DISP_COMPLETE) dump_rdma("2", 0x14406000ULL);
+    }
+    for (unsigned block = 0; block < PEARL_OVL_BLOCKS; ++block) {
+        const unsigned index = scanout_ovl_timing[block];
+        if (timing.ovl_state[index] != PEARL_DISP_COMPLETE) continue;
+        lk_u32 src_con = 0;
+        if (read32(&scanout_mappings, scanout_ovl_base[block], PEARL_OVL_SRC_CON, &src_con)) continue;
+        if (!dumped) printf("YukinoXNU: DISP FLIP block=%u base=%llx en=%08x src-con=%08x state=%u\n",
+            block, (unsigned long long)scanout_ovl_base[block],
+            timing.ovl_enable[index], src_con, timing.ovl_state[index]);
+        for (unsigned layer = 0; layer < PEARL_OVL_LAYERS; ++layer) {
+            lk_u32 layer_src_con = 0, src_size = 0, off = 0, pitch = 0;
+            lk_u64 source = 0;
+            if (!(src_con & (1U << layer))) continue;
+            if (read_layer(scanout_ovl_base[block], layer, &layer_src_con, &src_size, &off, &pitch, &source))
+                continue;
+            const unsigned width = src_size & 0x1fffU;
+            const unsigned height = (src_size >> 16) & 0x1fffU;
+            if (height != PEARL_OVL_PANEL_HEIGHT) continue;
+            ++full;
+            unsigned x = 0;
+            if (width == PEARL_OVL_PANEL_WIDTH && source == physical) { ++wide; }
+            else if (width == PEARL_OVL_PANEL_WIDTH / 2U) {
+                if (source == physical) x = 0;
+                else if (source == physical + PEARL_OVL_PANEL_WIDTH * 2U)
+                    x = PEARL_OVL_PANEL_WIDTH / 2U;
+                else {
+                    if (!dumped) printf("YukinoXNU: DISP QUERY block=%u layer=%u other source=%llx\n",
+                        block, layer, (unsigned long long)source);
+                    continue;
+                }
+                if (x) ++right; else ++left;
+            } else {
+                if (!dumped) printf("YukinoXNU: DISP FLIP block=%u layer=%u unsupported width=%u height=%u\n",
+                    block, layer, width, height);
+                continue;
+            }
+            if (!dumped) printf("YukinoXNU: DISP FLIP block=%u layer=%u src-con=%08x size=%08x dst=%u,%u pitch=%u src=%llx x=%u\n",
+                block, layer, layer_src_con, src_size, off >> 16, off & 0xffffU,
+                pitch, (unsigned long long)source, x);
+            if (!candidate.count) {
+                found.ovl_base = scanout_ovl_base[block];
+                found.addr = (lk_u32)source;
+                found.offset = off;
+                found.pitch = pitch;
+            }
+            if (candidate.count == PEARL_OVL_MAX_LAYERS) return -1;
+            struct pearl_scanout_plane *d = &candidate.plane[candidate.count++];
+            d->base = scanout_ovl_base[block];
+            d->layer = layer;
+            d->source = d->orig_source = source;
+            d->offset = d->orig_offset = off;
+            d->pitch = d->orig_pitch = pitch;
+            d->x = x;
+            d->width = width;
+            d->height = height;
+            found.layers |= 1U << (block * 4U + layer);
+        }
+    }
+    dumped = 1;
+    if (!candidate.count || full != candidate.count) {
+        printf("YukinoXNU: DISP QUERY incomplete full=%u matched=%u\n", full, candidate.count);
+        return -1;
+    }
+    if (!((wide == 1U && candidate.count == 1U) ||
+          (wide == 0U && left == 1U && right == 1U && candidate.count == 2U))) {
+        printf("YukinoXNU: DISP FLIP pipe layout wide=%u left=%u right=%u count=%u\n",
+            wide, left, right, candidate.count);
+        return -1;
+    }
+    candidate.physical = physical;
+    candidate.original_physical = physical;
+    scanout_flip = candidate;
+    *info = found;
+    return 0;
+}
+
+static int scanout_write(void *context, lk_u64 base, lk_u32 offset, lk_u32 value)
+{
+    (void)context;
+    return write32_scanout(base, offset, value);
+}
+
+static lk_u64 scanout_now_ns(void *context)
+{
+    (void)context;
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+static int scanout_blank(void *context)
+{
+    (void)context;
+    return pearl_display_scanout_blank();
+}
+
+static const struct pearl_scanout_ops scanout_ops = {
+    read32, scanout_write, scanout_now_ns, scanout_blank, &scanout_mappings
+};
+
+static lk_u32 scanout_period_us(void)
+{
+    const lk_u64 base = PEARL_SCANOUT_DSI_BASE;
+    lk_u32 con, mode, vsa, vbp, vfp, vact, hfp;
+    if (read32(&scanout_mappings,base,0x10,&con) ||
+        read32(&scanout_mappings,base,0x14,&mode) ||
+        read32(&scanout_mappings,base,0x20,&vsa) ||
+        read32(&scanout_mappings,base,0x24,&vbp) ||
+        read32(&scanout_mappings,base,0x28,&vfp) ||
+        read32(&scanout_mappings,base,0x2c,&vact) ||
+        read32(&scanout_mappings,base,0x58,&hfp)) return 0;
+    lk_u32 period = pearl_scanout_period_us(con,mode,vsa,vbp,vfp,vact,hfp);
+    static unsigned reports;
+    if (reports++ < 4)
+        printf("YukinoXNU: DISP PERIOD con=%08x mode=%u vsa=%u vbp=%u vfp=%u vact=%u hfp=%u period-us=%u\n",
+            con,mode,vsa,vbp,vfp,vact,hfp,period);
+    return period;
+}
+
+static int scanout_report(int result, struct pearl_scanout_report *out)
+{
+    static lk_u64 logged_generation;
+    static lk_u32 logged_phase;
+    static unsigned failures;
+    const struct pearl_scanout_report *r = &scanout_flip.report;
+    if (out) *out = *r;
+    if (r->generation != logged_generation || r->phase != logged_phase) {
+        logged_generation = r->generation;
+        logged_phase = r->phase;
+        if (r->generation <= 4 ||
+            (r->error && failures++ < 8) ||
+            (r->phase == PEARL_SCANOUT_RETIRED && r->generation % 120 == 0))
+            printf("YukinoXNU: DISP CPU EOF gen=%llu phase=%u events=%llu submit=%llu observe=%llu ack=%08x/%08x period-us=%u error=%u result=%d\n",
+                (unsigned long long)r->generation, r->phase,
+                (unsigned long long)r->events, (unsigned long long)r->submitted_event,
+                (unsigned long long)r->observed_event, r->ack_before, r->ack_after,
+                r->period_us, r->error, result);
+    }
+    return result;
+}
+
+int pearl_display_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 pitch,
+    struct pearl_scanout_report *out)
+{
+    return scanout_report(pearl_scanout_begin(&scanout_flip, &scanout_ops,
+        from, to, pitch, scanout_period_us()), out);
+}
+
+int pearl_display_scanout_poll(struct pearl_scanout_report *out)
+{
+    return scanout_report(pearl_scanout_poll(&scanout_flip, &scanout_ops), out);
+}
+
+int pearl_display_scanout_restore(struct pearl_scanout_report *out)
+{
+    return scanout_report(pearl_scanout_restore(&scanout_flip, &scanout_ops), out);
+}
+
+int pearl_display_scanout_health(void)
+{
+    int bad = 0;
+    /* The one-time preparation discards inherited underflow status. Check
+     * only our active planes, once per genuinely observed presented frame. */
+    for (unsigned i = 0; i < scanout_flip.count; ++i) {
+        const struct pearl_scanout_plane *p = &scanout_flip.plane[i];
+        lk_u32 enabled, status;
+        if (read32(&scanout_mappings,p->base,PEARL_OVL_SRC_CON,&enabled) ||
+            !(enabled & (1U << p->layer)) ||
+            read32(&scanout_mappings,p->base,PEARL_OVL_INTSTA,&status)) return -1;
+        lk_u32 owned = status & PEARL_OVL_UNDERFLOW;
+        if (!owned) continue;
+        bad = 1;
+        if (write32_scanout(p->base,PEARL_OVL_INTSTA,~owned)) return -1;
+    }
+    return bad;
 }
 
 /* Stage A1: 60 -> 90 Hz is a pure VFP change on this panel.  Do not touch

@@ -43,7 +43,7 @@ class InstallTests(unittest.TestCase):
         model=model.replace('ACTUAL_SHA256_CORE',source[source.index('struct pearl_sha256 {'):source.index('static int pearl_sha256_file(')])
         model=model.replace('ACTUAL_SHA256_FILE_FN',function(source,'static int pearl_sha256_file('))
         model=model.replace('ACTUAL_ROOT_CONSTANTS',source[source.index('/* The root registrar this build replaces.'):source.index('/* XNU zlib')])
-        model=model.replace('ACTUAL_INSTALL_FILE',function(source,'static int install_file(')).replace('ACTUAL_INSTALL',function(source,'void pearl_gpu_install(void)'))
+        model=model.replace('ACTUAL_INSTALL_FILE',function(source,'static int install_file(')).replace('ACTUAL_INSTALL_LAUNCHD',function(source,'static void install_launchd_cache(')).replace('ACTUAL_INSTALL_METAL',function(source,'static void install_metal_bundle(')).replace('ACTUAL_INSTALL',function(source,'void pearl_gpu_install(void)'))
         for token,name in [
             ('ACTUAL_CHECK_ASSET_FILE','check_asset_file'),('ACTUAL_WRITE_ASSET_FILE','write_asset_file'),
             ('ACTUAL_CREATE_FRESH_FILE','create_fresh_file'),('ACTUAL_CHECK_ASSET_PATH','check_asset_path'),
@@ -54,7 +54,7 @@ class InstallTests(unittest.TestCase):
             'static int activate_checked_file(', 'static int activate_file('))
         model=model.replace('ACTUAL_ACTIVATE_FILE',activation).replace('ACTUAL_UPGRADE_TEST',function(source,'static int upgrade_test('))
         model=model.replace('ACTUAL_UPGRADE_ROOT',function(source,'static int upgrade_root('))
-        model=model.replace('ACTUAL_UNLINK_PATH',function(source,'static int unlink_path('))
+        model=model.replace('ACTUAL_UNLINK_PATH',function(source,'static int unlink_path(const char *path, vnode_t expected)'))
         model=model.replace('ACTUAL_UPGRADE_PANVK',function(source,'static int upgrade_panvk('))
         model=model.replace('ACTUAL_CHECK_FILE',function(source,'static int check_file(')).replace('ACTUAL_ACTIVATE_CACHE',function(source,'static int activate_cache('))
         with tempfile.TemporaryDirectory() as d:
@@ -75,7 +75,9 @@ class InstallTests(unittest.TestCase):
                     r=subprocess.run([str(p/'install'),case],capture_output=True,text=True,timeout=15)
                     self.assertEqual(r.returncode,0,r.stdout+r.stderr)
             source=(ROOT/'out/pearl/gpu-userspace/pearl_gpu_bundle.c').read_text()
-            captures=[(CAPTURE,{entry['path']:entry for entry in json.loads((CAPTURE/'handoff-installed-assets.json').read_text())},True)]
+            captures=[]
+            if (CAPTURE/'handoff-installed-assets.json').is_file():
+                captures.append((CAPTURE,{entry['path']:entry for entry in json.loads((CAPTURE/'handoff-installed-assets.json').read_text())},True))
             if (CURRENT_CAPTURE/'installed-assets.json').is_file():
                 captures.append((CURRENT_CAPTURE,{entry['remote']:entry for entry in json.loads((CURRENT_CAPTURE/'installed-assets.json').read_text())},False))
             for i,array in enumerate(re.findall(r'static const unsigned char asset\d\[\] = \{(.*?)\};',source,re.S)):

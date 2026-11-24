@@ -10,10 +10,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 #include "NativeBridgeMetalFrontend.h"
 #include "bridge/NativeMetalBridge.h"
 #include "phase.h"
+#include "options.h"
 
 static_assert(sizeof(((mali_log_in *)nullptr)->text)==PEARL_METAL_LOG_BYTES,"Metal log ABI changed");
 
@@ -33,6 +35,8 @@ static void metalLog(const char *format,...){
 }
 static void frontendLog(const char *line){metalLog("Pearl Metal: %s",line);}
 static void missing(const char *klass,const char *selector){metalLog("Pearl Metal: missing %s %s",klass,selector);}
+extern "C" void pearl_metal_install_coreimage_compat(void);
+extern "C" void pearl_metal_coreimage_log(const char *line){metalLog("PearlCoreImage: %s",line);}
 static const char *cacheDirectory(void){
  static NSString *path;
  if(!path){
@@ -79,18 +83,27 @@ static void *statusThread(void *){
  return NULL;
 }
 
-static bool wallpaperClient(const char *process)
+static void configureRuntimeOptions(bool compositor)
 {
- static const char *const names[] = {
-  "mediaserverd", "PaperBoard", "PosterBoard", "LegacyPoster", "CollectionsPoster",
-  "AegirPoster", "KaleidoscopePoster", "PhotosPosterProvider", "MercuryPosterExtension",
-  "GradientPosterExtension", "EmojiPosterExtension", "ExtragalacticPoster",
-  "HelloPosterExtension", "PridePosterExtension", "UnityPosterExtension",
- };
- for (const char *name : names) {
-  if (!strcmp(process, name)) return true;
+ char args[2048] = {};
+ size_t length = sizeof(args) - 1;
+ if (sysctlbyname("kern.bootargs", args, &length, NULL, 0) != 0)
+  args[0] = 0;
+ args[sizeof(args) - 1] = 0;
+ struct pearl_metal_options options = pearl_metal_options_resolve(args, compositor);
+ setenv("M2V_YCBCR_FILTER", options.device_filter ? "device" : "exact",
+     (int)options.filter_override);
+ if (compositor) {
+  char priority[8];
+  snprintf(priority, sizeof(priority), "%u", options.encode_priority);
+  setenv("NATIVE_METAL_ASYNC_FLUSH", options.async_flush ? "1" : "0",
+      (int)options.flush_override);
+  setenv("NATIVE_METAL_ENCODE_PRIORITY", priority, (int)options.priority_override);
  }
- return false;
+ metalLog("Pearl Metal options: ycbcr=%s aflush=%s epri=%s",
+     getenv("M2V_YCBCR_FILTER") ?: "exact",
+     getenv("NATIVE_METAL_ASYNC_FLUSH") ?: "0",
+     getenv("NATIVE_METAL_ENCODE_PRIORITY") ?: "default");
 }
 
 @implementation NativeMaliMetalDevice
@@ -99,7 +112,7 @@ static bool wallpaperClient(const char *process)
  const char *process=getprogname();
  if(!self||!port||!process)return nil;
  const bool compositor=!strcmp(process,"backboardd");
- if(!compositor&&!wallpaperClient(process))return nil;
+ if(!pearl_metal_client_allowed(process))return nil;
  static id device;static BOOL attempted;
  @synchronized([NativeMaliMetalDevice class]){
   if(attempted)return device;attempted=YES;
@@ -107,6 +120,8 @@ static bool wallpaperClient(const char *process)
   uint64_t registryID=0;if(IORegistryEntryGetRegistryEntryID(port,&registryID)!=KERN_SUCCESS)return nil;
   native_bridge_metal_set_console(frontendLog);
   native_bridge_metal_problem_hook=frontendLog;
+  configureRuntimeOptions(compositor);
+  pearl_metal_install_coreimage_compat();
   // Ask QuartzCore to use linear surfaces. No binary offsets or process writes.
   if(compositor)setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION","1",1);
   // Keep the runtime's scheduling after actual submission. Completion remains

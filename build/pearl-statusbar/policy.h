@@ -10,6 +10,10 @@
 #define PEARL_STATUSBAR_RASTER_HEIGHT 2436.0
 #define PEARL_STATUSBAR_VIEWPORT_WIDTH 1137.0
 #define PEARL_STATUSBAR_RIGHT_CROP 29.0
+/* The panel shows the 1125-pixel canvas at 1080 pixels, a 0.96 downscale.
+ * A clock backing store at 3 / 0.96 raster pixels per point lands on the
+ * panel's 3x grid after that scale. */
+#define PEARL_STATUSBAR_TIME_CONTENTS_SCALE 3.125
 #define PEARL_STATUSBAR_ANIMATION_KEY "org.pearl.statusbar.battery.offset.v1"
 
 enum pearl_statusbar_action {

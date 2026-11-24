@@ -1471,9 +1471,25 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
     PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush);
     printf("mali: post-job GPU cache clean before fence=%u\n", postFlush ? 1U : 0U);
   }
+  // mali-pre=1: Panthor's pre-job FLUSH_CACHE2 takes the latest flush ID and
+  // the hardware skips the flush while that ID has not advanced.  A texture
+  // the CPU or a copy just wrote can therefore stay hidden behind the GPU's
+  // L2/load-store caches until they evict: the Calculator's first animated
+  // digit, the Settings icons loaded with a page and the status-bar clock all
+  // showed old texels for a few seconds.  Passing 0 means "always flush".
+  static unsigned forcePreflush = 99;
+  static unsigned preflushLogged;
+  if (forcePreflush == 99) {
+    forcePreflush = 0;
+    PE_parse_boot_argn("mali-pre", &forcePreflush, sizeof forcePreflush);
+    printf("mali: pre-job GPU cache flush always=%u\n", forcePreflush ? 1U : 0U);
+  }
+  const uint32_t flushId = forcePreflush ? 0 : latestFlush;
+  if (preflushLogged++ < 8)
+    printf("mali: preflush latest=%u using=%u\n", latestFlush, flushId);
   uint64_t instrs[kJobSlots] = {};
   unsigned n = 0;
-  instrs[n++] = (2ull << 56) | (valReg << 48) | latestFlush;                       // MOV32 val, latest_flush
+  instrs[n++] = (2ull << 56) | (valReg << 48) | flushId;                           // MOV32 val, latest_flush
   instrs[n++] = (36ull << 56) | (valReg << 40) | 0x233;                            // FLUSH_CACHE2.clean_inv_all.no_wait.signal(0) val
   instrs[n++] = (1ull << 56) | (addrReg << 48) | csVa;                             // MOV48 addr, cs.start
   instrs[n++] = (2ull << 56) | (valReg << 48) | csSize;                            // MOV32 val, cs.size

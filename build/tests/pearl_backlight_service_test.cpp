@@ -35,6 +35,7 @@ static void finishFade() {
     unsigned guard = 0;
     while (testTimer->pending) { testTime += 16; testTimer->fire(); assert(++guard < 320); }
 }
+static void registryRequest(){assert(requestLevel(888)==kIOReturnSuccess);}
 int main() {
     IOService provider;
     /* No published service for a wrong/missing device, and no writes at probe. */
@@ -53,7 +54,10 @@ int main() {
     assert(requestLevel(2000) == kIOReturnSuccess); retarget = true;
     testTimer->fire(); assert(published() == 2000 && testTimer->pending);
     testTimer->fire(); assert(published() == 777 && !testTimer->pending);
-    pearl_backlight_power(0); finishFade(); assert(published() == 0);
+    assert(requestLevel(2000)==kIOReturnSuccess);testPropertyHook=registryRequest;
+    testTimer->fire();assert(published()==2000&&testTimer->pending);
+    testTimer->fire();assert(published()==888&&!testTimer->pending);
+    pearl_backlight_power(0);testTimer->fire();assert(published()==0&&!testTimer->pending);
     assert(requestLevel(1234) == kIOReturnSuccess); finishFade(); assert(published() == 0);
     pearl_backlight_power(1); finishFade(); assert(published() == 1234);
     /* CoreBrightness fades to zero before RequestPowerChange(0). */

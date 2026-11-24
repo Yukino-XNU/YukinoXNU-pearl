@@ -141,6 +141,47 @@ YukinoSurface::kernelAddress()
 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
 }
 
+/*
+ * The MT6895 Mali is not cache-coherent with the CPU (its coherency features
+ * read 0).  A small CoreAnimation text backing store created by an
+ * application is drawn by that application's CPU and then sampled by the
+ * render server's GPU.  A write-back user mapping leaves the fresh glyph
+ * pixels in the producer's D-cache; the GPU's pre-job L2 invalidate makes it
+ * read the stale memory underneath.  That is the status-bar clock that is
+ * clean in one surface and striped in the other.  A write-through mapping
+ * sends every CPU store to memory, so the GPU sees the text without a
+ * cross-process cache flush (another process cannot clean this one's dirty
+ * lines).
+ *
+ * Write-through is only used for small surfaces: mapping the full-screen
+ * buffers and large wallpaper/image stores through it made the whole UI
+ * visibly slower.  surface-wt=1 forces it everywhere, surface-wb=1 forces
+ * the old write-back mapping, and surface-wt-max=N sets the byte threshold
+ * (default 256 KiB).
+ */
+static uint32_t yukino_surface_wt_max;
+static int yukino_surface_cache_mode = -1;      /* 0 threshold, 1 all WT, 2 all WB */
+static unsigned yukino_surface_cache_logged;
+
+static IOOptionBits
+yukino_surface_user_cache(uint32_t bytes)
+{
+	if (yukino_surface_cache_mode < 0) {
+		int all_wt = 0, all_wb = 0;
+		uint32_t maximum = 256u << 10;
+		(void)PE_parse_boot_argn("surface-wt", &all_wt, sizeof(all_wt));
+		(void)PE_parse_boot_argn("surface-wb", &all_wb, sizeof(all_wb));
+		(void)PE_parse_boot_argn("surface-wt-max", &maximum, sizeof(maximum));
+		yukino_surface_wt_max = maximum ? maximum : (256u << 10);
+		yukino_surface_cache_mode = all_wb ? 2 : all_wt ? 1 : 0;
+	}
+	if (yukino_surface_cache_mode == 1)
+		return kIOMapWriteThruCache;
+	if (yukino_surface_cache_mode == 2)
+		return kIOMapDefaultCache;
+	return bytes && bytes <= yukino_surface_wt_max ? kIOMapWriteThruCache : kIOMapDefaultCache;
+}
+
 static uint32_t *
 yukino_surface_seed(YukinoSurface *s)
 {
@@ -278,7 +319,9 @@ static IOReturn yukino_surface_storage(YukinoSurface *s)
         return kIOReturnNoMemory;
     }
     bzero(mem->getBytesNoCopy(),s->allocSize);
-    s->memory=mem;s->mapCache=kIOMapDefaultCache;
+    s->memory=mem;s->mapCache=yukino_surface_user_cache(s->allocSize);
+    if(yukino_surface_cache_logged++<128)
+        IOLog("YUKINO SURF: cache bytes=%u mode=%x\n",s->allocSize,(unsigned)s->mapCache);
     return yukino_surface_publish(s) ? kIOReturnSuccess:kIOReturnNoResources;
 }
 

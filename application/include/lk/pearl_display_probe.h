@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 #include <lk/types.h>
+#include <lk/pearl_display_flip.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /* D0 is observation, not KMS ownership or a completed page flip. The DMA
  * addresses below remain in the display device's address space. */
@@ -42,4 +47,28 @@ struct pearl_display_timing {
 };
 int pearl_display_timing_capture(pearl_display_read32, void *,
     struct pearl_display_timing *);
+
+/* The query only observes OVL addresses and never changes layers/registers.
+ * Matching an address does not prove its display-IOMMU translation or latch.
+ * The opt-in FB uses a nonblocking CPU MMIO diagnostic transaction below;
+ * GCE submission/completion is a separate, still-unimplemented backend. */
+struct pearl_display_scanout {
+    lk_u64 ovl_base;
+    lk_u32 layers;
+    lk_u32 addr;
+    lk_u32 offset;
+    lk_u32 pitch;
+};
+int pearl_display_prepare(lk_u64 physical);
+int pearl_display_scanout_query(lk_u64 physical, struct pearl_display_scanout *);
+int pearl_display_scanout_blank(void);
+int pearl_display_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 to_pitch,
+    struct pearl_scanout_report *);
+int pearl_display_scanout_poll(struct pearl_scanout_report *);
+int pearl_display_scanout_restore(struct pearl_scanout_report *);
+int pearl_display_scanout_health(void);
 void pearl_display_probe_present(void);
+
+#ifdef __cplusplus
+}
+#endif

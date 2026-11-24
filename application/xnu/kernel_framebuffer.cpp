@@ -63,11 +63,24 @@ SOFTWARE.
 #include <lk/xnu_swap.h>
 #include <lk/xnu_viewport.h>
 #include <lk/pearl_backlight.h>
+#include <lk/pearl_screen.h>
+#include <lk/pearl_display_probe.h>
+#include <lk/pearl_display_stats.h>
 
 /* Optional board service. Other devices retain their existing display path. */
 extern "C" __attribute__((weak)) int pearl_backlight_start(void *) { return -1; }
 extern "C" __attribute__((weak)) void pearl_backlight_power(int) {}
 extern "C" __attribute__((weak)) int pearl_display_scanout_blank(void) { return -1; }
+extern "C" __attribute__((weak)) int pearl_display_prepare(uint64_t) { return 0; }
+extern "C" __attribute__((weak)) int pearl_display_scanout_query(uint64_t,
+    struct pearl_display_scanout *) { return -1; }
+extern "C" __attribute__((weak)) int pearl_display_scanout_begin(uint64_t, uint64_t, uint32_t,
+    struct pearl_scanout_report *) { return PEARL_SCANOUT_REFUSED; }
+extern "C" __attribute__((weak)) int pearl_display_scanout_poll(struct pearl_scanout_report *)
+    { return PEARL_SCANOUT_REFUSED; }
+extern "C" __attribute__((weak)) int pearl_display_scanout_restore(struct pearl_scanout_report *)
+    { return PEARL_SCANOUT_UNSAFE; }
+extern "C" __attribute__((weak)) int pearl_display_scanout_health(void) { return 0; }
 
 extern "C" {
 #include <lk/xnu_console.h>
@@ -75,6 +88,8 @@ extern "C" {
 #include <lk/xnu_touch.h>
 extern unsigned char iso_font[256*16];
 }
+extern "C" __attribute__((weak)) void yukino_touch_display_power(int on)
+{ if (on) yukino_touch_display_on(); }
 
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 #include <IOKit/IOService.h>
@@ -93,6 +108,39 @@ extern unsigned char iso_font[256*16];
  * builds. Formatting is outside the short shared lock; no device/file I/O
  * runs on the crashing thread. Background daemon loops cannot overwrite it. */
 static IOLock *uiCrashLock;
+static IOLock *screenCaptureLock;
+static uintptr_t screenCapturePixels;
+static unsigned screenCaptureWidth,screenCaptureHeight,screenCaptureStride;
+static unsigned screenCaptureOff,screenCaptureEpoch;
+
+extern "C" int pearl_screen_capture(unsigned char *out,unsigned capacity,
+    unsigned *width,unsigned *height,unsigned *off)
+{
+    if(!out||!width||!height||!off||!screenCaptureLock||!IOLockTryLock(screenCaptureLock))return -1;
+    int result=-1;
+    unsigned epoch=__atomic_load_n(&screenCaptureEpoch,__ATOMIC_ACQUIRE);
+    if(screenCapturePixels && !(epoch&1U) && screenCaptureWidth && screenCaptureHeight){
+        unsigned w=screenCaptureWidth<PEARL_SCREEN_WIDTH?screenCaptureWidth:PEARL_SCREEN_WIDTH;
+        unsigned h=(unsigned)((uint64_t)screenCaptureHeight*w/screenCaptureWidth);
+        if(h>PEARL_SCREEN_HEIGHT){h=PEARL_SCREEN_HEIGHT;w=(unsigned)((uint64_t)screenCaptureWidth*h/screenCaptureHeight);}
+        if(w&&h&&(uint64_t)w*h*3<=capacity){
+            for(unsigned y=0;y<h;++y){
+                unsigned sy=h==screenCaptureHeight?y:(unsigned)((uint64_t)y*screenCaptureHeight/h);
+                volatile const uint32_t *row=(volatile const uint32_t *)(screenCapturePixels+(uint64_t)sy*screenCaptureStride);
+                for(unsigned x=0;x<w;++x){
+                    unsigned sx=w==screenCaptureWidth?x:(unsigned)((uint64_t)x*screenCaptureWidth/w);
+                    uint32_t p=row[sx];
+                    unsigned at=(y*w+x)*3;
+                    out[at]=(unsigned char)(p>>16);out[at+1]=(unsigned char)(p>>8);out[at+2]=(unsigned char)p;
+                }
+            }
+            if(epoch==__atomic_load_n(&screenCaptureEpoch,__ATOMIC_ACQUIRE)){
+                *width=w;*height=h;*off=__atomic_load_n(&screenCaptureOff,__ATOMIC_ACQUIRE);result=0;
+            }
+        }
+    }
+    IOLockUnlock(screenCaptureLock);return result;
+}
 static char uiCrashText[4][112];
 static unsigned uiCrashCount;
 static char powerText[4][112];
@@ -182,11 +230,25 @@ class AppleCLCD : public IOMobileFramebuffer {
     } fPrepared;
     uint64_t fLastActive, fScanoutDeadline;
     uint64_t fVblankEdgeWindow, fVblankWaitLimit, fVblankPollInterval;
-    uint64_t fVblankCopies, fVblankFallbacks, fVblankOverruns, fMaxVblankWait;
+    uint64_t fVblankCopies, fVblankFallbacks, fVblankDrops, fVblankOverruns, fMaxVblankWait;
+    uint64_t fFlips, fFlipFails, fFlipRecoveries, fFlipGeneration;
+    uint64_t fFlipPendingNs, fFlipConfirmNs, fMaxFlipWaitNs;
+    uintptr_t fActivePhys, fBackPhys, fBackPixels;
+    uint64_t fActiveBytes, fBackBytes;
+    uint32_t fActivePitch, fBackPitch;
+    bool fPageFlipCandidate, fPageFlipProbed, fPageFlip, fFlipPending;
+    bool fScanoutRecovering, fScanoutQuarantined;
+    uint32_t fFlipId;
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
     static void scanoutFired(OSObject *owner, IOTimerEventSource *sender);
     void copyToScanout(const ScanoutFrame &frame, bool atVblank);
+    bool copyToBack(const ScanoutFrame &frame);
+    bool scanoutBusy(void) const;
+    bool prepareFlip(const ScanoutFrame &frame);
+    void retireFlip(const struct pearl_scanout_report &report);
+    void recoverScanout(void);
+    bool flipReady(void);
 	void scheduleVsync(void);
 
 public:
@@ -197,10 +259,14 @@ public:
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
     IOBufferMemoryDescriptor *fComposition; /* cached, private complete-frame canvas */
     IOBufferMemoryDescriptor *fScaled; /* cached physical-size output before scanout copy */
-    uint64_t fFrames, fComposeTicks, fScaleTicks, fCopyTicks, fMaxFrameTicks;
+    uint64_t fFrames, fCpuFrames, fComposeTicks, fScaleTicks, fCopyTicks, fMaxFrameTicks;
 	IOMemoryMap  *fMap;
 	YukinoSurface *fSurface;         /* cached default drawing surface */
     YukinoSurface *fScanout;         /* private physical output, not the default surface */
+    YukinoSurface *fBack;            /* full-panel physical output for page flipping */
+    void         *fBackStore;        /* contiguous allocation backing fBack */
+    uint64_t      fBackStorePhys;
+    vm_size_t     fBackStoreSize;
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID, fCompleted;
@@ -224,9 +290,11 @@ public:
 	void present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &);
     void complete(uint32_t id);
 	bool touchOverlay(void);
+    void displayStats(struct pearl_display_stats *out);
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+static AppleCLCD *gPearlDisplay;
 
 class IOMobileFramebufferUserClient : public IOUserClient {
 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
@@ -287,8 +355,17 @@ AppleCLCD::start(IOService *provider)
 	fTouchDebug=touchDebug==1;
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
+    fBack = NULL;
+    fBackStore = NULL;
+    fBackStorePhys = 0;
+    fBackStoreSize = 0;
+    fBackPixels = 0; fBackPhys = 0; fBackPitch = 0; fBackBytes = 0;
+    fActivePhys = fPhys; fActivePitch = fRowBytes; fActiveBytes = canvas.size;
     fScanout=yukino_surface_create_physical(fPhys,fWidth,fHeight,fRowBytes,YUKINO_FB_FORMAT_BGRA);
     fPixels=fScanout ? fScanout->kernelAddress():0;
+    /* The verified right plane reads fPhys + 540*4 from the same full-panel
+     * allocation. The separate inherited 540-wide buffer at 0xfeb89000 is
+     * never a framebuffer copy target or a page-flip backing allocation. */
     fSurface=yukino_surface_create_buffer(fLogicalW,fLogicalH,fLogicalStride,YUKINO_FB_FORMAT_BGRA);
     fComposition=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,
         (uint64_t)fLogicalStride*fLogicalH,page_size);
@@ -318,8 +395,8 @@ AppleCLCD::start(IOService *provider)
 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
     clock_interval_to_absolutetime_interval(YUKINO_FB_VSYNC_US,NSEC_PER_USEC,&fVsyncInterval);
     int synchronizeScanout = 0;
+    PE_parse_boot_argn("fb-vblank", &synchronizeScanout, sizeof(synchronizeScanout));
     if (fPhys == 0xfe14f000 && fWidth == 1080 && fHeight == 2460 && fRowBytes == 4352 &&
-        PE_parse_boot_argn("fb-vblank", &synchronizeScanout, sizeof(synchronizeScanout)) &&
         synchronizeScanout == 1) {
         fScanoutTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::scanoutFired);
         if (fScanoutTimer && fWorkLoop->addEventSource(fScanoutTimer) != kIOReturnSuccess)
@@ -328,6 +405,42 @@ AppleCLCD::start(IOService *provider)
         clock_interval_to_absolutetime_interval(22000, NSEC_PER_USEC, &fVblankWaitLimit);
         clock_interval_to_absolutetime_interval(500, NSEC_PER_USEC, &fVblankPollInterval);
         IOLog("YUKINO FB: vblank copy timer %s\n", fScanoutTimer ? "on" : "unavailable");
+        /* The inherited right output at 0xfeb89000 is only 540 pixels wide.
+         * Allocate a full-panel contiguous back buffer so a complete frame
+         * can be rendered off-screen and latched at DSI EOF. */
+        fBackStoreSize = (vm_size_t)fRowBytes * fHeight;
+        IOPhysicalAddress backPhys = 0;
+        fBackStore = IOMallocContiguous(fBackStoreSize, page_size, &backPhys);
+        if (fBackStore && backPhys && backPhys < (1ULL << 36) &&
+            fBackStoreSize <= (1ULL << 36) - backPhys) {
+            fBack = yukino_surface_create_physical((uintptr_t)backPhys,
+                fWidth, fHeight, fRowBytes, YUKINO_FB_FORMAT_BGRA);
+            if (fBack && fBack->kernelAddress()) {
+                fBackPixels = fBack->kernelAddress();
+                fBackPhys = (uintptr_t)backPhys;
+                fBackPitch = fRowBytes;
+                fBackBytes = fBackStoreSize;
+                fBackStorePhys = (uint64_t)backPhys;
+                IOLog("YUKINO FB: page-flip back buffer bytes=%llu phys=%llx pitch=%u\n",
+                    (unsigned long long)fBackStoreSize,
+                    (unsigned long long)fBackStorePhys, fBackPitch);
+            } else {
+                if (fBack) OSSafeReleaseNULL(fBack);
+                IOFreeContiguous(fBackStore, fBackStoreSize);
+                fBackStore = NULL; fBackStoreSize = 0; fBackStorePhys = 0;
+                IOLog("YUKINO FB: page-flip back buffer map failed\n");
+            }
+        } else {
+            if (fBackStore) {
+                IOFreeContiguous(fBackStore, fBackStoreSize);
+                fBackStore = NULL; fBackStoreSize = 0; fBackStorePhys = 0;
+            }
+            IOLog("YUKINO FB: page-flip back buffer alloc failed\n");
+        }
+        fPageFlipCandidate = (fBack != NULL && fBackPixels != 0 && fBackStorePhys != 0);
+        IOLog("YUKINO FB: page-flip candidate=%u; vblank copy remains fallback\n",
+            fPageFlipCandidate);
+
     }
     fNextVsync=mach_absolute_time();scheduleVsync();
     IOLog("YUKINO FB: target-hz=%u cached-scale=%u\n",60/fFlushTicks,fScaled!=NULL);
@@ -343,15 +456,51 @@ AppleCLCD::start(IOService *provider)
 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
     IOLog("YUKINO FB: viewport %ux%u origin=%d,%d touch-debug=%u\n",
         fViewport.width,fViewport.height,fViewport.x,fViewport.y,fTouchDebug);
+    if(!screenCaptureLock){IOLock *next=IOLockAlloc();
+        if(next&&!OSCompareAndSwapPtr(NULL,next,&screenCaptureLock))IOLockFree(next);}
+    if(screenCaptureLock){
+        IOLockLock(screenCaptureLock);
+        screenCaptureWidth=fWidth;screenCaptureHeight=fHeight;screenCaptureStride=fRowBytes;
+        __atomic_store_n(&screenCaptureOff,0,__ATOMIC_RELEASE);
+        /* Capture the confirmed front, never the next composed frame. */
+        screenCapturePixels=fPixels;
+        IOLockUnlock(screenCaptureLock);
+    }
+    gPearlDisplay=this;
 	return true;
 }
 
 void AppleCLCD::free(void)
 {
+    if(gPearlDisplay==this)gPearlDisplay=NULL;    if(screenCaptureLock){IOLockLock(screenCaptureLock);
+        if(screenCapturePixels==fPixels || screenCapturePixels==fBackPixels ||
+           (fScaled && screenCapturePixels==(uintptr_t)fScaled->getBytesNoCopy()))
+            screenCapturePixels=0;
+        IOLockUnlock(screenCaptureLock);}
     if (fScanoutTimer) {
         fScanoutTimer->cancelTimeout();
-        fWorkLoop->removeEventSource(fScanoutTimer);
+        if (fWorkLoop) fWorkLoop->removeEventSource(fScanoutTimer);
         OSSafeReleaseNULL(fScanoutTimer);
+    }
+    bool retainBack = fBackStore && (fScanoutQuarantined || fFlipPending ||
+        fScanoutRecovering || fActivePhys == fBackStorePhys);
+    if (retainBack && fPageFlipProbed && !fScanoutQuarantined) {
+        struct pearl_scanout_report report = {};
+        /* A pending restore cannot be awaited after removing the workloop.
+         * Only an already-confirmed original front permits freeing here. */
+        retainBack = pearl_display_scanout_restore(&report) != PEARL_SCANOUT_RECOVERED;
+    }
+    if (retainBack)
+        IOLog("YUKINO FB: retained active/unconfirmed scanout allocation on teardown phys=%llx\n",
+            (unsigned long long)fBackStorePhys);
+    if (fBack && !retainBack) {
+        OSSafeReleaseNULL(fBack);
+    }
+    if (fBackStore && !retainBack) {
+        IOFreeContiguous(fBackStore, fBackStoreSize);
+        fBackStore = NULL;
+        fBackStorePhys = 0;
+        fBackStoreSize = 0;
     }
     if(fVsync){fVsync->cancelTimeout();if(fWorkLoop)fWorkLoop->removeEventSource(fVsync);}
     OSSafeReleaseNULL(fVsync);OSSafeReleaseNULL(fWorkLoop);
@@ -359,9 +508,38 @@ void AppleCLCD::free(void)
     if(fLock)IOLockLock(fLock);
     retired.exchange(fPendingSurface);
     if(fLock)IOLockUnlock(fLock);
-    OSSafeReleaseNULL(fClients);OSSafeReleaseNULL(fSurface);OSSafeReleaseNULL(fScanout);OSSafeReleaseNULL(fComposition);OSSafeReleaseNULL(fScaled);
+    OSSafeReleaseNULL(fClients);OSSafeReleaseNULL(fSurface);OSSafeReleaseNULL(fScanout);
+    OSSafeReleaseNULL(fComposition);OSSafeReleaseNULL(fScaled);
     if(fLock){IOLockFree(fLock);fLock=NULL;}
     IOService::free();
+}
+
+void AppleCLCD::displayStats(struct pearl_display_stats *out)
+{
+    if (!out || !fLock) return;
+    IOLockLock(fLock);
+    out->flips=fFlips;
+    out->fails=fFlipFails;
+    out->recoveries=fFlipRecoveries;
+    out->pending_ns=fFlipPendingNs;
+    out->confirm_ns=fFlipConfirmNs;
+    out->max_wait_ns=fMaxFlipWaitNs;
+    out->generation=fFlipGeneration;
+    out->frames=fFrames;
+    out->cpu_frames=fCpuFrames;
+    out->vblank_copies=fVblankCopies;
+    out->vblank_fallbacks=fVblankFallbacks;
+    out->vblank_drops=fVblankDrops;
+    out->vblank_overruns=fVblankOverruns;
+    out->max_vblank_wait_ns=fMaxVblankWait;
+    IOLockUnlock(fLock);
+}
+
+extern "C" int pearl_display_stats(struct pearl_display_stats *out)
+{
+    if (!out || !gPearlDisplay) return -1;
+    gPearlDisplay->displayStats(out);
+    return 0;
 }
 
 void AppleCLCD::scheduleVsync(void)
@@ -391,36 +569,56 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		client->notify(YUKINO_FB_NOTIFY_VSYNC, values, 6);
 	}
 	if (fb->fPowerOff) {
-        if (fb->fScanoutTimer) {
-            fb->fScanoutTimer->cancelTimeout();
-            fb->fPrepared = {};
-            fb->fLastActive = 0;
-        }
 		/* Fade out: halve every channel each vsync, then black, then idle. */
         /* A display-off transaction is consumed without scanout. Do not
          * leave backboardd's fence waiting for a powered-on frame. Keep the
          * retained latest surfaces for the subsequent wake redraw. */
         if(fb->fDirty){uint32_t consumed;memcpy(&consumed,fb->fPending+0x50,4);
-            if(consumed!=fb->fCompleted){fb->fCompleted=consumed;IOLockWakeup(fb->fLock,&fb->fCompleted,false);}}
+            if(consumed>fb->fCompleted){fb->fCompleted=consumed;IOLockWakeup(fb->fLock,&fb->fCompleted,false);}}
 		uint32_t step = fb->fFadeStep;
-		if (step <= 6) {
+		if (step <= 6 && !fb->scanoutBusy()) {
 			fb->fFadeStep = step + 1;
 		}
 		IOLockUnlock(fb->fLock);
+		/* Submitted buffers remain immutable during cancellation/restoration.
+         * Keep polling while off; fade only a confirmed, safe front. */
+        if (fb->scanoutBusy()) {
+            if (fb->fScanoutTimer) scanoutFired(fb,fb->fScanoutTimer);
+            fb->scheduleVsync();
+            return;
+        }
+        if (fb->fScanoutTimer) fb->fScanoutTimer->cancelTimeout();
+        uint32_t cancelled = fb->fPrepared.id;
+        fb->fPrepared = {};
+        fb->fLastActive = 0;
+        fb->complete(cancelled);
 		if (step <= 6) {
+            if(screenCaptureLock)IOLockLock(screenCaptureLock);
+			__atomic_fetch_add(&screenCaptureEpoch,1,__ATOMIC_ACQ_REL);
 			for (uint32_t y = 0; y < fb->fHeight; y++) {
 				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
 				for (uint32_t x = 0; x < fb->fWidth; x++) {
 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
 				}
 			}
+			__atomic_fetch_add(&screenCaptureEpoch,1,__ATOMIC_RELEASE);
+            if(screenCaptureLock)IOLockUnlock(screenCaptureLock);
 			(void)yukino_console_present();
 		}
 		fb->scheduleVsync();
 		return;
 	}
+	if (fb->fScanoutQuarantined && fb->fDirty) {
+        uint32_t consumed = get32(fb->fPending,0x50);
+        if (consumed > fb->fCompleted) {
+            fb->fCompleted=consumed;IOLockWakeup(fb->fLock,&fb->fCompleted,false);
+        }
+        fb->fDirty=false;
+    }
 	bool redraw=fb->fContentDirty;
-    bool flush=fb->fDirty && (!redraw || (count%fb->fFlushTicks)==0);
+    /* Coalesce swaps in their retained shared slots while a scanout owns the
+     * back buffer. Do not compose, snapshot or overwrite an in-flight frame. */
+    bool flush=fb->fDirty && !fb->scanoutBusy() && (!redraw || (count%fb->fFlushTicks)==0);
         uint8_t rec[YUKINO_FB_SWAP_REC_SIZE];
         YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> frame;
         if(flush){
@@ -434,9 +632,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
             else if (fb->fPrepared.pixels) fb->fPrepared.id = get32(rec,0x50);
             else fb->complete(get32(rec,0x50));
         }
-        else if(fb->fConsolePaused && (count%fb->fFlushTicks)==0 && fb->touchOverlay())
+        else if(!fb->scanoutBusy() && fb->fConsolePaused && (count%fb->fFlushTicks)==0 && fb->touchOverlay())
             (void)yukino_console_present();
-        if(fb->fTouchDebug && (count%6)==0 && fb->touchOverlay())
+        if(!fb->scanoutBusy() && fb->fTouchDebug && (count%6)==0 && fb->touchOverlay())
             (void)yukino_console_present();
 
 	fb->scheduleVsync();
@@ -471,7 +669,14 @@ get32(const uint8_t *p, uint32_t off)
 }
 
 void AppleCLCD::complete(uint32_t id)
-{IOLockLock(fLock);fCompleted=id;IOLockWakeup(fLock,&fCompleted,false);IOLockUnlock(fLock);}
+{
+    if(!id)return;
+    IOLockLock(fLock);
+    /* Cancelling an older scanout must not undo completion of a later off
+     * or coalesced transaction. SwapWait uses this monotonic watermark. */
+    if (id>fCompleted) {fCompleted=id;IOLockWakeup(fLock,&fCompleted,false);}
+    IOLockUnlock(fLock);
+}
 
 static uint64_t yukino_fb_swap_count;
 
@@ -512,6 +717,9 @@ AppleCLCD::swap(const uint8_t *rec)
 void
 AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &frame)
 {
+        if (scanoutBusy()) {
+            IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
+        }
         uint64_t begin=mach_absolute_time();
         uint32_t mask=get32(rec,0x104)&((1U<<YUKINO_FB_LAYERS)-1);int changed=0;
         uintptr_t staging=(uintptr_t)fComposition->getBytesNoCopy();
@@ -631,58 +839,281 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
         uint64_t scaledAt=mach_absolute_time();
         ScanoutFrame next={output,outputStride,get32(rec,0x50),begin,composed,scaledAt};
         if (fScanoutTimer) {
-            if (!fPrepared.pixels)
-                fScanoutDeadline = scaledAt + fVblankWaitLimit;
-            fPrepared = next;
-            scanoutFired(this,fScanoutTimer);
+            if (!fPageFlipProbed) {
+                fPageFlipProbed = true;
+                int prepared = pearl_display_prepare(fPhys);
+                IOLog("YUKINO FB: display prepare result=%d\n", prepared);
+                struct pearl_display_scanout probe;
+                int probeOK = pearl_display_scanout_query(fPhys,&probe);
+                IOLog("YUKINO FB: scanout query ok=%d layers=%x\n",
+                    probeOK,probeOK==0?probe.layers:0);
+                if (fPageFlipCandidate && fBackPixels)
+                    fPageFlip = flipReady();
+            }
+            if (fPageFlip) {
+                if (prepareFlip(next)) {
+                    scanoutFired(this,fScanoutTimer);
+                    return;
+                }
+                fPageFlip = false;
+                IOLog("YUKINO FB: refused undersized/owned scanout back buffer\n");
+            }
+            {
+                if (fPrepared.id && fPrepared.id != next.id) complete(fPrepared.id);
+                if (!fPrepared.pixels)
+                    fScanoutDeadline = scaledAt + fVblankWaitLimit;
+                fPrepared = next;
+                scanoutFired(this,fScanoutTimer);
+            }
         } else {
             copyToScanout(next,false);
         }
 }
 
+bool AppleCLCD::flipReady(void)
+{
+    struct pearl_display_scanout info;
+    if (!fBackPixels || !fBackStorePhys || fBackPhys != fBackStorePhys ||
+        fBackPitch < (uint64_t)fWidth*4 ||
+        fBackBytes < (uint64_t)fBackPitch*fHeight ||
+        fActiveBytes < (uint64_t)fRowBytes*fHeight) return false;
+    if (pearl_display_scanout_query(fPhys,&info)!=0) {
+        IOLog("YUKINO FB: page flip unavailable: OVL does not reference %llx\n",
+            (unsigned long long)fPhys);
+        return false;
+    }
+    fActivePhys=fPhys;
+    fActivePitch=fRowBytes;
+    IOLog("YUKINO FB: hardware page flip on ovl=%llx layers=%x addr=%08x pitch=%u back=%llx/%u\n",
+        (unsigned long long)info.ovl_base,info.layers,info.addr,info.pitch,
+        (unsigned long long)fBackPhys,fBackPitch);
+    return true;
+}
+
+bool AppleCLCD::scanoutBusy(void) const
+{
+    return fFlipPending || fScanoutRecovering || fScanoutQuarantined;
+}
+
+bool AppleCLCD::copyToBack(const ScanoutFrame &frame)
+{
+    const uint64_t row = (uint64_t)fWidth * 4;
+    const uint64_t needed = fHeight ? (uint64_t)(fHeight - 1) * fBackPitch + row : 0;
+    if (scanoutBusy() || !fBackPixels || !frame.pixels || !fHeight ||
+        fBackPhys == fActivePhys || (fBackPhys != fPhys && fBackPhys != fBackStorePhys) ||
+        fBackPitch < row || frame.stride < row || needed > fBackBytes) return false;
+    yukino_console_set_graphics(1);
+    uint64_t copyStart=mach_absolute_time();
+    /* The confirmed front remains the screenshot source. No capture pointer
+     * or client completion is published while filling this inactive buffer. */
+    for(uint32_t y=0;y<fHeight;++y)
+        memcpy((void *)(fBackPixels+(uint64_t)y*fBackPitch),
+            (void *)(frame.pixels+(uint64_t)y*frame.stride),fWidth*4);
+    uint64_t copied=mach_absolute_time();
+    ++fCpuFrames;
+    fComposeTicks+=frame.composed-frame.begin;
+    fScaleTicks+=frame.scaled-frame.composed;
+    fCopyTicks+=copied-copyStart;
+    uint64_t work=frame.scaled-frame.begin+copied-copyStart;
+    if(work>fMaxFrameTicks)fMaxFrameTicks=work;
+    return true;
+}
+
+bool AppleCLCD::prepareFlip(const ScanoutFrame &frame)
+{
+    if (!copyToBack(frame)) return false;
+    fPrepared = frame;
+    fPrepared.id = 0;
+    fFlipPending = true;
+    fFlipId = 0;
+    /* Preserve SwapWait's consumed-input completion: the user's surface has
+     * been copied into private, immutable storage. Scanout retirement has a
+     * separate generation and does not grant reuse of that back buffer yet. */
+    complete(frame.id);
+    struct pearl_scanout_report report = {};
+    (void)pearl_display_scanout_begin(fActivePhys,fBackPhys,fBackPitch,&report);
+    fFlipGeneration = report.generation;
+    return true;
+}
+
+void AppleCLCD::recoverScanout(void)
+{
+    /* Called only after restoration has itself seen a fresh post-write EOF. */
+    fPixels = fScanout ? fScanout->kernelAddress() : 0;
+    fActivePhys = fPhys; fActivePitch = fRowBytes;
+    fActiveBytes = (uint64_t)fRowBytes * fHeight;
+    fBackPixels = fBack ? fBack->kernelAddress() : 0;
+    fBackPhys = (uintptr_t)fBackStorePhys; fBackPitch = fRowBytes;
+    fBackBytes = fBackStoreSize;
+    if (screenCaptureLock) {
+        IOLockLock(screenCaptureLock);
+        screenCapturePixels = fPixels;
+        IOLockUnlock(screenCaptureLock);
+    }
+    uint32_t cancelled = fFlipId ? fFlipId : fPrepared.id;
+    fFlipId = 0; fFlipPending = false; fScanoutRecovering = false;
+    fPageFlip = false; fPageFlipCandidate = false; fPrepared = {}; fLastActive = 0;
+    ++fFlipRecoveries;
+    complete(cancelled);
+    IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);
+    IOLog("YUKINO FB: fresh EOF confirmed inherited scanout restoration; full back buffer retained\n");
+}
+
+void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
+{
+    if (!fFlipPending || report.generation != fFlipGeneration ||
+        report.phase != PEARL_SCANOUT_RETIRED || report.from != fActivePhys ||
+        report.to != fBackPhys || !report.submitted_event ||
+        report.observed_event <= report.submitted_event || report.touched ||
+        report.observed_ns < report.submitted_ns || report.retired_ns < report.observed_ns) {
+        fScanoutQuarantined = true; fPageFlip = false;
+        complete(fFlipId);fFlipId=0;fFlipPending=false;fPrepared={};
+        IOLog("YUKINO FB: invalid EOF retirement; scanout buffers retained\n");
+        return;
+    }
+    if (pearl_display_scanout_health() != 0) {
+        fPageFlip = false; fScanoutRecovering = true;
+        struct pearl_scanout_report restored = {};
+        int result = pearl_display_scanout_restore(&restored);
+        if (result == PEARL_SCANOUT_RECOVERED) recoverScanout();
+        else if (result < 0) {
+            fScanoutQuarantined=true;fScanoutRecovering=false;
+            complete(fFlipId);fFlipId=0;fFlipPending=false;fPrepared={};
+        }
+        IOLog("YUKINO FB: OVL health failure; asynchronous restore result=%d\n",result);
+        return;
+    }
+    /* Publish all ownership and screenshot pointers together, after the new
+     * event generation was observed and both plane descriptors verified. */
+    if (screenCaptureLock) IOLockLock(screenCaptureLock);
+    uintptr_t pixels=fPixels;fPixels=fBackPixels;fBackPixels=pixels;
+    uintptr_t physical=fActivePhys;fActivePhys=fBackPhys;fBackPhys=physical;
+    uint32_t pitch=fActivePitch;fActivePitch=fBackPitch;fBackPitch=pitch;
+    uint64_t bytes=fActiveBytes;fActiveBytes=fBackBytes;fBackBytes=bytes;
+    if (screenCaptureLock) {
+        screenCapturePixels=fPixels;
+        IOLockUnlock(screenCaptureLock);
+    }
+    uint32_t id=fFlipId;
+    fFlipId=0;fFlipPending=false;fPrepared={};
+    ++fFlips;++fFrames;
+    fFlipPendingNs+=report.submitted_ns-report.started_ns;
+    fFlipConfirmNs+=report.retired_ns-report.submitted_ns;
+    uint64_t waited=report.retired_ns-report.started_ns;
+    if (waited>fMaxFlipWaitNs) fMaxFlipWaitNs=waited;
+    complete(id);
+    if(!fConsolePaused){fConsolePaused=true;IOLog("YukinoXNU: first iOS display frame confirmed by new EOF\n");}
+    if (fFrames == 1 || fFrames % 120 == 0) {
+        uint64_t composeNs,scaleNs,copyNs,maxNs;
+        absolutetime_to_nanoseconds(fComposeTicks/fCpuFrames,&composeNs);
+        absolutetime_to_nanoseconds(fScaleTicks/fCpuFrames,&scaleNs);
+        absolutetime_to_nanoseconds(fCopyTicks/fCpuFrames,&copyNs);
+        absolutetime_to_nanoseconds(fMaxFrameTicks,&maxNs);
+        IOLog("YUKINO FB: frames=%llu cpu-frames=%llu compose-us=%llu scale-us=%llu copy-us=%llu work-max-us=%llu\n",
+            fFrames,fCpuFrames,composeNs/1000,scaleNs/1000,copyNs/1000,maxNs/1000);
+        IOLog("YUKINO FB: page flips=%llu refused=%llu recoveries=%llu pending-us=%llu confirm-us=%llu wait-max-us=%llu gen=%llu eof=%llu/%llu\n",
+            fFlips,fFlipFails,fFlipRecoveries,fFlipPendingNs/fFlips/1000,
+            fFlipConfirmNs/fFlips/1000,fMaxFlipWaitNs/1000,fFlipGeneration,
+            report.submitted_event,report.observed_event);
+    }
+}
+
 void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
 {
-    AppleCLCD *fb = (AppleCLCD *)owner;
-    if (!fb->fPrepared.pixels) return;
-    IOLockLock(fb->fLock);
-    bool off=fb->fPowerOff;
-    IOLockUnlock(fb->fLock);
-    if (off) return;  /* The power-off tick consumes the pending swap. */
+    AppleCLCD *fb=(AppleCLCD *)owner;
+    if (fb->fScanoutQuarantined ||
+        (!fb->fPrepared.pixels && !fb->fFlipPending && !fb->fScanoutRecovering)) return;
+    IOLockLock(fb->fLock);bool off=fb->fPowerOff;IOLockUnlock(fb->fLock);
 
-    uint64_t sampleStart = mach_absolute_time();
-    int blank = pearl_display_scanout_blank();
-    uint64_t now = mach_absolute_time();
-    if (blank == 0) fb->fLastActive = sampleStart;
-    /* A blank sample alone can land at the end of the porch. An active
-     * sample within the edge window bounds how long the porch has elapsed. */
-    bool early = blank > 0 && fb->fLastActive &&
-        now - fb->fLastActive <= fb->fVblankEdgeWindow;
-    if (!early && blank >= 0 && now < fb->fScanoutDeadline) {
+    if (fb->fFlipPending || fb->fScanoutRecovering) {
+        struct pearl_scanout_report report = {};
+        int result;
+        if (off && !fb->fScanoutRecovering) {
+            fb->fPageFlip=false;fb->fScanoutRecovering=true;
+            result=pearl_display_scanout_restore(&report);
+        } else result=pearl_display_scanout_poll(&report);
+        if (result == PEARL_SCANOUT_WAITING) {
+            sender->wakeAtTime(mach_absolute_time()+fb->fVblankPollInterval);
+            return;
+        }
+        if (result == PEARL_SCANOUT_PRESENTED) {
+            fb->retireFlip(report);
+            if (fb->fScanoutRecovering)
+                sender->wakeAtTime(mach_absolute_time()+fb->fVblankPollInterval);
+            return;
+        }
+        if (result == PEARL_SCANOUT_RECOVERED && report.phase == PEARL_SCANOUT_RESTORED) {
+            fb->recoverScanout();
+            return;
+        }
+        ++fb->fFlipFails;
+        fb->fPageFlip=false;fb->fPageFlipCandidate=false;
+        fb->fFlipPending=false;fb->fScanoutRecovering=false;
+        if (result != PEARL_SCANOUT_REFUSED || report.touched) {
+            fb->fScanoutQuarantined=true;
+            fb->complete(fb->fFlipId);fb->fFlipId=0;fb->fPrepared={};
+            IOLog("YUKINO FB: scanout confirmation/restore failed; buffers pinned, CPU writes stopped error=%u\n",report.error);
+            return;
+        }
+        fb->fFlipId=0;
+        IOLog("YUKINO FB: scanout refused before address writes; confirmed front remains copy fallback error=%u\n",report.error);
+    }
+    if (!fb->fPrepared.pixels) return;
+    if (off) {
+        fb->complete(fb->fPrepared.id);fb->fPrepared={};fb->fLastActive=0;
+        return;
+    }
+    uint64_t sampleStart=mach_absolute_time();
+    int blank=pearl_display_scanout_blank();
+    uint64_t now=mach_absolute_time();
+    if (blank == 0) fb->fLastActive=sampleStart;
+    bool early=blank>0 && fb->fLastActive && now-fb->fLastActive<=fb->fVblankEdgeWindow;
+    if (!early && blank>=0 && now<fb->fScanoutDeadline) {
         sender->wakeAtTime(now+fb->fVblankPollInterval);
         return;
     }
-
     ScanoutFrame frame=fb->fPrepared;
-    fb->fPrepared={};
-    fb->fLastActive=0;
-    fb->copyToScanout(frame,early);
+    fb->fPrepared={};fb->fLastActive=0;
+    if (!early) {
+        fb->complete(frame.id);++fb->fVblankDrops;
+        return;
+    }
+    fb->copyToScanout(frame,true);
 }
 
 void AppleCLCD::copyToScanout(const ScanoutFrame &frame, bool atVblank)
 {
+        uint64_t row=(uint64_t)fWidth*4;
+        uint64_t needed=fHeight ? (uint64_t)(fHeight-1)*fActivePitch+row:0;
+        if(scanoutBusy() || !fPixels || !frame.pixels || !fHeight ||
+           fActivePitch<row || frame.stride<row || needed>fActiveBytes){
+            complete(frame.id);return;
+        }
         /* Only wide row copies touch the uncached live scanout. */
         yukino_console_set_graphics(1);
         uint64_t copyStart=mach_absolute_time();
-        for(uint32_t y=0;y<fHeight;++y)
-            memcpy((void *)(fPixels+(uint64_t)y*fRowBytes),(void *)(frame.pixels+(uint64_t)y*frame.stride),fWidth*4);
+        if(screenCaptureLock)IOLockLock(screenCaptureLock);
+        __atomic_fetch_add(&screenCaptureEpoch,1,__ATOMIC_ACQ_REL);
+        for(uint32_t y=0;y<fHeight;++y){
+            /* The right OVL layer reads fPixels+540*4 (query: src=fe14f870,
+             * pitch=4352), so the full-width frame is already visible to both
+             * pipes. The inherited 540-wide right buffer at 0xfeb89000 is not
+             * part of this scanout; writing a full-width row into it overruns
+             * its allocation and doubles the copy time. */
+            memcpy((void *)(fPixels+(uint64_t)y*fActivePitch),
+                (void *)(frame.pixels+(uint64_t)y*frame.stride),fWidth*4);
+        }
         uint64_t copied=mach_absolute_time();
         ++fFrames;
+        ++fCpuFrames;
         fComposeTicks+=frame.composed-frame.begin;
         fScaleTicks+=frame.scaled-frame.composed;
         fCopyTicks+=copied-copyStart;
         uint64_t work=frame.scaled-frame.begin+copied-copyStart;
         if(work>fMaxFrameTicks)fMaxFrameTicks=work;
         touchOverlay();
+        __atomic_fetch_add(&screenCaptureEpoch,1,__ATOMIC_RELEASE);
+        if(screenCaptureLock)IOLockUnlock(screenCaptureLock);
         int panelError=yukino_console_present();
         if (fScanoutTimer) {
             if (atVblank) {
@@ -696,17 +1127,17 @@ void AppleCLCD::copyToScanout(const ScanoutFrame &frame, bool atVblank)
         }
         if(fFrames==1 || (fFrames%120)==0){
             uint64_t composeNs,scaleNs,copyNs,maxNs;
-            absolutetime_to_nanoseconds(fComposeTicks/fFrames,&composeNs);
-            absolutetime_to_nanoseconds(fScaleTicks/fFrames,&scaleNs);
-            absolutetime_to_nanoseconds(fCopyTicks/fFrames,&copyNs);
+            absolutetime_to_nanoseconds(fComposeTicks/fCpuFrames,&composeNs);
+            absolutetime_to_nanoseconds(fScaleTicks/fCpuFrames,&scaleNs);
+            absolutetime_to_nanoseconds(fCopyTicks/fCpuFrames,&copyNs);
             absolutetime_to_nanoseconds(fMaxFrameTicks,&maxNs);
             IOLog("YUKINO FB: frames=%llu compose-us=%llu scale-us=%llu copy-us=%llu max-us=%llu\n",
                 fFrames,composeNs/1000,scaleNs/1000,copyNs/1000,maxNs/1000);
             if (fScanoutTimer) {
                 uint64_t maxWaitNs;
                 absolutetime_to_nanoseconds(fMaxVblankWait,&maxWaitNs);
-                IOLog("YUKINO FB: vblank copies=%llu fallback=%llu overrun-or-unknown=%llu wait-max-us=%llu\n",
-                    fVblankCopies,fVblankFallbacks,fVblankOverruns,maxWaitNs/1000);
+                IOLog("YUKINO FB: vblank copies=%llu fallback=%llu drops=%llu overrun-or-unknown=%llu wait-max-us=%llu\n",
+                    fVblankCopies,fVblankFallbacks,fVblankDrops,fVblankOverruns,maxWaitNs/1000);
             }
         }
         if(panelError){
@@ -1031,9 +1462,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			}
 			IOLockUnlock(fFB->fLock);
 			IOLog("YUKINO FB: display %s\n", off ? "off" : "on");
+            __atomic_store_n(&screenCaptureOff,(unsigned)off,__ATOMIC_RELEASE);
             pearl_backlight_power(!off);
-			if (!off)
-				yukino_touch_display_on();
+            yukino_touch_display_power(!off);
 		}
 		break;
         case kYukinoFBSwapWait:

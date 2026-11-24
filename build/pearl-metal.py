@@ -71,11 +71,14 @@ def main():
  if args.bridge_only:return
  bundle=work/'NativeMaliMetal.bundle';bundle.mkdir(exist_ok=True)
  frontend=frozen/'metal-plugin/frontend'
- run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',frontend/'NativeBridgeMetalFrontend.mm','-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'NativeMaliMetal'])
+ run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',ROOT/'build/pearl-metal/CoreImageCompat.mm',frontend/'NativeBridgeMetalFrontend.mm','-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'NativeMaliMetal'])
  import plistlib
  (bundle/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.pearl.NativeMaliMetal','CFBundleExecutable':'NativeMaliMetal','CFBundlePackageType':'BNDL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','NSPrincipalClass':'NativeMaliMetalDevice','MinimumOSVersion':'16.0'}))
  record['plugin']={str(p.relative_to(bundle)):{'bytes':p.stat().st_size,'sha256':digest(p)} for p in sorted(bundle.iterdir())}
  record['plugin_adapter_sha256']=digest(ROOT/'build/pearl-metal/Plugin.mm')
+ record['coreimage_adapter_sha256']=digest(ROOT/'build/pearl-metal/CoreImageCompat.mm')
+ record['metal_options_sha256']=digest(ROOT/'build/pearl-metal/options.h')
+ record['plugin_phase_header_sha256']=digest(ROOT/'build/pearl-metal/phase.h')
  record['scope']='backboardd, mediaserverd and wallpaper clients; compositor-only framebuffer options and telemetry; not installed'
  (work/'build.json').write_text(json.dumps(record,indent=2)+'\n');print(json.dumps(record),flush=True)
 if __name__=='__main__':main()

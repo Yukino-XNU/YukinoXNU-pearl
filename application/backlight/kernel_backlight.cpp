@@ -28,7 +28,7 @@ public:
     void stop(IOService *) APPLE_KEXT_OVERRIDE;
     void free() APPLE_KEXT_OVERRIDE;
     IOReturn setProperties(OSObject *) APPLE_KEXT_OVERRIDE;
-    void power(bool on) { request(0, on ? 128 : 96, true, on); }
+    void power(bool on) { request(0, on ? 128 : 0, true, on); }
 };
 OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
 static IOLock *activeLock;
@@ -80,6 +80,7 @@ bool AppleARMBacklight::start(IOService *provider)
 
 void AppleARMBacklight::request(unsigned level, unsigned duration, bool power, bool on)
 {
+    bool restore=false;unsigned restored=0;
     IOLockLock(fLock);
     if (fFailed || fStopping) { IOLockUnlock(fLock); return; }
     if (power) {
@@ -87,7 +88,7 @@ void AppleARMBacklight::request(unsigned level, unsigned duration, bool power, b
          * Restore the last requested lit level on the next wake. */
         if (on && fOff && !fUser) {
             fUser = fLastLit;
-            IOLog("YukinoXNU: BL wake restore=%u\n", fUser);
+            restore=true;restored=fUser;
         }
         fOff = !on;
     } else {
@@ -101,6 +102,7 @@ void AppleARMBacklight::request(unsigned level, unsigned duration, bool power, b
     ++fGeneration;
     fTimer->setTimeoutMS(0);
     IOLockUnlock(fLock);
+    if(restore)IOLog("YukinoXNU: BL wake restore=%u\n", restored);
 }
 
 IOReturn AppleARMBacklight::setProperties(OSObject *properties)
@@ -134,23 +136,30 @@ void AppleARMBacklight::tick(OSObject *owner, IOTimerEventSource *)
     unsigned level = pearl_bl_fade(s->fFrom, s->fTarget, nowMS() - s->fStart, s->fDuration);
     IOLockUnlock(s->fLock);
     int error = pearl_bl_set(&s->fHardware, level);
+    bool finished=false,off=false;
+    unsigned actual,code;
     IOLockLock(s->fLock);
     if (error) {
         s->fFailed = true;
-        IOLog("YukinoXNU: BL I2C/readback failed; updates stopped, last verified=%u\n", s->fActual);
     } else {
         s->fActual = level;
-        s->publishLevel(level);
         if (generation != s->fGeneration) {
             /* A request arrived during I/O: retarget from the value actually
              * committed, not the stale level visible on the request thread. */
             s->fFrom = level; s->fStart = nowMS();
             s->fTimer->setTimeoutMS(0);
         } else if (level != s->fTarget) s->fTimer->setTimeoutMS(16);
-        else IOLog("YukinoXNU: BL verified=%u code=%u power=%s\n",
-            level, s->fHardware.code, s->fOff ? "off" : "on");
+        else {finished=true;off=s->fOff;}
     }
+    actual=s->fActual;code=s->fHardware.code;
     IOLockUnlock(s->fLock);
+    /* Registry publication and console output can wait. Brightness/power
+     * request threads must be able to acquire the state lock meanwhile. */
+    if(error)IOLog("YukinoXNU: BL I2C/readback failed; updates stopped, last verified=%u\n",actual);
+    else {
+        s->publishLevel(level);
+        if(finished)IOLog("YukinoXNU: BL verified=%u code=%u power=%s\n",level,code,off?"off":"on");
+    }
 }
 
 void AppleARMBacklight::stop(IOService *provider)

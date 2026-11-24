@@ -45,6 +45,7 @@ thread_call_t thread_call_allocate_with_options(thread_call_func_t,void *,int,un
 int thread_call_enter_delayed(thread_call_t,uint64_t);
 void clock_interval_to_deadline(uint32_t,uint32_t,uint64_t *);
 uint64_t mach_absolute_time(void);
+void absolutetime_to_nanoseconds(uint64_t,uint64_t *);
 #define kSuccess 0
 int PE_parse_boot_argn(const char *,void *,int);
 int SecureDTLookupEntry(void *,const char *,DTEntry *);
@@ -71,6 +72,7 @@ int thread_call_enter_delayed(thread_call_t c,uint64_t deadline){
 void clock_interval_to_deadline(uint32_t interval,uint32_t scale,uint64_t *d){
  assert(scale==1000 && (interval==1000 || interval==1000000));*d=clock_now+interval;}
 uint64_t mach_absolute_time(void){return clock_now++;}
+void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t*1000;}
 static uint32_t pages[24][1024],before[24][1024];
 int yukino_console_graphics_active(void){return graphics;}
 int yukino_console_framebuffer(struct lk_framebuffer *fb){
@@ -88,7 +90,10 @@ vm_offset_t ml_io_map(vm_offset_t base,vm_size_t size){
  unsigned i=(unsigned)maps++;
  if(base==0x1c001000){pages[i][0xe64/4]=pages[i][0xe68/4]=pages[i][0xe6c/4]=0xc000000d;}
  if(scan_mode && base==0x14017000){
-  dsi_page=pages[i];dsi_page[0x14/4]=1;dsi_page[0x28/4]=1330;dsi_page[0x2c/4]=2460;
+  dsi_page=pages[i];dsi_page[0x10/4]=2;dsi_page[0x14/4]=1;
+  dsi_page[0x20/4]=8;dsi_page[0x24/4]=12;dsi_page[0x58/4]=972;
+  dsi_page[0x10/4]=0x01000000;
+  dsi_page[0x28/4]=1330;dsi_page[0x2c/4]=2460;
  }
  if(scan_mode && (base==0x14004000 || base==0x14404000)){
   pages[i][0xc/4]=1;pages[i][0x244/4]=2460U<<16;
@@ -109,6 +114,8 @@ int main(int argc,char **argv){assert(argc==2);int mode=atoi(argv[1]);enabled=(m
   assert(pearl_display_scanout_blank()==-1);
   right_rdma_page[0x12c/4]=2460;
   dsi_page[0x28/4]=60;
+  assert(pearl_display_scanout_blank()==1);
+  dsi_page[0x58/4]=973;
   assert(pearl_display_scanout_blank()==-1);
   return 0;
  }
@@ -128,7 +135,8 @@ int main(int argc,char **argv){assert(argc==2);int mode=atoi(argv[1]);enabled=(m
  pearl_display_probe_present();assert(maps==after);return 0;}
 ''')
             sources=[p/'harness.c',ROOT/'devices/mediatek/xiaomi-pearl/xnu_display.c',
-                ROOT/'application/display/pearl_display_probe.c']
+                ROOT/'application/display/pearl_display_probe.c',
+                ROOT/'application/display/pearl_display_flip.c']
             self.compile_run(d,sources,[p],['1'])
             for mode in ['0','2','4','5','6']:
                 subprocess.run([str(p/'probe'),mode],check=True,timeout=20,stdout=subprocess.DEVNULL)

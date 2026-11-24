@@ -12,6 +12,7 @@
     "CPU physical page numbers use PAGE_SHIFT; GPU page tables remain 4KiB",
     "Known CSF1.1 interface and firmware section bounds gates",
     "Native lifecycle retains power/DMA on uncertain initialization",
-    "Metal plugin publication remains disabled until installed/validated"
+    "Metal plugin publication remains disabled until installed/validated",
+    "Pearl XNU implements the file-backed host-BO pager query outside DEBUG-only code"
   ]
 }

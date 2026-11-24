@@ -1,0 +1,69 @@
+--- a/osfmk/kern/bsd_kern.c
++++ b/osfmk/kern/bsd_kern.c
+@@ -39,6 +39,7 @@
+ #include <ipc/ipc_port.h>
+ #include <ipc/ipc_object.h>
+ #include <vm/vm_map.h>
++#include <vm/vm_object.h>
+ #include <vm/vm_kern.h>
+ #include <vm/pmap.h>
+ #include <vm/vm_protos.h> /* last */
+@@ -1514,3 +1515,58 @@
+ 		return KERN_FAILURE;
+ 	}
+ }
++
++/* Match the imported Mali driver's host-BO contract. A file-backed object
++ * must not remain pinned while the render server unmaps its last view: that
++ * unmap can wait for the GPU retirement performed by the same thread.
++ * The retained map and object locks keep the pager/shadow walk alive. */
++boolean_t evb10_range_is_file_backed(task_t, uint64_t, uint64_t);
++boolean_t
++evb10_range_is_file_backed(task_t task, uint64_t ptr, uint64_t size)
++{
++	vm_map_offset_t addr = (vm_map_offset_t)ptr;
++	const vm_map_offset_t end = (vm_map_offset_t)(ptr + size);
++	boolean_t backed = FALSE;
++	vm_map_t map;
++
++	if (task == TASK_NULL || size == 0 || end < addr) {
++		return FALSE;
++	}
++	map = get_task_map_reference(task);
++	if (map == VM_MAP_NULL) {
++		return FALSE;
++	}
++	vm_map_lock_read(map);
++	while (addr < end && !backed) {
++		vm_map_entry_t entry;
++		vm_object_t object;
++		if (!vm_map_lookup_entry(map, addr, &entry) || entry->is_sub_map) {
++			break;
++		}
++		object = VME_OBJECT(entry);
++		if (object != VM_OBJECT_NULL) {
++			vm_object_lock(object);
++		}
++		while (object != VM_OBJECT_NULL) {
++			vm_object_t next = object->shadow;
++			boolean_t vnode = object->pager != MEMORY_OBJECT_NULL &&
++			    vnode_pager_lookup_vnode(object->pager) != NULL;
++			if (next != VM_OBJECT_NULL) {
++				vm_object_lock(next);
++			}
++			vm_object_unlock(object);
++			if (vnode) {
++				backed = TRUE;
++				if (next != VM_OBJECT_NULL) {
++					vm_object_unlock(next);
++				}
++				break;
++			}
++			object = next;
++		}
++		addr = entry->vme_end;
++	}
++	vm_map_unlock_read(map);
++	vm_map_deallocate(map);
++	return backed;
++}

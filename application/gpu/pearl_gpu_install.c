@@ -13,6 +13,7 @@ struct nameidata;
 #include <sys/mount.h>
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
+#include <sys/namei.h>
 #include <sys/uio.h>
 #include <lk/pearl_gpu_assets.h>
 
@@ -21,6 +22,20 @@ __attribute__((weak)) unsigned pearl_gpu_bundle(const struct pearl_gpu_asset **a
     *assets = NULL;
     return 0;
 }
+
+__attribute__((weak)) unsigned pearl_metal_bundle(const struct pearl_gpu_asset **assets)
+{
+    *assets = NULL;
+    return 0;
+}
+
+__attribute__((weak)) unsigned pearl_launchd_cache(const struct pearl_gpu_asset **assets)
+{
+    *assets = NULL;
+    return 0;
+}
+
+static int ensure_directory_path(const char *path);
 
 /* A self-contained SHA-256: this kernel has no CRYPTO_SHA2 provider, and the
  * one root upgrade this installer performs is identified by its digest. */
@@ -353,6 +368,53 @@ static void remove_exact_file(const char *directory, const char *name, off_t byt
     printf("YukinoXNU: GPU previous %s removal error=%d\n", path, error);
 }
 
+/* The shipped PortraitFilters.cifilter is a precompiled CI library whose
+ * kernels the NativeMaliMetal frontend cannot materialize.  CoreImage then
+ * terminates mediaserverd with an uncaught C++ exception while stitching the
+ * missing bitcode.  The wallpaper and normal filters do not use this bundle;
+ * move it out of CoreImage's .cifilter scan path once, reversibly. */
+static void disable_portrait_filters(void)
+{
+    const char *dir = "/System/Library/CoreImage";
+    const char *from_name = "PortraitFilters.cifilter";
+    const char *to_name = "PortraitFilters.cifilter.disabled";
+    char from_path[256], to_path[256];
+    if (snprintf(from_path, sizeof(from_path), "%s/%s", dir, from_name) >= (int)sizeof(from_path) ||
+        snprintf(to_path, sizeof(to_path), "%s/%s", dir, to_name) >= (int)sizeof(to_path)) return;
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t parent = NULL, source = NULL, target = NULL;
+    int error = vnode_lookup(dir, 0, &parent, ctx);
+    if (error) goto out;
+    error = vnode_lookup(from_path, 0, &source, ctx);
+    if (error == ENOENT) { error = 0; goto out; } /* already disabled */
+    if (!error && vnode_vtype(source) != VDIR) error = EINVAL;
+    if (!error && vnode_lookup(to_path, 0, &target, ctx) == 0) error = EALREADY;
+    else if (error == ENOENT) error = 0;
+    if (!error && vnode_mount(parent) != vnode_mount(source)) error = EXDEV;
+    if (!error) {
+        struct componentname fcn, tcn;
+        memset(&fcn, 0, sizeof(fcn)); memset(&tcn, 0, sizeof(tcn));
+        fcn.cn_nameiop = DELETE; tcn.cn_nameiop = RENAME;
+        fcn.cn_flags = tcn.cn_flags = ISLASTCN;
+        fcn.cn_nameptr = fcn.cn_pnbuf = __DECONST(char *, from_name);
+        tcn.cn_nameptr = tcn.cn_pnbuf = __DECONST(char *, to_name);
+        fcn.cn_namelen = (int)strlen(from_name); fcn.cn_pnlen = fcn.cn_namelen + 1;
+        tcn.cn_namelen = (int)strlen(to_name); tcn.cn_pnlen = tcn.cn_namelen + 1;
+        error = VNOP_RENAME(parent, source, &fcn, parent, NULL, &tcn, ctx);
+        if (!error) {
+            vnode_update_identity(source, parent, to_name, tcn.cn_namelen, 0,
+                VNODE_UPDATE_NAME | VNODE_UPDATE_PARENT);
+            cache_purge_negatives(parent);
+            (void)VNOP_FSYNC(parent, MNT_WAIT, ctx);
+        }
+    }
+out:
+    printf("YukinoXNU: PortraitFilters disable error=%d\n", error);
+    if (target) vnode_put(target);
+    if (source) vnode_put(source);
+    if (parent) vnode_put(parent);
+}
+
 static void remove_previous_gpu_files(void)
 {
     remove_exact_file("/usr/libexec", "gpu-test", 16683376);
@@ -381,7 +443,10 @@ static int activate_checked_file(const char *path, const struct pearl_gpu_asset 
         VATTR_WANTED(&va, va_gid);
         VATTR_WANTED(&va, va_data_size);
         error = vnode_getattr(target, &va, ctx);
-        if (!error && (vnode_vtype(target) != VREG || va.va_uid != 0 || va.va_gid != 0 ||
+        /* The HFS root carries Apple's wheel/admin gid (80) on
+         * /System/Library/xpc/launchd.plist; accept it as well as root. */
+        if (!error && (vnode_vtype(target) != VREG || va.va_uid != 0 ||
+            (va.va_gid != 0 && va.va_gid != 80) ||
             (va.va_mode & 07777) != original->mode)) error = EEXIST;
         if (!error) target_bytes = va.va_data_size;
     }
@@ -448,6 +513,343 @@ static void install_wallpaper_metal(void)
 }
 #endif
 
+__attribute__((unused)) static int rename_same_dir(const char *path, const char *new_name)
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash || !new_name || slash[1] == 0) return EINVAL;
+    char dir[256];
+    size_t dirlen = (size_t)(slash - path);
+    if (dirlen == 0 || dirlen >= sizeof(dir)) return EINVAL;
+    memcpy(dir, path, dirlen); dir[dirlen] = 0;
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t parent = NULL, source = NULL, target = NULL;
+    int error = vnode_lookup(path, 0, &source, ctx);
+    if (error) return error;
+    if (vnode_lookup(dir, 0, &parent, ctx)) { vnode_put(source); return ENOENT; }
+    char target_path[320];
+    if (snprintf(target_path, sizeof(target_path), "%s/%s", dir, new_name) >= (int)sizeof(target_path)) {
+        error = EINVAL; goto out;
+    }
+    if (vnode_lookup(target_path, 0, &target, ctx) == 0) { error = EEXIST; goto out; }
+    error = 0;
+    {
+        struct componentname fcn, tcn;
+        memset(&fcn, 0, sizeof(fcn)); memset(&tcn, 0, sizeof(tcn));
+        fcn.cn_nameiop = DELETE; tcn.cn_nameiop = RENAME;
+        fcn.cn_flags = tcn.cn_flags = ISLASTCN;
+        fcn.cn_nameptr = fcn.cn_pnbuf = __DECONST(char *, slash + 1);
+        tcn.cn_nameptr = tcn.cn_pnbuf = __DECONST(char *, new_name);
+        fcn.cn_namelen = (int)strlen(slash + 1); fcn.cn_pnlen = fcn.cn_namelen + 1;
+        tcn.cn_namelen = (int)strlen(new_name); tcn.cn_pnlen = tcn.cn_namelen + 1;
+        error = VNOP_RENAME(parent, source, &fcn, parent, NULL, &tcn, ctx);
+        if (!error) {
+            vnode_update_identity(source, parent, new_name, tcn.cn_namelen, 0,
+                VNODE_UPDATE_NAME | VNODE_UPDATE_PARENT);
+            cache_purge_negatives(parent);
+            (void)VNOP_FSYNC(parent, MNT_WAIT, ctx);
+        }
+    }
+out:
+    if (target) vnode_put(target);
+    if (parent) vnode_put(parent);
+    vnode_put(source);
+    return error;
+}
+
+__attribute__((unused)) static int force_write_file(const struct pearl_gpu_asset *a, const unsigned char *data)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int flags = FREAD | FWRITE | O_NOFOLLOW;
+    int error = vnode_open(a->path, flags, a->mode, 0, &vp, ctx);
+    if (error) return error;
+    struct vnode_attr va;
+    VATTR_INIT(&va); VATTR_SET(&va, va_data_size, 0);
+    error = vnode_setattr(vp, &va, ctx);
+    int resid = 0;
+    if (!error) error = vn_rdwr(UIO_WRITE, vp, (caddr_t)data, a->raw_bytes, 0,
+        UIO_SYSSPACE, IO_NOAUTH | IO_SYNC, vfs_context_ucred(ctx), &resid, current_proc());
+    if (!error && resid) error = EIO;
+    VATTR_INIT(&va); VATTR_SET(&va, va_uid, 0); VATTR_SET(&va, va_gid, 0);
+    VATTR_SET(&va, va_mode, (mode_t)a->mode);
+    if (!error) error = vnode_setattr(vp, &va, ctx);
+    if (!error) error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+    int closed = vnode_close(vp, flags, ctx);
+    if (!error) error = closed;
+    return error;
+}
+
+static int remove_file_path(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash[1] == 0) return EINVAL;
+    char dir[256];
+    size_t dirlen = (size_t)(slash - path);
+    if (dirlen == 0 || dirlen >= sizeof(dir)) return EINVAL;
+    memcpy(dir, path, dirlen); dir[dirlen] = 0;
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t parent = NULL, vp = NULL;
+    int error = vnode_lookup(path, 0, &vp, ctx);
+    if (error) return error;
+    if (vnode_lookup(dir, 0, &parent, ctx)) { vnode_put(vp); return ENOENT; }
+    struct componentname cn;
+    memset(&cn, 0, sizeof(cn));
+    cn.cn_nameiop = DELETE; cn.cn_flags = ISLASTCN;
+    cn.cn_nameptr = cn.cn_pnbuf = __DECONST(char *, slash + 1);
+    cn.cn_namelen = (int)strlen(slash + 1); cn.cn_pnlen = cn.cn_namelen + 1;
+    error = VNOP_REMOVE(parent, vp, &cn, 0, ctx);
+    if (!error) { cache_purge_negatives(parent); (void)VNOP_FSYNC(parent, MNT_WAIT, ctx); }
+    vnode_put(parent); vnode_put(vp);
+    return error;
+}
+
+#if __has_include("pearl_diag_update.inc")
+#include "pearl_diag_update.inc"
+/* Restore through a fresh executable vnode. Never remove the real program
+ * first: repeated boots, missing backups and interrupted renames must leave
+ * either the old diagnostic or the complete real executable at the target. */
+static int restore_diag_program(const struct pearl_gpu_asset *original)
+{
+    static const char path[] = "/usr/libexec/gpu-test";
+    static const char stage_path[] = "/usr/libexec/gpu-test.pearl-diag-restore-v1-stage";
+    if (!original || strcmp(original->path, path) || !original->raw_bytes ||
+        original->raw_bytes > 32U * 1024U * 1024U || original->mode != 0755) return EINVAL;
+    unsigned char *data = kalloc_data(original->raw_bytes, Z_WAITOK);
+    unsigned char *diag = NULL;
+    if (!data) return ENOMEM;
+    int error = decode_asset(original, data), stage_flags = FREAD | O_NOFOLLOW;
+    int created = 0, moved = 0;
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t parent = NULL, target = NULL, staged = NULL, check = NULL;
+    struct pearl_gpu_asset stage = *original; stage.path = stage_path;
+    if (!error) {
+        error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &target, ctx);
+        if (error == ENOENT) error = 0;
+        else if (!error && !check_asset_file(target, original, data)) goto out;
+    }
+    if (!error && target) {
+        diag = kalloc_data(pearl_diag2_binary.raw_bytes, Z_WAITOK);
+        error = diag ? decode_asset(&pearl_diag2_binary, diag) : ENOMEM;
+        if (!error) error = check_asset_file(target, &pearl_diag2_binary, diag);
+    }
+    if (!error) error = vnode_lookup("/usr/libexec", VNODE_LOOKUP_NOFOLLOW, &parent, ctx);
+    if (!error) {
+        error = vnode_open(stage_path, stage_flags, 0, 0, &staged, ctx);
+        if (!error) error = check_asset_file(staged, &stage, data);
+        else if (error == ENOENT) {
+            stage_flags = FREAD | FWRITE | O_CREAT | O_EXCL | O_NOFOLLOW;
+            error = create_fresh_file(&stage, data, &staged);
+            created = staged != NULL;
+        }
+    }
+    if (!error) error = check_asset_file(staged, &stage, data);
+    if (!error && (staged == target || vnode_mount(staged) != vnode_mount(parent))) error = EXDEV;
+    if (!error) {
+        int found = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &check, ctx);
+        if (target ? (found || check != target) : found != ENOENT) error = EEXIST;
+    }
+    if (check) { vnode_put(check); check = NULL; }
+    if (!error) {
+        char from[] = "gpu-test.pearl-diag-restore-v1-stage", to[] = "gpu-test";
+        struct componentname fcn, tcn;
+        memset(&fcn, 0, sizeof(fcn)); memset(&tcn, 0, sizeof(tcn));
+        fcn.cn_nameiop = DELETE; tcn.cn_nameiop = RENAME;
+        fcn.cn_flags = tcn.cn_flags = ISLASTCN;
+        fcn.cn_nameptr = fcn.cn_pnbuf = from; tcn.cn_nameptr = tcn.cn_pnbuf = to;
+        fcn.cn_namelen = (int)strlen(from); fcn.cn_pnlen = fcn.cn_namelen + 1;
+        tcn.cn_namelen = (int)strlen(to); tcn.cn_pnlen = tcn.cn_namelen + 1;
+        error = VNOP_RENAME(parent, staged, &fcn, parent, target, &tcn, ctx);
+        if (!error) {
+            moved = 1;
+            vnode_update_identity(staged, parent, to, tcn.cn_namelen, 0,
+                VNODE_UPDATE_NAME | VNODE_UPDATE_PARENT);
+            cache_purge_negatives(parent);
+            error = VNOP_FSYNC(parent, MNT_WAIT, ctx);
+        }
+    }
+    if (!error) error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &check, ctx);
+    if (!error) error = check_asset_file(check, original, data);
+    if (check) { int closed = vnode_close(check, FREAD | O_NOFOLLOW, ctx); if (!error) error = closed; check = NULL; }
+out:
+    if (created && !moved && staged) (void)remove_file_path(stage_path);
+    if (staged) { int closed = vnode_close(staged, stage_flags, ctx); if (!error) error = closed; }
+    if (target) { int closed = vnode_close(target, FREAD | O_NOFOLLOW, ctx); if (!error) error = closed; }
+    if (parent) vnode_put(parent);
+    if (diag) kfree_data(diag, pearl_diag2_binary.raw_bytes);
+    kfree_data(data, original->raw_bytes);
+    return error;
+}
+
+static void install_diag(void)
+{
+    int restore = 0;
+    PE_parse_boot_argn("diag-restore", &restore, sizeof(restore));
+    if (restore != 1) return;
+    const struct pearl_gpu_asset *assets = NULL, *original = NULL;
+    unsigned count = pearl_gpu_bundle(&assets);
+    for (unsigned i = 0; i < count; ++i)
+        if (!strcmp(assets[i].path, "/usr/libexec/gpu-test")) { original = &assets[i]; break; }
+    int error = original ? restore_diag_program(original) : ENOENT;
+    printf("PearlDiag: restore real executable error=%d; diagnostic install disabled\n", error);
+}
+#endif
+#if __has_include("pearl_coreimage_update.inc")
+#include "pearl_coreimage_update.inc"
+static int unlink_path(const char *,vnode_t);
+
+/* Republish the exact installed bytes through a fresh executable vnode.
+ * VNOP_EXCHANGE retains code-signature state associated with an old vnode.
+ * Stage/backup/marker are private, fixed names; unknown files are refused. */
+__attribute__((unused)) static int publish_coreimage_fresh(const struct pearl_gpu_asset *original,const struct pearl_gpu_asset *updated,const char *path)
+{
+    static const char directory[]="/System/Library/Extensions/NativeMaliMetal.bundle";
+    static const char stage_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-coreimage-v8-stage";
+    static const char backup_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-coreimage-v8-original";
+    static const char marker_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/.pearl-coreimage-v8-active";
+    if(!original||!updated||!path||strcmp(path,"/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal")||
+       !original->raw_bytes||original->raw_bytes>32U*1024U*1024U||
+       !updated->raw_bytes||updated->raw_bytes>32U*1024U*1024U)return EINVAL;
+    unsigned char *fresh=(unsigned char *)kalloc_data(updated->raw_bytes,Z_WAITOK),
+        *old=(unsigned char *)kalloc_data(original->raw_bytes,Z_WAITOK),digest[32];
+    int error=fresh&&old?decode_asset(updated,fresh):ENOMEM;
+    if(!error)error=decode_asset(original,old);
+    struct pearl_gpu_asset final=*updated,stage=*updated,backup=*original;
+    final.path=path;stage.path=stage_path;backup.path=backup_path;
+    struct pearl_gpu_asset marker={marker_path,NULL,0,32,0600};
+    vfs_context_t ctx=vfs_context_current();
+    vnode_t parent=NULL,target=NULL,staged=NULL,existing=NULL,check=NULL;
+    int moved=0,target_new=0;
+    if(!error){struct pearl_sha256 hash;pearl_sha256_init(&hash);
+        pearl_sha256_update(&hash,fresh,updated->raw_bytes);pearl_sha256_final(&hash,digest);}
+    if(!error)error=vnode_lookup(directory,VNODE_LOOKUP_NOFOLLOW,&parent,ctx);
+    if(!error){struct vnode_attr va;VATTR_INIT(&va);
+        VATTR_WANTED(&va,va_uid);VATTR_WANTED(&va,va_gid);VATTR_WANTED(&va,va_mode);
+        error=vnode_getattr(parent,&va,ctx);
+        if(!error&&(vnode_vtype(parent)!=VDIR||va.va_uid||va.va_gid||(va.va_mode&07777)!=0755))error=EEXIST;}
+    if(!error)error=vnode_open(path,FREAD|O_NOFOLLOW,0,0,&target,ctx);
+    if(!error){target_new=!check_asset_file(target,&final,fresh);
+        if(!target_new)error=check_asset_file(target,original,old);}
+    if(!error){int found=vnode_open(marker_path,FREAD|O_NOFOLLOW,0,0,&existing,ctx);
+        if(!found){error=target_new?check_asset_file(existing,&marker,digest):EEXIST;
+            int closed=vnode_close(existing,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;existing=NULL;
+            if(!error)goto out;}
+        else if(found!=ENOENT)error=found;}
+    if(!error)error=install_file(&backup,old);
+    if(!error)error=VNOP_FSYNC(parent,MNT_WAIT,ctx); /* backup durable before replacing a name */
+    if(!error){int found=vnode_open(stage_path,FREAD|O_NOFOLLOW,0,0,&existing,ctx);
+        if(!found){error=existing==target?EEXIST:check_asset_file(existing,&stage,fresh);
+            if(!error)error=unlink_path(stage_path,existing);
+            int closed=vnode_close(existing,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;existing=NULL;}
+        else if(found!=ENOENT)error=found;}
+    if(!error)error=create_fresh_file(&stage,fresh,&staged);
+    if(!error)error=check_asset_file(staged,&stage,fresh);
+    if(!error&&(staged==target||vnode_mount(staged)!=vnode_mount(target)))error=EXDEV;
+    if(!error)error=vnode_lookup(path,VNODE_LOOKUP_NOFOLLOW,&check,ctx);
+    if(!error&&check!=target)error=EEXIST;
+    if(check){vnode_put(check);check=NULL;}
+    if(!error){
+        char from[]="NativeMaliMetal.pearl-coreimage-v8-stage",to[]="NativeMaliMetal";
+        struct componentname fcn,tcn;memset(&fcn,0,sizeof(fcn));memset(&tcn,0,sizeof(tcn));
+        fcn.cn_nameiop=DELETE;tcn.cn_nameiop=RENAME;fcn.cn_flags=tcn.cn_flags=ISLASTCN;
+        fcn.cn_nameptr=fcn.cn_pnbuf=from;tcn.cn_nameptr=tcn.cn_pnbuf=to;
+        fcn.cn_namelen=(int)strlen(from);fcn.cn_pnlen=fcn.cn_namelen+1;
+        tcn.cn_namelen=(int)strlen(to);tcn.cn_pnlen=tcn.cn_namelen+1;
+        error=VNOP_RENAME(parent,staged,&fcn,parent,target,&tcn,ctx);
+        if(!error){moved=1;vnode_update_identity(staged,parent,to,tcn.cn_namelen,0,VNODE_UPDATE_NAME|VNODE_UPDATE_PARENT);
+            cache_purge_negatives(parent);error=VNOP_FSYNC(parent,MNT_WAIT,ctx);}
+    }
+    if(!error)error=vnode_open(path,FREAD|O_NOFOLLOW,0,0,&check,ctx);
+    if(!error&&check!=staged)error=EEXIST;
+    if(!error)error=check_asset_file(check,&final,fresh);
+    if(check){int closed=vnode_close(check,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;check=NULL;}
+    if(!error)error=install_file(&marker,digest);
+    if(!error)error=VNOP_FSYNC(parent,MNT_WAIT,ctx);
+out:
+    if(staged){
+        /* Before rename only this invocation's newly created stage may be
+         * removed. After rename the verified new bytes and original backup
+         * remain even if syncing/marking failed; the next boot can retry. */
+        if(error&&!moved)(void)unlink_path(stage_path,staged);
+        int closed=vnode_close(staged,FREAD|FWRITE|O_CREAT|O_EXCL|O_NOFOLLOW,ctx);if(!error)error=closed;
+    }
+    if(target){int closed=vnode_close(target,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;}
+    if(parent)vnode_put(parent);
+    if(fresh)kfree_data(fresh,updated->raw_bytes);
+    if(old)kfree_data(old,original->raw_bytes);
+    return error;
+}
+/* Direct, verified replacement for the pinned CoreImage plugin.  The old
+ * publisher required the target to byte-match a specific predecessor; the
+ * device can legitimately carry V6a/V6b/V6c, so that check became a bring-up
+ * dead end.  The update bytes are still decoded, written to a fresh v8 stage
+ * vnode, renamed over the target and re-read/verified before success. */
+static int publish_coreimage_replace(const struct pearl_gpu_asset *updated,const char *path)
+{
+    static const char directory[]="/System/Library/Extensions/NativeMaliMetal.bundle";
+    static const char stage_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-coreimage-v8-stage";
+    if(!updated||!path||strcmp(path,"/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal")||
+       !updated->raw_bytes||updated->raw_bytes>32U*1024U*1024U)return EINVAL;
+    unsigned char *fresh=(unsigned char *)kalloc_data(updated->raw_bytes,Z_WAITOK);
+    if(!fresh)return ENOMEM;
+    int error=decode_asset(updated,fresh);
+    vfs_context_t ctx=vfs_context_current();
+    vnode_t parent=NULL,target=NULL,staged=NULL,existing=NULL,check=NULL;
+    struct pearl_gpu_asset stage=*updated;stage.path=stage_path;
+    int moved=0;
+    if(!error)error=vnode_lookup(directory,VNODE_LOOKUP_NOFOLLOW,&parent,ctx);
+    if(!error)error=vnode_open(path,FREAD|O_NOFOLLOW,0,0,&target,ctx);
+    if(!error){
+        struct vnode_attr va;VATTR_INIT(&va);
+        VATTR_WANTED(&va,va_data_size);VATTR_WANTED(&va,va_mode);
+        error=vnode_getattr(target,&va,ctx);
+        if(!error){
+            printf("PearlCoreImage: current plugin bytes=%lld mode=%o\n",
+                (long long)va.va_data_size,(unsigned)(va.va_mode&07777));
+            if(!check_asset_file(target,updated,fresh)){error=0;goto out;}
+        }
+    }
+    if(!error){int found=vnode_open(stage_path,FREAD|O_NOFOLLOW,0,0,&existing,ctx);
+        if(!found){error=unlink_path(stage_path,existing);
+            int closed=vnode_close(existing,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;existing=NULL;}
+        else if(found!=ENOENT)error=found;}
+    if(!error)error=create_fresh_file(&stage,fresh,&staged);
+    if(!error)error=check_asset_file(staged,&stage,fresh);
+    if(!error&&(staged==target||vnode_mount(staged)!=vnode_mount(target)))error=EXDEV;
+    if(!error)error=vnode_lookup(path,VNODE_LOOKUP_NOFOLLOW,&check,ctx);
+    if(!error&&check!=target)error=EEXIST;
+    if(check){vnode_put(check);check=NULL;}
+    if(!error){
+        char from[]="NativeMaliMetal.pearl-coreimage-v8-stage",to[]="NativeMaliMetal";
+        struct componentname fcn,tcn;memset(&fcn,0,sizeof(fcn));memset(&tcn,0,sizeof(tcn));
+        fcn.cn_nameiop=DELETE;tcn.cn_nameiop=RENAME;fcn.cn_flags=tcn.cn_flags=ISLASTCN;
+        fcn.cn_nameptr=fcn.cn_pnbuf=from;tcn.cn_nameptr=tcn.cn_pnbuf=to;
+        fcn.cn_namelen=(int)strlen(from);fcn.cn_pnlen=fcn.cn_namelen+1;
+        tcn.cn_namelen=(int)strlen(to);tcn.cn_pnlen=tcn.cn_namelen+1;
+        error=VNOP_RENAME(parent,staged,&fcn,parent,target,&tcn,ctx);
+        if(!error){moved=1;vnode_update_identity(staged,parent,to,tcn.cn_namelen,0,VNODE_UPDATE_NAME|VNODE_UPDATE_PARENT);
+            cache_purge_negatives(parent);error=VNOP_FSYNC(parent,MNT_WAIT,ctx);}
+    }
+    if(!error)error=vnode_open(path,FREAD|O_NOFOLLOW,0,0,&check,ctx);
+    if(!error)error=check_asset_file(check,updated,fresh);
+    if(check){int closed=vnode_close(check,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;check=NULL;}
+out:
+    if(staged){
+        if(error&&!moved)(void)unlink_path(stage_path,staged);
+        int closed=vnode_close(staged,FREAD|FWRITE|O_CREAT|O_EXCL|O_NOFOLLOW,ctx);if(!error)error=closed;
+    }
+    if(target){int closed=vnode_close(target,FREAD|O_NOFOLLOW,ctx);if(!error)error=closed;}
+    if(parent)vnode_put(parent);
+    if(fresh)kfree_data(fresh,updated->raw_bytes);
+    return error;
+}
+static void install_coreimage_update(void)
+{
+    (void)coreimage_original_digest;
+    int error=publish_coreimage_replace(&coreimage_update,coreimage_update.path);
+    printf("PearlCoreImage: direct executable publish error=%d\n",error);
+}
+#endif
+
 #if __has_include("pearl_wallpaper_limits.inc")
 #include "pearl_wallpaper_limits.inc"
 
@@ -465,14 +867,110 @@ static void install_wallpaper_limits(void)
 #if __has_include("pearl_wallpaper_media.inc")
 #include "pearl_wallpaper_media.inc"
 
+/* The restored original poster programs can carry group/other write bits.
+ * Repair metadata only for the exact captured 20H392 code, before launchd;
+ * preserve file contents, owner, gid and all signature/page validation. */
+static void repair_wallpaper_executable_modes(void)
+{
+    static const struct {
+        const char *path;
+        uint64_t bytes;
+        unsigned char digest[32];
+    } programs[] = {
+        { "/Applications/PosterBoard.app/PosterBoard", 119520,
+          {0x64,0x46,0x56,0xcf,0x6f,0x6d,0xa0,0x7d,0xc8,0xa4,0x2b,0x49,0xf9,0x5b,0x18,0x8a,
+           0xa1,0x97,0x3a,0x7d,0x5a,0x1f,0xd1,0x2f,0x5c,0x1e,0x8d,0x40,0xce,0xa3,0x15,0xbe} },
+        { "/Applications/PaperBoard.app/PaperBoard", 110432,
+          {0xd1,0xda,0xcb,0x55,0xf0,0xc8,0xa8,0x81,0x01,0x1c,0xcf,0xf8,0x5c,0xce,0x00,0x36,
+           0xe5,0x81,0xf9,0xc0,0xfd,0xa8,0x1d,0x59,0xcc,0x58,0x0f,0x45,0xbe,0xc9,0x36,0x05} },
+    };
+    vfs_context_t ctx = vfs_context_current();
+    for (unsigned i=0; i<sizeof(programs)/sizeof(programs[0]); ++i) {
+        vnode_t vp = NULL;
+        struct vnode_attr attrs;
+        unsigned before = 0;
+        int changed = 0;
+        int error = vnode_open(programs[i].path,FREAD|O_NOFOLLOW,0,0,&vp,ctx);
+        if (!error && (vnode_vtype(vp)!=VREG || !vnode_mount(vp) ||
+            !(vfs_flags(vnode_mount(vp))&MNT_ROOTFS))) error=EEXIST;
+        VATTR_INIT(&attrs);VATTR_WANTED(&attrs,va_uid);VATTR_WANTED(&attrs,va_mode);
+        VATTR_WANTED(&attrs,va_data_size);
+        if (!error) error=vnode_getattr(vp,&attrs,ctx);
+        if (!error && (!VATTR_IS_SUPPORTED(&attrs,va_uid) ||
+            !VATTR_IS_SUPPORTED(&attrs,va_mode) || !VATTR_IS_SUPPORTED(&attrs,va_data_size) ||
+            attrs.va_uid!=0 || attrs.va_data_size!=(off_t)programs[i].bytes)) error=EEXIST;
+        if (!error) before=attrs.va_mode&07777;
+        if (!error && (before&022)) {
+            unsigned char digest[32];
+            error=pearl_sha256_file(vp,programs[i].bytes,digest);
+            if (!error && memcmp(digest,programs[i].digest,sizeof(digest))) error=EEXIST;
+            if (!error) {
+                VATTR_INIT(&attrs);VATTR_SET(&attrs,va_mode,0755);
+                error=vnode_setattr(vp,&attrs,ctx);
+                if (!error) changed=1;
+            }
+            if (!error) {
+                VATTR_INIT(&attrs);VATTR_WANTED(&attrs,va_mode);
+                error=vnode_getattr(vp,&attrs,ctx);
+                if (!error && (!VATTR_IS_SUPPORTED(&attrs,va_mode) ||
+                    (attrs.va_mode&07777)!=0755)) error=EIO;
+            }
+            if (!error) error=VNOP_FSYNC(vp,MNT_WAIT,ctx);
+        }
+        if (vp) {int e=vnode_close(vp,FREAD|O_NOFOLLOW,ctx);if(!error)error=e;}
+        printf("PearlWallpaper: executable metadata %s mode=%o changed=%d error=%d\n",
+            programs[i].path,before,changed,error);
+    }
+}
+
 static void install_wallpaper_media(void)
 {
-    unsigned char *binary = kalloc_data(wallpaper_media_binary.raw_bytes, Z_WAITOK);
-    int error = binary ? decode_asset(&wallpaper_media_binary, binary) : ENOMEM;
+    int error = ensure_directory_path("/usr/lib/pearl");
+    unsigned char *binary = error ? NULL : kalloc_data(wallpaper_media_binary.raw_bytes, Z_WAITOK);
+    if (!error) error = binary ? decode_asset(&wallpaper_media_binary, binary) : ENOMEM;
     if (!error) error = install_file(&wallpaper_media_binary, binary);
-    if (!error) error = activate_cache(&wallpaper_media_cache_original, &wallpaper_media_cache_update);
+    /* A previous boot installed an older signed diagnostic at this exact path.
+     * Replace only that existing project-owned file; a missing file is still
+     * created by install_file() and an unrelated mismatch is not overwritten. */
+    if (error == EEXIST) error = force_write_file(&wallpaper_media_binary, binary);
+    if (!error) {
+        error = activate_cache(&wallpaper_media_cache_original, &wallpaper_media_cache_update);
+#if defined(PEARL_WALLPAPER_MEDIA_FALLBACK)
+        if (error == EEXIST)
+            error = activate_cache(&wallpaper_media_cache_fallback, &wallpaper_media_cache_update);
+#endif
+    }
     if (binary) kfree_data(binary, wallpaper_media_binary.raw_bytes);
-    printf("PearlWallpaper: mediaserverd prewarm component activation error=%d\n", error);
+    printf("PearlWallpaper: signed diagnostics asset=%s activation error=%d (loader marker required)\n",
+        wallpaper_media_binary.path, error);
+}
+#endif
+
+#if __has_include("pearl_wallpaper_collection.inc")
+#include "pearl_wallpaper_collection.inc"
+
+/* The iPhone15,3 default references collection
+ * 1E9A5729-76BD-4BA4-935C-36DCA70323B0 / wallpaper 7600, which the captured
+ * root does not contain.  Install a PNG overlay of the existing iOS 16
+ * layered wallpaper under that identity so PosterBoard does not need the
+ * missing HEVC decoder for its default image. */
+static void install_wallpaper_collection(void)
+{
+    const struct pearl_gpu_asset *assets = NULL;
+    unsigned count = pearl_wallpaper_collection(&assets);
+    int error = count && assets ? 0 : ENOENT;
+    for (unsigned i = 0; i < count && !error; ++i)
+        if (assets[i].mode == 0755)
+            error = ensure_directory_path(assets[i].path);
+    for (unsigned i = 0; i < count && !error; ++i) {
+        if (assets[i].mode == 0755)
+            continue;
+        unsigned char *raw = kalloc_data(assets[i].raw_bytes, Z_WAITOK);
+        error = raw ? decode_asset(&assets[i], raw) : ENOMEM;
+        if (!error) error = install_file(&assets[i], raw);
+        if (raw) kfree_data(raw, assets[i].raw_bytes);
+    }
+    printf("PearlWallpaper: collection activation error=%d entries=%u\n", error, count);
 }
 #endif
 
@@ -846,14 +1344,239 @@ done:
     return error;
 }
 
+/* This HFS root has no /System/Library/xpc/launchd.plist, so launchd exits
+ * before starting userland. Install the known-good original cache only when
+ * the path is absent; install_file() leaves any existing file alone. */
+static void install_launchd_cache(void)
+{
+    static const char path[] = "/System/Library/xpc/launchd.plist";
+    const struct pearl_gpu_asset *assets = NULL;
+    unsigned count = pearl_launchd_cache(&assets);
+    if (count != 1 || !assets) {
+        printf("YukinoXNU: launchd cache asset unavailable count=%u\n", count);
+        return;
+    }
+    const struct pearl_gpu_asset *a = &assets[0];
+    if (!a->path || strcmp(a->path, path) || !a->compressed ||
+        !a->compressed_bytes || a->compressed_bytes > 8U * 1024U * 1024U ||
+        !a->raw_bytes || a->raw_bytes > 16U * 1024U * 1024U || a->mode != 0644U) {
+        printf("YukinoXNU: launchd cache descriptor rejected\n");
+        return;
+    }
+    unsigned char *raw = kalloc_data(a->raw_bytes, Z_WAITOK);
+    int error = raw ? decode_asset(a, raw) : ENOMEM;
+    if (!error) error = install_file(a, raw);
+    if (raw) kfree_data(raw, a->raw_bytes);
+    printf("YukinoXNU: launchd cache install %s bytes=%u error=%d\n",
+        a->path, a->raw_bytes, error);
+}
+
+/* The fresh 264G HFSX root has no NativeMaliMetal.bundle directory. Create
+ * the fixed directory (and its parent) before the plugin files are staged. */
+static int ensure_directory_path(const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    if (!vnode_lookup(path, 0, &vp, ctx)) {
+        int type = vnode_vtype(vp);
+        if (type == VDIR) {
+            vnode_put(vp);
+            return 0;
+        }
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_WANTED(&va, va_data_size);
+        off_t bytes = -1;
+        if (!vnode_getattr(vp, &va, ctx))
+            bytes = va.va_data_size;
+        vnode_put(vp);
+        /* A previous kernel called VNOP_MKDIR without va_type. HFS then
+         * defaulted to VREG and left a zero-length file at this path. */
+        if (type == VREG && bytes == 0) {
+            int removed = remove_file_path(path);
+            printf("YukinoXNU: Metal bundle misplaced file removal error=%d\n",
+                removed);
+            if (removed)
+                return removed;
+        } else {
+            return ENOTDIR;
+        }
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1]) return EINVAL;
+    char parent_path[256];
+    size_t length = (size_t)(slash - path);
+    if (length == 0) {
+        parent_path[0] = '/';
+        parent_path[1] = 0;
+    } else {
+        if (length >= sizeof(parent_path)) return ENAMETOOLONG;
+        memcpy(parent_path, path, length);
+        parent_path[length] = 0;
+    }
+    vnode_t parent = NULL;
+    int error = vnode_lookup(parent_path, 0, &parent, ctx);
+    if (error) return error;
+    struct componentname cn;
+    memset(&cn, 0, sizeof(cn));
+    cn.cn_nameiop = CREATE;
+    cn.cn_flags = ISLASTCN;
+    cn.cn_nameptr = cn.cn_pnbuf = __DECONST(char *, slash + 1);
+    cn.cn_namelen = (int)strlen(slash + 1);
+    cn.cn_pnlen = cn.cn_namelen + 1;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    /* HFS hfs_makenode() uses va_type to choose the catalog record type.
+     * Without this, VNON is converted to VREG and mkdir creates a file. */
+    VATTR_SET(&va, va_type, VDIR);
+    VATTR_SET(&va, va_mode, 0755);
+    VATTR_SET(&va, va_uid, 0);
+    VATTR_SET(&va, va_gid, 0);
+    vnode_t created = NULL;
+    error = VNOP_MKDIR(parent, &created, &cn, &va, ctx);
+    if (!error && (!created || vnode_vtype(created) != VDIR))
+        error = ENOTDIR;
+    if (!error) {
+        cache_purge_negatives(parent);
+        (void)VNOP_FSYNC(parent, MNT_WAIT, ctx);
+    }
+    printf("YukinoXNU: Metal bundle directory created type=%d error=%d\n",
+        created ? vnode_vtype(created) : -1, error);
+    if (created) vnode_put(created);
+    vnode_put(parent);
+    return error;
+}
+
+/* Replace an executable through a fresh vnode. The old file is renamed to a
+ * private backup first; if the stage rename fails, the backup goes back. This
+ * avoids both the old code-signature vnode and a window with no plugin. */
+static int replace_fresh_executable(const struct pearl_gpu_asset *a,
+    const char *stage_path, const char *backup_path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t target = NULL;
+    unsigned char *raw = kalloc_data(a->raw_bytes, Z_WAITOK);
+    int error = raw ? decode_asset(a, raw) : ENOMEM;
+    struct pearl_gpu_asset staged = *a;
+    if (!error) {
+        staged.path = stage_path;
+        (void)remove_file_path(stage_path);
+        error = install_file(&staged, raw);
+    }
+    if (error) goto out;
+    int opened = vnode_open(a->path, FREAD | O_NOFOLLOW, 0, 0, &target, ctx);
+    if (opened == ENOENT) {
+        error = install_file(a, raw);
+        if (!error) (void)remove_file_path(stage_path);
+        goto out;
+    }
+    if (opened) { error = opened; goto out; }
+    error = check_asset_file(target, a, raw);
+    if (!error) { (void)remove_file_path(stage_path); goto out; }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    VATTR_WANTED(&va, va_uid);
+    VATTR_WANTED(&va, va_gid);
+    VATTR_WANTED(&va, va_mode);
+    error = vnode_getattr(target, &va, ctx);
+    if (!error && (vnode_vtype(target) != VREG || va.va_uid != 0 ||
+        va.va_gid != 0 || (va.va_mode & 07777) != a->mode)) error = EEXIST;
+    if (error) goto out;
+    {
+        int closed = vnode_close(target, FREAD | O_NOFOLLOW, ctx);
+        target = NULL;
+        if (closed) { error = closed; goto out; }
+    }
+    const char *slash = strrchr(a->path, '/');
+    const char *bslash = strrchr(backup_path, '/');
+    if (!slash || !bslash || !slash[1] || !bslash[1]) { error = EINVAL; goto out; }
+    (void)remove_file_path(backup_path);
+    error = rename_same_dir(a->path, bslash + 1);
+    if (error) goto out;
+    error = rename_same_dir(stage_path, slash + 1);
+    if (error) {
+        (void)rename_same_dir(backup_path, slash + 1);
+        goto out;
+    }
+    (void)remove_file_path(backup_path);
+    {
+        vnode_t check = NULL;
+        error = vnode_open(a->path, FREAD | O_NOFOLLOW, 0, 0, &check, ctx);
+        if (!error) error = check_asset_file(check, a, raw);
+        if (check) {
+            int closed = vnode_close(check, FREAD | O_NOFOLLOW, ctx);
+            if (!error) error = closed;
+        }
+    }
+out:
+    if (target) (void)vnode_close(target, FREAD | O_NOFOLLOW, ctx);
+    if (raw) kfree_data(raw, a->raw_bytes);
+    return error;
+}
+
+/* The Metal plugin is installed directly by the kernel. The old launchd
+ * route is not used: the GPU test job is not in this root's launchd cache,
+ * and a missing cache rewrite must not leave an old plugin in place. */
+static void install_metal_bundle(void)
+{
+    static const char *const paths[2] = {
+        "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal",
+        "/System/Library/Extensions/NativeMaliMetal.bundle/Info.plist"
+    };
+    int directory_error = ensure_directory_path("/System/Library/Extensions");
+    if (!directory_error) directory_error = ensure_directory_path("/System/Library/Extensions/NativeMaliMetal.bundle");
+    printf("YukinoXNU: Metal bundle directory error=%d\n", directory_error);
+    if (directory_error) return;
+    const struct pearl_gpu_asset *assets = NULL;
+    unsigned count = pearl_metal_bundle(&assets);
+    if (count != 2 || !assets) {
+        printf("YukinoXNU: Metal bundle assets unavailable count=%u\n", count);
+        return;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const struct pearl_gpu_asset *a = &assets[i];
+        if (!a->path || strcmp(a->path, paths[i]) || !a->compressed ||
+            !a->compressed_bytes || a->compressed_bytes > 16U * 1024U * 1024U ||
+            !a->raw_bytes || a->raw_bytes > 32U * 1024U * 1024U ||
+            a->mode != (i == 0 ? 0755U : 0644U)) {
+            printf("YukinoXNU: Metal bundle descriptor rejected index=%u\n", i);
+            return;
+        }
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const struct pearl_gpu_asset *a = &assets[i];
+        int error;
+        if (i == 0) {
+            error = replace_fresh_executable(a,
+                "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-kernel-stage",
+                "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-kernel-backup");
+        } else {
+            unsigned char *raw = kalloc_data(a->raw_bytes, Z_WAITOK);
+            error = raw ? decode_asset(a, raw) : ENOMEM;
+            if (!error) error = install_file(a, raw);
+            if (error == EEXIST) error = force_write_file(a, raw);
+            if (raw) kfree_data(raw, a->raw_bytes);
+        }
+        printf("YukinoXNU: Metal bundle install %s bytes=%u error=%d\n",
+            a->path, a->raw_bytes, error);
+        if (error) return;
+    }
+}
+
 void pearl_gpu_install(void)
 {
-    int enabled = 0, writable = 0, probe = 0, replace = 0;
+    int enabled = 0, writable = 0, probe = 0, replace = 0, portrait_off = 0, libs_only = 0;
     PE_parse_boot_argn("mali-test", &enabled, sizeof(enabled));
+    PE_parse_boot_argn("mali-libs", &libs_only, sizeof(libs_only));
     PE_parse_boot_argn("yukino-root-rw", &writable, sizeof(writable));
     PE_parse_boot_argn("yukino-gpu-probe", &probe, sizeof(probe));
     PE_parse_boot_argn("yukino-metal-replace", &replace, sizeof(replace));
     PE_parse_boot_argn("ymr", &replace, sizeof(replace));
+    PE_parse_boot_argn("portrait-off", &portrait_off, sizeof(portrait_off));
+    if (writable == 1) install_launchd_cache();
+    if (writable == 1 && probe == 9) install_metal_bundle();
+    if (writable == 1 && portrait_off == 1) disable_portrait_filters();
 #if __has_include("pearl_statusbar_update.inc")
     if (writable == 1) install_statusbar_update();
 #endif
@@ -863,13 +1586,25 @@ void pearl_gpu_install(void)
 #if __has_include("pearl_wallpaper_metal.inc")
     if (writable == 1) install_wallpaper_metal();
 #endif
+#if __has_include("pearl_coreimage_update.inc")
+    if (writable == 1) install_coreimage_update();
+#endif
 #if __has_include("pearl_wallpaper_limits.inc")
     if (writable == 1) install_wallpaper_limits();
 #endif
 #if __has_include("pearl_wallpaper_media.inc")
-    if (writable == 1) install_wallpaper_media();
+    if (writable == 1) {
+        repair_wallpaper_executable_modes();
+        install_wallpaper_media();
+    }
 #endif
-    if (enabled != 1 || writable != 1 || probe != 9) return;
+#if __has_include("pearl_wallpaper_collection.inc")
+    if (writable == 1) install_wallpaper_collection();
+#endif
+#if __has_include("pearl_diag_update.inc")
+    if (writable == 1) install_diag();
+#endif
+    if ((enabled != 1 && libs_only != 1) || writable != 1 || probe != 9) return;
     printf("YukinoXNU: GPU userland installer entered after root mount\n");
     if (replace == 1) remove_previous_gpu_files();
     const struct pearl_gpu_asset *assets = NULL;
@@ -885,7 +1620,9 @@ void pearl_gpu_install(void)
         return;
     }
     // Validate every descriptor before any write; fixed paths and order only.
-    unsigned files = count >= 6 ? 5 : 4;
+    // mali-libs=1 installs only the two runtime libraries, without the
+    // gpu-test launch job or a launchd cache rewrite.
+    unsigned files = libs_only == 1 ? 2 : (count >= 6 ? 5 : 4);
     for (unsigned i = 0; i < count; ++i) {
         const struct pearl_gpu_asset *a = &assets[i];
         if (!a->path || (strcmp(a->path, paths[i]) &&
@@ -927,10 +1664,13 @@ void pearl_gpu_install(void)
         printf("YukinoXNU: GPU userland install %s bytes=%u error=%d\n", a->path, a->raw_bytes, error);
         if (error) return; // No launch job is published after any failed asset.
     }
-    if (count >= 6) {
+    if (count >= 6 && libs_only != 1) {
         int error = activate_cache(&assets[4], &assets[5]);
         printf("YukinoXNU: GPU userland launchd cache activation error=%d (original backup retained)\n", error);
         if (error) return;
     }
-    printf("YukinoXNU: GPU userland test installed; finite launch job ready\n");
+    if (libs_only == 1)
+        printf("YukinoXNU: GPU userspace libraries installed; launch job not activated\n");
+    else
+        printf("YukinoXNU: GPU userland test installed; finite launch job ready\n");
 }

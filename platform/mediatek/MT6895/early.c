@@ -205,6 +205,56 @@ void lk_platform_watchdog_diagnostic(const struct lk_fdt *tree)
 }
 #endif
 
+struct mt6895_serial_scan {
+    int firmware;
+    int android;
+    const unsigned char *value;
+    lk_u32 size;
+};
+
+static int mt6895_name_is(const char *name, const char *wanted)
+{
+    while (*name && *name == *wanted) {
+        ++name;
+        ++wanted;
+    }
+    return *name == *wanted;
+}
+
+static int mt6895_serial_visit(const struct lk_fdt_event *event, void *context)
+{
+    struct mt6895_serial_scan *scan = context;
+    if (event->type == LK_FDT_NODE_BEGIN && event->depth == 1) {
+        scan->firmware = mt6895_name_is(event->name, "firmware");
+        scan->android = 0;
+    } else if (event->type == LK_FDT_NODE_BEGIN && event->depth == 2) {
+        scan->android = scan->firmware && mt6895_name_is(event->name, "android");
+    } else if (event->type == LK_FDT_PROPERTY && event->depth == 2 &&
+               scan->android && mt6895_name_is(event->name, "serialno")) {
+        if (scan->value) return -1;
+        scan->value = event->value;
+        scan->size = event->size;
+    }
+    return 0;
+}
+
+static int mt6895_xnu_describe_serial(struct lk_adt_writer *w, const struct lk_fdt *tree)
+{
+    /* Stock Pearl LK passes this value in the live Android FDT. Keep it
+     * available as board metadata independently of the iOS product profile. */
+    struct mt6895_serial_scan scan = {0};
+    if (!tree || lk_fdt_visit(tree, mt6895_serial_visit, &scan) ||
+        scan.size < 2 || scan.size > 63 || scan.value[scan.size - 1]) return 0;
+    for (lk_u32 i = 0; i < scan.size - 1; ++i) {
+        unsigned char c = scan.value[i];
+        if ((c < '0' || c > '9') && (c < 'A' || c > 'Z') &&
+            (c < 'a' || c > 'z')) return 0;
+    }
+    return lk_adt_begin(w, "yukino-hardware") ||
+        lk_adt_property(w, "bootloader-serial", scan.value, scan.size) ||
+        lk_adt_end(w);
+}
+
 /* Publish the inherited framebuffer to the kernel's native console. Without
  * this node yukino_console_prepare() returns 0, the kernel skips its own text
  * console entirely and all kprintf/panic output stays invisible. */
@@ -228,7 +278,8 @@ static int mt6895_xnu_describe(struct lk_adt_writer *w, const struct lk_xnu_envi
         (env->root_partition && lk_adt_string(w, "root-partition", env->root_partition)) ||
         lk_adt_property(w, "read-only", &read_only, sizeof(read_only)) ||
         lk_adt_end(w)) return -1;
-    return lk_device_xnu_touch(w, env) || lk_device_xnu_power(w, env) ||
+    return mt6895_xnu_describe_serial(w, env->tree) ||
+        lk_device_xnu_touch(w, env) || lk_device_xnu_power(w, env) ||
         lk_device_xnu_wifi(w, env) || lk_device_xnu_gpu(w, env) || lk_device_xnu_scp(w, env);
 }
 

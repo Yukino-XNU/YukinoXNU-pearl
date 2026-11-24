@@ -121,6 +121,8 @@ static int vn_rdwr(int rw,vnode_t vp,char *bytes,int n,uint64_t offset,int,int f
 }
 static pearl_gpu_asset assets[8];static std::vector<unsigned char> compressed[8],raw[8];static unsigned asset_count=4;
 unsigned pearl_gpu_bundle(const pearl_gpu_asset **out){*out=assets;return scenario=="missing"?0:asset_count;}
+unsigned pearl_metal_bundle(const pearl_gpu_asset **out){*out=nullptr;return 0;}
+unsigned pearl_launchd_cache(const pearl_gpu_asset **out){*out=nullptr;return 0;}
 ACTUAL_ZALLOC
 ACTUAL_ZFREE
 ACTUAL_DECODE
@@ -143,8 +145,22 @@ ACTUAL_SYNC_PARENT
 ACTUAL_UPGRADE_PANVK
 /* Keep both replacement paths linked even when a scenario does not call them. */
 static const void *const pearl_installer_references[]={(const void *)&pearl_sha256_file,(const void *)&upgrade_root};
-/* The one-shot replacement path is device-only; the model stubs it. */
+/* The one-shot replacement and portrait paths are device-only; the model stubs them. */
 static void remove_previous_gpu_files(void){}
+static void disable_portrait_filters(void){}
+static int force_write_file(const pearl_gpu_asset*,const unsigned char*){return 0;}
+static int replace_fresh_executable(const pearl_gpu_asset*,const char*,const char*){return 0;}
+ACTUAL_INSTALL_LAUNCHD
+/* The test filesystem starts with the Metal parent directories available.
+ * Directory creation has its own boundary tests; this model exercises file
+ * validation/exchange ordering rather than XNU mkdir operations. */
+static int ensure_directory_path(const char *path)
+{
+    assert(!strcmp(path,"/System/Library/Extensions") ||
+        !strcmp(path,"/System/Library/Extensions/NativeMaliMetal.bundle"));
+    return 0;
+}
+ACTUAL_INSTALL_METAL
 ACTUAL_INSTALL
 static std::vector<unsigned char> sha256(const std::vector<unsigned char> &bytes){
  pearl_sha256 sha;unsigned char digest[32];pearl_sha256_init(&sha);
