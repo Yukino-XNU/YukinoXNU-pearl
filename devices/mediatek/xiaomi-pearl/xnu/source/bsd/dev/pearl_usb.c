@@ -15,6 +15,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <stdarg.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/errno.h>
@@ -23,6 +24,9 @@
 #include <sys/uio.h>
 #include <sys/uio_internal.h>
 #include <sys/vnode.h>
+#include <sys/namei.h>
+#include <sys/vnode_if.h>
+#include <sys/mount.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -34,10 +38,13 @@
 #include <arm/caches_internal.h>
 #include <arm/memory_types.h>
 #include <lk/xnu_irq.h>
+#include <lk/pearl_cdc_control.h>
+#include <lk/xnu_power.h>
 #include <pexpert/pexpert.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
+extern vnode_t vfs_rootvnode(void);
 extern void thread_terminate_self(void);
 extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 #define USB_CONSOLE_RING_SIZE (4U << 20)
@@ -217,6 +224,10 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define U3D_TXQCSR(n)           (U3D_TXQCSR1 + ((n) - 1) * 0x10)
 #define U3D_TXQSAR(n)           (U3D_TXQSAR1 + ((n) - 1) * 0x10)
 #define U3D_TXQCPR(n)           (U3D_TXQCPR1 + ((n) - 1) * 0x10)
+#define U3D_RXQHIAR(n)          (U3D_RXQHIAR1 + ((n) - 1) * 4)
+#define U3D_RXQCSR(n)           (U3D_RXQCSR1 + ((n) - 1) * 0x10)
+#define U3D_RXQSAR(n)           (U3D_RXQSAR1 + ((n) - 1) * 0x10)
+#define U3D_RXQCPR(n)           (U3D_RXQCPR1 + ((n) - 1) * 0x10)
 #define U3D_QISAR0              0x0700
 #define U3D_QIER0               0x0704
 #define U3D_QIESR0              0x0708
@@ -358,6 +369,15 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define PHY_U2PHYACR4           (PHY_V2_COM + 0x020)
 #define PHY_U2PHYDTM0           (PHY_V2_COM + 0x068)
 #define PHY_U2PHYDTM1           (PHY_V2_COM + 0x06c)
+#define PHY_V2_U2FREQ           0x100
+#define PHY_U2FREQ_FMCR0        (PHY_V2_U2FREQ + 0x00)
+#define PHY_U2FREQ_VALUE        (PHY_V2_U2FREQ + 0x0c)
+#define PHY_U2FREQ_FMMONR1      (PHY_V2_U2FREQ + 0x10)
+#define PHY_PA5_HSTX_SRCAL_EN   (1U << 15)
+#define PHY_PA5_HSTX_SRCTRL     (0x7U << 12)
+#define PHY_FM_FRCK_EN          (1U << 8)
+#define PHY_FM_FREQDET_EN       (1U << 24)
+#define PHY_FM_VALID            (1U << 0)
 #define PHY_DTM0_FORCE_UART     (1U << 26)
 #define PHY_DTM0_FORCE_DATAIN   (1U << 23)
 #define PHY_DTM0_FORCE_DM_PD    (1U << 21)
@@ -381,15 +401,36 @@ extern int yukino_storage_raw_write(uint64_t, const void *, uint32_t);
 #define USB_EP_INT_IN           1
 #define USB_EP_BULK_OUT         2
 #define USB_EP_BULK_IN_NUM      3
+#define USB_EP_CDC_OUT          4
+#define USB_EP_CDC_IN           5
 
 #define CFG_TOTAL               67
-#define DMA_SIZE                0x4000
+#define CFG_TOTAL_BOTH          98
+#define DMA_SIZE                0x40000
 #define GPD_COUNT               8
 #define GPD_SIZE                16
 #define GPD_STRIDE              64
 #define TX_BUF_SIZE             1024
+/* CDC has one in-flight TX descriptor. Reuse its existing DMA window for
+ * a full file chunk once the descriptor and QMU current pointer advance. */
+#define CDC_TX_BUF_SIZE         (GPD_COUNT * TX_BUF_SIZE)
+#define CDC_TX_POLL_US          125U
+#define CDC_TX_TIMEOUT_SEC      5U
 #define USB_EP0_MAX_PACKET      64
+#define USB_FS_BULK_MAX_PACKET  64
+#define USB_HS_BULK_MAX_PACKET  512
+#define USB_CDC_NOTIFY_PACKET   16
+#define USB_FS_NOTIFY_INTERVAL  10
+#define USB_HS_NOTIFY_INTERVAL  7  /* 2^(7-1) microframes = 8 ms */
+#define USB_LINK_SPEED_MASK     7U
+#define USB_LINK_HIGH_SPEED     3U
 #define USB_FIFO_UNIT           512
+#define RX_GPD_COUNT            16
+#define RX_BUF_SIZE             8192
+#define CDC_RX_GPD_COUNT        8
+#define CDC_RX_BUF_SIZE         4096
+#define SHELL_RX_SIZE           0x20000
+#define SHELL_LINE_SIZE         256
 
 struct qmu_gpd {
 	uint32_t dw0_info;
@@ -416,6 +457,7 @@ struct usb_softc {
 	uint32_t gen2cp;
 	uint32_t u3_ip;
 	uint32_t configured;
+	uint32_t config_generation;
 	uint32_t dtr;
 	uint32_t pending_dtr;
 	uint32_t dtr_pending;
@@ -426,6 +468,7 @@ struct usb_softc {
 	uint32_t ep0_state;
 	uint32_t ep0_len;
 	uint32_t ep0_sent;
+	uint32_t ep0_control; /* 1=control reply, 2=control request */
 	const uint8_t *ep0_ptr;
 	uint8_t ep0_buf[256];
 	uint8_t line_coding[7];
@@ -453,6 +496,10 @@ struct usb_softc {
 	uint32_t tx_errors;
 	uint32_t tx_wait;
 	uint32_t tx_diag;
+	uint32_t phy_in_acr0, phy_in_acr1, phy_in_acr5, phy_in_acr6;
+	uint32_t phy_in_dtm0, phy_in_dtm1, phy_in_fm;
+	uint32_t phy_out_acr0, phy_out_acr5, phy_out_dtm0, phy_out_dtm1;
+	int hs_fm, hs_calib;
 	uint32_t tx_index;
 	uint32_t ep0_wait;
 	uint32_t ep0_zlp;
@@ -464,6 +511,80 @@ struct usb_softc {
 
 static struct usb_softc usb;
 static boolean_t usb_started;
+static struct qmu_gpd *rx_gpd;
+static uint64_t rx_gpd_pa;
+static uint8_t *rxbuf;
+static uint64_t rxbuf_pa;
+static struct qmu_gpd *cdc_tx_gpd;
+static uint64_t cdc_tx_gpd_pa;
+static uint8_t *cdc_txbuf;
+static uint64_t cdc_txbuf_pa;
+static uint32_t cdc_tx_busy, cdc_tx_enq, cdc_tx_index, cdc_tx_ready;
+static uint32_t cdc_tx_wait, cdc_tx_diag, cdc_tx_packets, cdc_tx_errors;
+static struct qmu_gpd *cdc_rx_gpd;
+static uint64_t cdc_rx_gpd_pa;
+static uint8_t *cdc_rxbuf;
+static uint64_t cdc_rxbuf_pa;
+static uint32_t cdc_rx_index, cdc_rx_ready;
+static uint32_t rx_index;
+static uint32_t rx_ready;
+static uint8_t shell_rx[SHELL_RX_SIZE];
+static volatile uint32_t shell_rx_head;
+static volatile uint32_t shell_rx_tail;
+static char shell_line[SHELL_LINE_SIZE];
+static unsigned shell_line_len;
+static int shell_started;
+static int shell_dtr;
+static int shell_quiet;
+static int shell_trace_on;
+static int usb_apple_mode;
+static int usb_composite_mode;
+static int usb_cdc_mode;
+static int usb_high_speed;
+static uint8_t apple_rx_buf[512];
+static unsigned apple_rx_len;
+static int apple_version_done;
+#define APPLE_CONN_MAX 8
+#define APPLE_TX_PENDING_SLOTS 8
+#define APPLE_LOCKDOWN_PORT 62078
+#define APPLE_AFC_PORT 62079
+#define APPLE_AFC2_PORT 62080
+#define AFC_MARKER_PATH "/iTunes_Control/iTunes/i4tools2.acc"
+static const char afc_marker_data[] = "i4tools\n";
+#define AFC_HEADER_SIZE 40
+#define AFC_RX_BUF_SIZE 512
+struct apple_conn {
+    uint16_t sport;
+    uint16_t dport;
+    uint16_t mux_tx;
+    uint32_t host_seq;
+    uint32_t dev_seq;
+    uint16_t synack_muxrx;
+    uint8_t active;
+    uint8_t synack_wait;
+    uint8_t afc_rx[AFC_RX_BUF_SIZE];
+    uint32_t afc_rx_len;
+};
+static struct apple_conn apple_conns[APPLE_CONN_MAX];
+static uint8_t apple_tx_pending[APPLE_TX_PENDING_SLOTS][1024];
+static unsigned apple_tx_pending_len[APPLE_TX_PENDING_SLOTS];
+static unsigned apple_tx_pending_head;
+static unsigned apple_tx_pending_tail;
+static unsigned apple_tx_pending_count;
+static uint32_t apple_session_seq;
+static unsigned apple_tcp_logged;
+static unsigned apple_afc_logged;
+static unsigned apple_pkt_logged;
+static unsigned apple_gpd_logged;
+
+static int usb_rx_start(void);
+static void usb_rx_poll(void);
+static int usb_cdc_tx_start(void);
+static int usb_cdc_rx_start(void);
+static void usb_cdc_tx_poll(void);
+static void usb_cdc_rx_poll(void);
+static int usb_cdc_tx_queue(const uint8_t *, unsigned);
+static void pearlsh_poll(void);
 static LCK_GRP_DECLARE(usb_control_group, "pearl_usb_control");
 static LCK_MTX_DECLARE(usb_control_lock, &usb_control_group);
 
@@ -486,6 +607,9 @@ static LCK_MTX_DECLARE(usb_control_lock, &usb_control_group);
 #define USB_DT_OTHER_SPEED_CONFIG 7
 #define USB_DT_INTERFACE          4
 #define USB_DT_ENDPOINT           5
+#define USB_ENDPOINT_XFER_MASK    3U
+#define USB_ENDPOINT_XFER_BULK    2U
+#define USB_ENDPOINT_XFER_INT     3U
 
 #define USB_DIR_IN                0x80
 #define USB_TYPE_MASK             0x60
@@ -572,6 +696,64 @@ static const uint8_t usb_device_desc[18] = {
 	1,                      /* configurations */
 };
 
+static const uint8_t usb_device_desc_apple[18] = {
+	18, USB_DT_DEVICE,
+	0x00, 0x02,
+	0x00, 0x00, 0x00,
+	USB_EP0_MAX_PACKET,
+	0xac, 0x05,             /* idVendor 0x05ac (Apple) */
+	0xa8, 0x12,             /* idProduct 0x12a8 (iPhone) */
+	0x00, 0x01,
+	1, 2, 3,
+	1,
+};
+
+static const uint8_t usb_config_desc_apple[32] = {
+	/* configuration */
+	9, USB_DT_CONFIG, 32, 0,
+	1,                      /* interfaces */
+	1,                      /* configuration value */
+	0,
+	0x80, 0x32,
+
+	/* Apple Mobile Device interface */
+	9, USB_DT_INTERFACE, 0, 0, 2, 0xff, 0xfe, 0x02, 0,
+	/* EP2 OUT, bulk, 64 */
+	7, USB_DT_ENDPOINT, 0x02, 0x02, 0x40, 0x00, 0x00,
+	/* EP3 IN, bulk, 64 */
+	7, USB_DT_ENDPOINT, 0x83, 0x02, 0x40, 0x00, 0x00,
+};
+
+static const uint8_t usb_config_desc_both[CFG_TOTAL_BOTH] = {
+	/* configuration */
+	9, USB_DT_CONFIG, CFG_TOTAL_BOTH & 0xff, CFG_TOTAL_BOTH >> 8,
+	3,                      /* interfaces */
+	1,                      /* configuration value */
+	0,
+	0x80, 0x32,
+
+	/* Apple Mobile Device interface 0: EP2 OUT / EP3 IN */
+	9, USB_DT_INTERFACE, 0, 0, 2, 0xff, 0xfe, 0x02, 0,
+	7, USB_DT_ENDPOINT, 0x02, 0x02, 0x40, 0x00, 0x00,
+	7, USB_DT_ENDPOINT, 0x83, 0x02, 0x40, 0x00, 0x00,
+
+	/* CDC IAD: interfaces 1 and 2 */
+	8, 0x0b, 1, 2, 0x02, 0x02, 0x01, 0,
+
+	/* CDC control interface 1 */
+	9, USB_DT_INTERFACE, 1, 0, 1, 0x02, 0x02, 0x01, 0,
+	5, 0x24, 0x00, 0x10, 0x01,
+	5, 0x24, 0x01, 0x00, 0x02,
+	4, 0x24, 0x02, 0x02,
+	5, 0x24, 0x06, 0x01, 0x02,
+	7, USB_DT_ENDPOINT, 0x81, 0x03, 0x10, 0x00, 0x0a,
+
+	/* CDC data interface 2: EP4 OUT / EP5 IN */
+	9, USB_DT_INTERFACE, 2, 0, 2, 0x0a, 0x00, 0x00, 0,
+	7, USB_DT_ENDPOINT, 0x04, 0x02, 0x40, 0x00, 0x00,
+	7, USB_DT_ENDPOINT, 0x85, 0x02, 0x40, 0x00, 0x00,
+};
+
 static const uint8_t usb_config_desc[CFG_TOTAL] = {
 	/* configuration */
 	9, USB_DT_CONFIG, CFG_TOTAL & 0xff, CFG_TOTAL >> 8,
@@ -606,7 +788,7 @@ static const uint8_t usb_qualifier_desc[10] = {
 	0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 1, 0,
 };
 
-static uint8_t usb_string_buf[64];
+static uint8_t usb_string_buf[128];
 static uint8_t usb_string_len;
 
 static uint8_t *
@@ -691,7 +873,7 @@ usb_gpd_init_ring(void)
 {
 	bzero(usb.gpd, GPD_COUNT * GPD_STRIDE);
 	for (unsigned i = 0; i < GPD_COUNT; i++) {
-		uint64_t buf = usb.txbuf_pa + (uint64_t)i * TX_BUF_SIZE;
+		uint64_t buf = usb.txbuf_pa + (usb_apple_mode ? i * TX_BUF_SIZE : 0);
 		uint64_t next = usb.gpd_pa +
 		    (uint64_t)((i + 1) % GPD_COUNT) * GPD_STRIDE;
 		struct qmu_gpd *g = usb_gpd_at(i);
@@ -774,6 +956,151 @@ usb_tx_start(void)
 	return 0;
 }
 
+static struct qmu_gpd *
+usb_cdc_gpd_at(unsigned index)
+{
+    return (struct qmu_gpd *)((uint8_t *)cdc_tx_gpd + index * GPD_STRIDE);
+}
+
+static uint64_t
+usb_cdc_tx_current(void)
+{
+    uint32_t low = rd(usb.mac, U3D_TXQCPR(USB_EP_CDC_IN));
+    uint32_t high = rd(usb.mac, U3D_TXQHIAR(USB_EP_CDC_IN));
+    return (uint64_t)low | ((uint64_t)((high >> 8) & 0xfU) << 32);
+}
+
+static void
+usb_cdc_gpd_init_ring(void)
+{
+    bzero(cdc_tx_gpd, GPD_COUNT * GPD_STRIDE);
+    for (unsigned i = 0; i < GPD_COUNT; i++) {
+        uint64_t next = cdc_tx_gpd_pa +
+            (uint64_t)((i + 1) % GPD_COUNT) * GPD_STRIDE;
+        struct qmu_gpd *g = usb_cdc_gpd_at(i);
+        g->dw0_info = usb_gpd_tx_ext(cdc_txbuf_pa, next);
+        g->next_gpd = (uint32_t)next;
+        g->buffer = (uint32_t)cdc_txbuf_pa;
+    }
+    usb_cache_clean(cdc_tx_gpd, GPD_COUNT * GPD_STRIDE);
+}
+
+static void
+usb_cdc_tx_resume(void)
+{
+    wr(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN), QMU_Q_RESUME);
+    if (!(rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)) & QMU_Q_ACTIVE))
+        wr(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN), QMU_Q_RESUME);
+}
+
+static int
+usb_cdc_tx_stop(void)
+{
+    cdc_tx_ready = 0;
+    if (rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)) & QMU_Q_ACTIVE) {
+        wr(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN), QMU_Q_STOP);
+        usb_setbits(usb.mac, U3D_TX1CSR0 +
+            (USB_EP_CDC_IN - 1) * 0x10, TX_FLUSHFIFO);
+        unsigned spin;
+        for (spin = 0; spin < 1000; ++spin) {
+            if (!(rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)) & QMU_Q_ACTIVE))
+                break;
+            delay(1);
+        }
+        if (spin == 1000) {
+            printf("PEARL USB: CDC QMU STOP timeout\n");
+            return -1;
+        }
+    }
+    usb_setbits(usb.mac, U3D_TX1CSR0 +
+        (USB_EP_CDC_IN - 1) * 0x10, TX_FLUSHFIFO);
+    wr(usb.mac, U3D_QISAR0, QMU_TX_DONE_INT(USB_EP_CDC_IN));
+    cdc_tx_busy = 0;
+    cdc_tx_enq = 0;
+    cdc_tx_index = 0;
+    cdc_tx_wait = 0;
+    return 0;
+}
+
+static int
+usb_cdc_tx_start(void)
+{
+    if (rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)) & QMU_Q_ACTIVE)
+        return -1;
+    usb_cdc_gpd_init_ring();
+    wr(usb.mac, U3D_TXQSAR(USB_EP_CDC_IN), (uint32_t)cdc_tx_gpd_pa);
+    uint32_t high = rd(usb.mac, U3D_TXQHIAR(USB_EP_CDC_IN));
+    high = (high & ~0xfU) | (uint32_t)((cdc_tx_gpd_pa >> 32) & 0xfU);
+    wr(usb.mac, U3D_TXQHIAR(USB_EP_CDC_IN), high);
+    usb_setbits(usb.mac, U3D_QCR1, QMU_TX_ZLP(USB_EP_CDC_IN));
+    wr(usb.mac, U3D_QISAR0, QMU_TX_DONE_INT(USB_EP_CDC_IN));
+    wr(usb.mac, U3D_QIESR0, QMU_TX_DONE_INT(USB_EP_CDC_IN));
+    wr(usb.mac, U3D_TQERRIESR0, QMU_TX_LEN_ERR(USB_EP_CDC_IN) |
+        QMU_TX_CS_ERR(USB_EP_CDC_IN));
+    wr(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN), QMU_Q_START);
+    cdc_tx_enq = 0;
+    cdc_tx_busy = 0;
+    cdc_tx_index = 0;
+    cdc_tx_packets = 0;
+    cdc_tx_errors = 0;
+    cdc_tx_wait = 0;
+    cdc_tx_diag = 0;
+    cdc_tx_ready = 1;
+    printf("PEARL USB: cdc tx start gpd=%llx buf=%llx q=%04x\n",
+        (unsigned long long)cdc_tx_gpd_pa,
+        (unsigned long long)cdc_txbuf_pa,
+        rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)) & 0xffffU);
+    return 0;
+}
+
+static int
+usb_link_is_high_speed(void)
+{
+	return (rd(usb.mac, U3D_DEVICE_CONF) & USB_LINK_SPEED_MASK) ==
+	    USB_LINK_HIGH_SPEED;
+}
+
+static unsigned
+usb_bulk_max_packet(int high_speed)
+{
+	return high_speed ? USB_HS_BULK_MAX_PACKET : USB_FS_BULK_MAX_PACKET;
+}
+
+static int
+usb_rx_stop(unsigned endpoint)
+{
+	uint32_t queue = U3D_RXQCSR(endpoint);
+	if (rd(usb.mac, queue) & QMU_Q_ACTIVE) {
+		wr(usb.mac, queue, QMU_Q_STOP);
+		for (unsigned elapsed = 0; elapsed < 1000; ++elapsed) {
+			if (!(rd(usb.mac, queue) & QMU_Q_ACTIVE))
+				break;
+			delay(1);
+		}
+		if (rd(usb.mac, queue) & QMU_Q_ACTIVE) {
+			printf("PEARL USB: RX EP%u QMU STOP timeout\n", endpoint);
+			return -1;
+		}
+	}
+	wr(usb.mac, U3D_QISAR0, QMU_RX_DONE_INT(endpoint));
+	return 0;
+}
+
+static int
+usb_stop_data_endpoints(void)
+{
+	usb.config_generation++;
+	int failed = usb_tx_stop();
+	rx_ready = 0;
+	failed |= usb_rx_stop(USB_EP_BULK_OUT);
+	if (usb_composite_mode) {
+		failed |= usb_cdc_tx_stop();
+		cdc_rx_ready = 0;
+		failed |= usb_rx_stop(USB_EP_CDC_OUT);
+	}
+	return failed;
+}
+
 void
 pearl_usb_status_line(char *out, unsigned size)
 {
@@ -793,6 +1120,27 @@ pearl_usb_status_line(char *out, unsigned size)
 	    rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & 0xffffU,
 	    rd(usb.mac, U3D_QISAR0), usb.tx_packets, usb.tx_errors,
 	    (unsigned long long)usb.gpd_pa);
+}
+
+void
+pearl_usb_phy_line(char *out, unsigned size)
+{
+	if (!out || !size)
+		return;
+	if (!usb.mac || !usb.phy) {
+		snprintf(out, size, "USB PHY not ready");
+		return;
+	}
+	snprintf(out, size,
+	    "USB PHY spd=%u conf=%08x pm=%08x in[acr0=%08x acr1=%08x acr5=%08x acr6=%08x dtm0=%08x dtm1=%08x fm=%u] out[acr0=%08x acr5=%08x dtm0=%08x dtm1=%08x] hs_fm=%d cal=%d",
+	    rd(usb.mac, U3D_DEVICE_CONF) & 0x7,
+	    rd(usb.mac, U3D_DEVICE_CONF),
+	    rd(usb.mac, U3D_POWER_MANAGEMENT),
+	    usb.phy_in_acr0, usb.phy_in_acr1, usb.phy_in_acr5,
+	    usb.phy_in_acr6, usb.phy_in_dtm0, usb.phy_in_dtm1,
+	    usb.phy_in_fm, usb.phy_out_acr0, usb.phy_out_acr5,
+	    usb.phy_out_dtm0, usb.phy_out_dtm1,
+	    usb.hs_fm, usb.hs_calib);
 }
 
 static int
@@ -826,6 +1174,8 @@ struct usb_fifo_layout {
 	uint32_t interrupt_in;
 	uint32_t bulk_in;
 	uint32_t bulk_out;
+	uint32_t bulk_in2;
+	uint32_t bulk_out2;
 };
 
 /* MTU3 reserves slot+1 segments, and has independent EP0/TX/RX memories
@@ -844,8 +1194,21 @@ usb_fifo_layout(uint32_t tx_bytes, uint32_t rx_bytes, int separate,
 		rx_base = tx_base + tx_units * USB_FIFO_UNIT;
 	}
 	/* Interrupt slot=0 consumes one segment; bulk slot=1 consumes two. */
-	if (!layout || tx_units < 3 || rx_units < 2 ||
-	    tx_bytes > 0x20000U || rx_bytes > 0x20000U)
+	if (!layout || tx_bytes > 0x20000U || rx_bytes > 0x20000U)
+		return -1;
+	if (usb_composite_mode) {
+		/* Slot 0: CDC notification. Slot 1: Apple bulk. Slot 2: CDC bulk. */
+		if (tx_units < 5 || rx_units < 4)
+			return -1;
+		layout->interrupt_in = tx_base;
+		layout->bulk_in = tx_base + USB_FIFO_UNIT;
+		layout->bulk_in2 = tx_base + USB_FIFO_UNIT +
+		    2 * USB_FIFO_UNIT;
+		layout->bulk_out = rx_base;
+		layout->bulk_out2 = rx_base + 2 * USB_FIFO_UNIT;
+		return 0;
+	}
+	if (tx_units < 3 || rx_units < 2)
 		return -1;
 	layout->interrupt_in = tx_base;
 	layout->bulk_in = tx_base + USB_FIFO_UNIT;
@@ -862,18 +1225,37 @@ usb_ep_configure_all(void)
 		printf("PEARL USB: insufficient endpoint FIFO capacity\n");
 		return -1;
 	}
-	if (usb_tx_stop())
+	if (usb_stop_data_endpoints())
 		return -1;
-	usb_ep_config(USB_EP_INT_IN, 1, TYPE_INT, 16, 10,
-	    layout.interrupt_in, 9, 0);
-	usb_ep_config(USB_EP_BULK_OUT, 0, TYPE_BULK, 64, 0,
+	int high_speed = usb_link_is_high_speed();
+	unsigned bulk_maxp = usb_bulk_max_packet(high_speed);
+	unsigned notify_interval = high_speed ? USB_HS_NOTIFY_INTERVAL :
+	    USB_FS_NOTIFY_INTERVAL;
+	if (!usb_apple_mode || usb_composite_mode)
+		usb_ep_config(USB_EP_INT_IN, 1, TYPE_INT, USB_CDC_NOTIFY_PACKET,
+		    notify_interval, layout.interrupt_in, 9, 0);
+	usb_ep_config(USB_EP_BULK_OUT, 0, TYPE_BULK, bulk_maxp, 0,
 	    layout.bulk_out, 9, 1);
-	usb_ep_config(USB_EP_BULK_IN_NUM, 1, TYPE_BULK, 64, 0,
+	usb_ep_config(USB_EP_BULK_IN_NUM, 1, TYPE_BULK, bulk_maxp, 0,
 	    layout.bulk_in, 9, 1);
-	if (usb_tx_start())
+	if (usb_composite_mode) {
+		usb_ep_config(USB_EP_CDC_OUT, 0, TYPE_BULK, bulk_maxp, 0,
+		    layout.bulk_out2, 9, 1);
+		usb_ep_config(USB_EP_CDC_IN, 1, TYPE_BULK, bulk_maxp, 0,
+		    layout.bulk_in2, 9, 1);
+	}
+	if (usb_tx_start() || usb_rx_start() ||
+	    (usb_composite_mode && (usb_cdc_tx_start() || usb_cdc_rx_start()))) {
+		(void)usb_stop_data_endpoints();
 		return -1;
-	printf("PEARL USB: FIFO separate=%u int=%x/512 in=%x/1024 out=%x/1024\n",
+	}
+	printf("PEARL USB: shell state rx=%u tx=%u\n", rx_ready, usb.tx_ready);
+	printf("PEARL USB: FIFO separate=%u int=%x/512 in=%x/1024 out=%x/1024",
 	    usb.u3_ip, layout.interrupt_in, layout.bulk_in, layout.bulk_out);
+	if (usb_composite_mode)
+		printf(" cdc-in=%x/1024 cdc-out=%x/1024",
+		    layout.bulk_in2, layout.bulk_out2);
+	printf("\n");
 	/* EP1 has no notification pending; EP2 stays NAKing without an RX GPD. */
 	usb.configured = 1;
 	return 0;
@@ -938,6 +1320,7 @@ usb_ep0_abort(void)
 	usb.ep0_wait = 0;
 	usb.ep0_zlp = 0;
 	usb.ep0_tx_armed = 0;
+	usb.ep0_control = 0;
 	usb.dtr_pending = 0;
 }
 
@@ -1008,6 +1391,49 @@ usb_ep0_status(void)
 	usb_ep0_start_status(csr | EP0_SETUPPKTRDY);
 }
 
+static const uint8_t *
+usb_config_descriptor(unsigned type, unsigned *len)
+{
+	const uint8_t *src;
+	unsigned base_len;
+	if (usb_composite_mode) {
+		src = usb_config_desc_both;
+		base_len = sizeof(usb_config_desc_both);
+	} else if (usb_apple_mode) {
+		src = usb_config_desc_apple;
+		base_len = sizeof(usb_config_desc_apple);
+	} else {
+		src = usb_config_desc;
+		base_len = sizeof(usb_config_desc);
+	}
+	*len = base_len;
+	int high_speed = usb_link_is_high_speed();
+	if (type == USB_DT_OTHER_SPEED_CONFIG)
+		high_speed = !high_speed;
+	if (!high_speed && type == USB_DT_CONFIG)
+		return src;
+
+	static uint8_t config[CFG_TOTAL_BOTH];
+	memcpy(config, src, base_len);
+	config[1] = (uint8_t)type;
+	if (high_speed) {
+		for (unsigned i = 0; i + 1 < base_len; i += config[i]) {
+			if (config[i] < 2 || config[i] > base_len - i)
+				break;
+			if (config[i + 1] != USB_DT_ENDPOINT || config[i] < 7)
+				continue;
+			unsigned transfer = config[i + 3] & USB_ENDPOINT_XFER_MASK;
+			if (transfer == USB_ENDPOINT_XFER_BULK) {
+				config[i + 4] = USB_HS_BULK_MAX_PACKET & 0xff;
+				config[i + 5] = USB_HS_BULK_MAX_PACKET >> 8;
+			} else if (transfer == USB_ENDPOINT_XFER_INT) {
+				config[i + 6] = USB_HS_NOTIFY_INTERVAL;
+			}
+		}
+	}
+	return config;
+}
+
 static void
 usb_get_descriptor(uint16_t wvalue, uint16_t wlength)
 {
@@ -1015,39 +1441,53 @@ usb_get_descriptor(uint16_t wvalue, uint16_t wlength)
 	unsigned index = wvalue & 0xff;
 	const uint8_t *data = NULL;
 	unsigned len = 0;
+	static unsigned speed_logged;
+
+	if (speed_logged < 4) {
+		speed_logged++;
+		printf("PEARL USB: descriptor speed=%u devconf=%08x\n",
+		    rd(usb.mac, U3D_DEVICE_CONF) & 0x7,
+		    rd(usb.mac, U3D_DEVICE_CONF));
+	}
 
 	switch (type) {
 	case USB_DT_DEVICE:
-		data = usb_device_desc;
-		len = sizeof(usb_device_desc);
+		data = usb_apple_mode ? usb_device_desc_apple : usb_device_desc;
+		len = usb_apple_mode ? sizeof(usb_device_desc_apple) :
+		    sizeof(usb_device_desc);
 		break;
 	case USB_DT_CONFIG:
-		data = usb_config_desc;
-		len = sizeof(usb_config_desc);
+	case USB_DT_OTHER_SPEED_CONFIG:
+		if (index != 0 ||
+		    (type == USB_DT_OTHER_SPEED_CONFIG && !usb_high_speed)) {
+			usb_ep0_stall(0);
+			return;
+		}
+		data = usb_config_descriptor(type, &len);
 		break;
 	case USB_DT_DEVICE_QUALIFIER:
-		data = usb_qualifier_desc;
-		len = sizeof(usb_qualifier_desc);
-		break;
-	case USB_DT_OTHER_SPEED_CONFIG:
-		data = usb_config_desc;
-		len = sizeof(usb_config_desc);
+		if (usb_high_speed && !index) {
+			data = usb_qualifier_desc;
+			len = sizeof(usb_qualifier_desc);
+		}
 		break;
 	case USB_DT_STRING:
 		if (index == 0) {
 			data = usb_lang_desc;
 			len = sizeof(usb_lang_desc);
 		} else if (index == 1) {
-			data = usb_make_string("MediaTek", usb_string_buf,
-			    sizeof(usb_string_buf));
+			data = usb_make_string(usb_apple_mode ? "Apple Inc." :
+			    "MediaTek", usb_string_buf, sizeof(usb_string_buf));
 			len = usb_string_len;
 		} else if (index == 2) {
-			data = usb_make_string("Pearl XNU Serial", usb_string_buf,
+			data = usb_make_string(usb_apple_mode ? "iPhone" :
+			    "Pearl XNU Serial", usb_string_buf,
 			    sizeof(usb_string_buf));
 			len = usb_string_len;
 		} else if (index == 3) {
-			data = usb_make_string("0001", usb_string_buf,
-			    sizeof(usb_string_buf));
+			data = usb_make_string(usb_apple_mode ?
+			    "0000803000000000000000000000000000000000" : "0001",
+			    usb_string_buf, sizeof(usb_string_buf));
 			len = usb_string_len;
 		}
 		break;
@@ -1107,7 +1547,7 @@ usb_handle_setup(const uint8_t *s)
 				return;
 			}
 			if ((wValue == 1 && usb_ep_configure_all()) ||
-			    (wValue == 0 && usb_tx_stop())) {
+			    (wValue == 0 && usb_stop_data_endpoints())) {
 				usb_ep0_stall(EP0_SETUPPKTRDY);
 				return;
 			}
@@ -1140,6 +1580,36 @@ usb_handle_setup(const uint8_t *s)
 		}
 	}
 
+	/* SXNU1 framing over vendor EP0 on the existing CDC device. Device
+	 * recipient avoids detaching the active cdc_acm console interface. */
+	if (bmRequestType == 0xc0 && bRequest == PEARL_CONTROL_SHOT_GET &&
+	    wValue == PEARL_CONTROL_MAGIC && wLength == 4096) {
+		unsigned bytes=0;
+		const unsigned char *data=pearl_cdc_control_shot_reply(wIndex,&bytes);
+		if (!data || !bytes || bytes>4096) { usb_ep0_stall(0); return; }
+		usb_ep0_send(data,bytes,wLength);
+		return;
+	}
+	if (bmRequestType == 0xc0 && bRequest == PEARL_CONTROL_GET &&
+	    wValue == PEARL_CONTROL_MAGIC && !wIndex) {
+		unsigned bytes;
+		const unsigned char *reply = pearl_cdc_control_reply(&bytes);
+		if (!bytes || wLength < bytes) {
+			usb_ep0_stall(0);
+			return;
+		}
+		usb.ep0_control = 1;
+		usb_ep0_send(reply, bytes, wLength);
+		return;
+	}
+	if (bmRequestType == 0x40 && bRequest == PEARL_CONTROL_SEND &&
+	    wValue == PEARL_CONTROL_MAGIC && !wIndex && wLength && wLength <= 128) {
+		usb.ep0_control = 2;
+		usb.ep0_state = EP0_RX;
+		usb.ep0_len = wLength;
+		usb.ep0_sent = 0;
+		return;
+	}
 	/* CDC ACM class requests on interface 0 */
 	if ((bmRequestType & USB_TYPE_MASK) == 0x20 &&
 	    (bmRequestType & USB_RECIP_MASK) == USB_RECIP_INTERFACE) {
@@ -1237,7 +1707,11 @@ usb_ep0_poll_rx(void)
 	csr &= EP0_W1C_BITS & ~EP0_DPHTX;
 	csr |= EP0_RXPKTRDY;
 	if (count < USB_EP0_MAX_PACKET || usb.ep0_sent >= usb.ep0_len) {
-		if (usb.ep0_sent >= 7) {
+		if (usb.ep0_control == 2 && usb.ep0_sent != usb.ep0_len) {
+			usb_ep0_stall(csr);
+			return;
+		}
+		if (!usb.ep0_control && usb.ep0_sent >= 7) {
 			for (unsigned i = 0; i < 7; i++)
 				usb.line_coding[i] = usb.ep0_buf[i];
 			usb.line_coding_valid = 1;
@@ -1251,6 +1725,10 @@ usb_ep0_poll_rx(void)
 static void
 usb_ep0_complete_status(uint32_t csr)
 {
+	if (usb.ep0_control == 2)
+		(void)pearl_cdc_control_request(usb.ep0_buf, usb.ep0_sent);
+	else if (usb.ep0_control == 1)
+		pearl_cdc_control_reply_complete();
 	if (usb.dtr_pending) {
 		usb.dtr = usb.pending_dtr;
 		printf("PEARL USB: CDC DTR=%u\n", usb.dtr);
@@ -1412,13 +1890,15 @@ usb_tx_queue(const uint8_t *data, unsigned len)
 
 	if (!usb.tx_ready || usb.tx_busy || !data || !len)
 		return 0;
-	if (len > TX_BUF_SIZE)
-		len = TX_BUF_SIZE;
+	unsigned capacity = usb_apple_mode ? TX_BUF_SIZE : CDC_TX_BUF_SIZE;
+	if (len > capacity)
+		len = capacity;
 
 	idx = usb.tx_enq;
 	g = usb_gpd_at(idx);
-	pa = usb.txbuf_pa + (uint64_t)idx * TX_BUF_SIZE;
-	uint8_t *buffer = usb.txbuf + idx * TX_BUF_SIZE;
+	unsigned offset = usb_apple_mode ? idx * TX_BUF_SIZE : 0;
+	pa = usb.txbuf_pa + offset;
+	uint8_t *buffer = usb.txbuf + offset;
 	memcpy(buffer, data, len);
 	usb_cache_clean(buffer, len);
 
@@ -1433,7 +1913,7 @@ usb_tx_queue(const uint8_t *data, unsigned len)
 	g->dw3_info = len;
 	/* A complete log chunk ending on a full USB packet needs a ZLP so a
 	 * larger host receive request can complete without waiting for new logs. */
-	if (len % 64 == 0) {
+	if (len % usb_bulk_max_packet(usb_link_is_high_speed()) == 0) {
 		if (usb.gen2cp)
 			g->dw0_info |= GPD_ZLP;
 		else
@@ -1455,6 +1935,2007 @@ usb_tx_queue(const uint8_t *data, unsigned len)
 		    rd(usb.mac, U3D_TXQCSR(USB_EP_BULK_IN_NUM)) & 0xffffU,
 		    (unsigned long long)usb_tx_current());
 	return 1;
+}
+
+static void
+usb_cdc_tx_poll(void)
+{
+    uint32_t status, err;
+
+    if (!cdc_tx_ready)
+        return;
+    status = rd(usb.mac, U3D_QISAR0) & QMU_TX_DONE_INT(USB_EP_CDC_IN);
+    if (status)
+        wr(usb.mac, U3D_QISAR0, status);
+
+    err = rd(usb.mac, U3D_TQERRIR0) &
+        (QMU_TX_LEN_ERR(USB_EP_CDC_IN) | QMU_TX_CS_ERR(USB_EP_CDC_IN));
+    if (err) {
+        wr(usb.mac, U3D_TQERRIR0, err);
+        if (!cdc_tx_errors)
+            printf("PEARL USB: cdc tx err=%08x q=%04x cpr=%llx\n",
+                err, rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)),
+                (unsigned long long)usb_cdc_tx_current());
+        cdc_tx_errors++;
+    }
+    if (!cdc_tx_busy)
+        return;
+
+    uint64_t current = usb_cdc_tx_current();
+    uint64_t next = cdc_tx_gpd_pa +
+        (uint64_t)((cdc_tx_index + 1) % GPD_COUNT) * GPD_STRIDE;
+    uintptr_t line = (uintptr_t)usb_cdc_gpd_at(cdc_tx_index);
+    __asm__ volatile("dc ivac, %0\n\tdsb sy" :: "r"(line) : "memory");
+    uint32_t info = ((volatile struct qmu_gpd *)
+        usb_cdc_gpd_at(cdc_tx_index))->dw0_info;
+    if (!(info & GPD_HWO) && current == next) {
+        cdc_tx_busy = 0;
+        cdc_tx_packets++;
+        cdc_tx_wait = 0;
+        return;
+    }
+    if (++cdc_tx_wait == 3 && cdc_tx_diag < 2) {
+        cdc_tx_diag++;
+        printf("PEARL USB: cdc tx busy q=%04x cpr=%llx hwo=%u qi=%08x err=%08x\n",
+            rd(usb.mac, U3D_TXQCSR(USB_EP_CDC_IN)) & 0xffffU,
+            (unsigned long long)current, !!(info & GPD_HWO), status, err);
+    }
+    if (cdc_tx_wait == 6 && cdc_tx_diag < 2) {
+        cdc_tx_diag++;
+        usb_cdc_tx_resume();
+    }
+}
+
+static int
+usb_cdc_tx_queue(const uint8_t *data, unsigned len)
+{
+    uint32_t idx;
+    uint64_t pa;
+    struct qmu_gpd *g;
+
+    if (!cdc_tx_ready || cdc_tx_busy || !data || !len)
+        return 0;
+    if (len > CDC_TX_BUF_SIZE)
+        len = CDC_TX_BUF_SIZE;
+
+    idx = cdc_tx_enq;
+    g = usb_cdc_gpd_at(idx);
+    pa = cdc_txbuf_pa;
+    memcpy(cdc_txbuf, data, len);
+    usb_cache_clean(cdc_txbuf, len);
+
+    unsigned next_index = (idx + 1) % GPD_COUNT;
+    uint64_t next = cdc_tx_gpd_pa + (uint64_t)next_index * GPD_STRIDE;
+    struct qmu_gpd *sentinel = usb_cdc_gpd_at(next_index);
+    sentinel->dw0_info &= ~GPD_HWO;
+    usb_cache_clean(sentinel, GPD_STRIDE);
+    g->dw0_info = usb_gpd_tx_ext(pa, next);
+    g->next_gpd = (uint32_t)next;
+    g->buffer = (uint32_t)pa;
+    g->dw3_info = len;
+    if (len % usb_bulk_max_packet(usb_link_is_high_speed()) == 0) {
+        if (usb.gen2cp)
+            g->dw0_info |= GPD_ZLP;
+        else
+            g->dw3_info |= GPD_OLD_ZLP;
+    }
+    usb_cache_clean(g, GPD_STRIDE);
+    __asm__ volatile("dmb sy" ::: "memory");
+    g->dw0_info |= GPD_HWO | GPD_IOC;
+    usb_cache_clean(g, GPD_STRIDE);
+
+    cdc_tx_index = idx;
+    cdc_tx_enq = next_index;
+    cdc_tx_busy = 1;
+    cdc_tx_wait = 0;
+    usb_cdc_tx_resume();
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* bulk OUT receive ring and pearlsh                                   */
+
+static void
+usb_cache_invalidate(const void *address, uint32_t len)
+{
+    uintptr_t start = (uintptr_t)address & ~(uintptr_t)63;
+    uintptr_t end = ((uintptr_t)address + len + 63) & ~(uintptr_t)63;
+    for (uintptr_t p = start; p < end; p += 64)
+        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static struct qmu_gpd *
+usb_rx_gpd_at(unsigned index)
+{
+    return (struct qmu_gpd *)((uint8_t *)rx_gpd + index * GPD_STRIDE);
+}
+
+static uint8_t
+usb_gpd_checksum(uint8_t *g)
+{
+    uint32_t sum = 1;
+    g[1] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i = 0; i < 16; i++)
+        sum += g[i];
+    return (uint8_t)(0xffu - (sum & 0xffu));
+}
+
+static void
+usb_rx_arm(unsigned index)
+{
+    struct qmu_gpd *g = usb_rx_gpd_at(index);
+    uint64_t next = rx_gpd_pa +
+        (uint64_t)((index + 1) % RX_GPD_COUNT) * GPD_STRIDE;
+    uint64_t buf = rxbuf_pa + (uint64_t)index * RX_BUF_SIZE;
+
+    bzero(g, GPD_STRIDE);
+    /* The RX GPD carries the buffer length in dw0[31:16], the IOC flag in
+     * bit 7, and the 36-bit buffer/next extensions in byte 14. */
+    g->dw0_info = (RX_BUF_SIZE << 16) | GPD_IOC;
+    g->next_gpd = (uint32_t)next;
+    g->buffer = (uint32_t)buf;
+    ((uint8_t *)g)[14] = (uint8_t)(((buf >> 32) & 0xf) |
+        (((next >> 32) & 0xf) << 4));
+    ((uint8_t *)g)[1] = usb_gpd_checksum((uint8_t *)g);
+    usb_cache_clean(g, GPD_STRIDE);
+    g->dw0_info |= GPD_HWO;
+    usb_cache_clean(g, GPD_STRIDE);
+}
+
+static int
+usb_rx_start(void)
+{
+    if (!usb.mac || !rx_gpd || !rxbuf)
+        return -1;
+    if (rd(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT)) & QMU_Q_ACTIVE)
+        return -1;
+    bzero(rx_gpd, RX_GPD_COUNT * GPD_STRIDE);
+    rx_index = 0;
+    for (unsigned i = 0; i < RX_GPD_COUNT; i++)
+        usb_rx_arm(i);
+    wr(usb.mac, U3D_RXQHIAR(USB_EP_BULK_OUT),
+        (uint32_t)((rx_gpd_pa >> 32) & 0xf));
+    wr(usb.mac, U3D_RXQSAR(USB_EP_BULK_OUT), (uint32_t)rx_gpd_pa);
+    wr(usb.mac, U3D_QISAR0, QMU_RX_DONE_INT(USB_EP_BULK_OUT));
+    wr(usb.mac, U3D_QIESR0, QMU_RX_DONE_INT(USB_EP_BULK_OUT));
+    wr(usb.mac, U3D_RQERRIR0, 0xffffffffU);
+    wr(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT), QMU_Q_START);
+    rx_ready = 1;
+    printf("PEARL USB: rx start gpd=%llx buf=%llx q=%04x\n",
+        (unsigned long long)rx_gpd_pa, (unsigned long long)rxbuf_pa,
+        rd(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT)) & 0xffffU);
+    printf("PEARL USB: rx regs q=%08x sar=%08x hi=%08x cpr=%08x\n",
+        rd(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT)),
+        rd(usb.mac, U3D_RXQSAR(USB_EP_BULK_OUT)),
+        rd(usb.mac, U3D_RXQHIAR(USB_EP_BULK_OUT)),
+        rd(usb.mac, U3D_RXQCPR(USB_EP_BULK_OUT)));
+    return 0;
+}
+
+static int shell_rx_put(const uint8_t *data, uint32_t len);
+
+static struct qmu_gpd *
+usb_cdc_rx_gpd_at(unsigned index)
+{
+    return (struct qmu_gpd *)((uint8_t *)cdc_rx_gpd + index * GPD_STRIDE);
+}
+
+static void
+usb_cdc_rx_arm(unsigned index)
+{
+    struct qmu_gpd *g = usb_cdc_rx_gpd_at(index);
+    uint64_t next = cdc_rx_gpd_pa +
+        (uint64_t)((index + 1) % CDC_RX_GPD_COUNT) * GPD_STRIDE;
+    uint64_t buf = cdc_rxbuf_pa + (uint64_t)index * CDC_RX_BUF_SIZE;
+
+    bzero(g, GPD_STRIDE);
+    g->dw0_info = (CDC_RX_BUF_SIZE << 16) | GPD_IOC;
+    g->next_gpd = (uint32_t)next;
+    g->buffer = (uint32_t)buf;
+    ((uint8_t *)g)[14] = (uint8_t)(((buf >> 32) & 0xf) |
+        (((next >> 32) & 0xf) << 4));
+    ((uint8_t *)g)[1] = usb_gpd_checksum((uint8_t *)g);
+    usb_cache_clean(g, GPD_STRIDE);
+    g->dw0_info |= GPD_HWO;
+    usb_cache_clean(g, GPD_STRIDE);
+}
+
+static int
+usb_cdc_rx_start(void)
+{
+    if (!usb.mac || !cdc_rx_gpd || !cdc_rxbuf)
+        return -1;
+    if (rd(usb.mac, U3D_RXQCSR(USB_EP_CDC_OUT)) & QMU_Q_ACTIVE)
+        return -1;
+    bzero(cdc_rx_gpd, CDC_RX_GPD_COUNT * GPD_STRIDE);
+    cdc_rx_index = 0;
+    for (unsigned i = 0; i < CDC_RX_GPD_COUNT; i++)
+        usb_cdc_rx_arm(i);
+    wr(usb.mac, U3D_RXQHIAR(USB_EP_CDC_OUT),
+        (uint32_t)((cdc_rx_gpd_pa >> 32) & 0xf));
+    wr(usb.mac, U3D_RXQSAR(USB_EP_CDC_OUT), (uint32_t)cdc_rx_gpd_pa);
+    wr(usb.mac, U3D_QISAR0, QMU_RX_DONE_INT(USB_EP_CDC_OUT));
+    wr(usb.mac, U3D_QIESR0, QMU_RX_DONE_INT(USB_EP_CDC_OUT));
+    wr(usb.mac, U3D_RQERRIR0, 0xffffffffU);
+    wr(usb.mac, U3D_RXQCSR(USB_EP_CDC_OUT), QMU_Q_START);
+    cdc_rx_ready = 1;
+    printf("PEARL USB: cdc rx start gpd=%llx buf=%llx q=%04x\n",
+        (unsigned long long)cdc_rx_gpd_pa,
+        (unsigned long long)cdc_rxbuf_pa,
+        rd(usb.mac, U3D_RXQCSR(USB_EP_CDC_OUT)) & 0xffffU);
+    return 0;
+}
+
+static void
+usb_cdc_rx_poll(void)
+{
+    static unsigned cdc_rx_logged;
+    if (!cdc_rx_ready || !usb.mac)
+        return;
+    uint32_t status = rd(usb.mac, U3D_QISAR0) &
+        QMU_RX_DONE_INT(USB_EP_CDC_OUT);
+    if (status)
+        wr(usb.mac, U3D_QISAR0, status);
+    uint32_t errors = rd(usb.mac, U3D_RQERRIR0);
+    if (errors) {
+        if (cdc_rx_logged < 8) {
+            cdc_rx_logged++;
+            printf("PEARL USB: cdc rx err=%08x q=%08x cpr=%08x\n", errors,
+                rd(usb.mac, U3D_QISAR0),
+                rd(usb.mac, U3D_RXQCPR(USB_EP_CDC_OUT)));
+        }
+        wr(usb.mac, U3D_RQERRIR0, errors);
+    }
+
+    for (unsigned n = 0; n < CDC_RX_GPD_COUNT; n++) {
+        unsigned i = cdc_rx_index;
+        volatile struct qmu_gpd *g = (volatile struct qmu_gpd *)
+            usb_cdc_rx_gpd_at(i);
+        usb_cache_invalidate((const void *)g, GPD_STRIDE);
+        if (g->dw0_info & GPD_HWO)
+            break;
+        uint32_t len = g->dw3_info & 0xffff;
+        if (len > CDC_RX_BUF_SIZE)
+            len = CDC_RX_BUF_SIZE;
+        usb_cache_invalidate(cdc_rxbuf + (uint64_t)i * CDC_RX_BUF_SIZE,
+            CDC_RX_BUF_SIZE);
+        if (!shell_rx_put(cdc_rxbuf + (uint64_t)i * CDC_RX_BUF_SIZE, len))
+            break;
+        usb_cdc_rx_arm(i);
+        cdc_rx_index = (i + 1) % CDC_RX_GPD_COUNT;
+    }
+
+    wr(usb.mac, U3D_RXQCSR(USB_EP_CDC_OUT), QMU_Q_RESUME);
+    if (!(rd(usb.mac, U3D_RXQCSR(USB_EP_CDC_OUT)) & QMU_Q_ACTIVE))
+        wr(usb.mac, U3D_RXQCSR(USB_EP_CDC_OUT), QMU_Q_RESUME);
+}
+
+/* Leave a completed RX descriptor CPU-owned until the entire chunk fits. The
+ * OUT queue then NAKs when it runs out of hardware-owned descriptors. */
+static int
+shell_rx_put(const uint8_t *data, uint32_t len)
+{
+    uint32_t head = shell_rx_head;
+    uint32_t pending = head - __atomic_load_n(&shell_rx_tail, __ATOMIC_ACQUIRE);
+    if (pending > SHELL_RX_SIZE || len > SHELL_RX_SIZE - pending)
+        return 0;
+    uint32_t offset = head % SHELL_RX_SIZE;
+    uint32_t first = len < SHELL_RX_SIZE - offset ? len : SHELL_RX_SIZE - offset;
+    memcpy(shell_rx + offset, data, first);
+    memcpy(shell_rx, data + first, len - first);
+    __atomic_store_n(&shell_rx_head, head + len, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static int
+shell_rx_get(uint8_t *value)
+{
+    uint32_t tail = shell_rx_tail;
+    if (tail == __atomic_load_n(&shell_rx_head, __ATOMIC_ACQUIRE))
+        return 0;
+    *value = shell_rx[tail % SHELL_RX_SIZE];
+    __atomic_store_n(&shell_rx_tail, tail + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static uint32_t
+apple_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+        ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void
+apple_put_be32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+
+static uint16_t
+apple_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static int
+apple_contains(const uint8_t *data, uint32_t len, const char *needle)
+{
+    uint32_t n = (uint32_t)strlen(needle);
+    if (n > len)
+        return 0;
+    for (uint32_t i = 0; i + n <= len; i++)
+        if (!memcmp(data + i, needle, n))
+            return 1;
+    return 0;
+}
+
+static void apple_send_tcp(uint16_t host_sport, uint16_t host_dport,
+    uint16_t *mux_tx, uint8_t flags, uint32_t seq, uint32_t ack,
+    const uint8_t *payload, uint32_t len, uint16_t mux_rx);
+
+static void
+apple_tx_pending_push(const uint8_t *data, uint32_t len)
+{
+    if (apple_tx_pending_count >= APPLE_TX_PENDING_SLOTS) {
+        apple_tx_pending_head = (apple_tx_pending_head + 1) %
+            APPLE_TX_PENDING_SLOTS;
+        apple_tx_pending_count--;
+        printf("PEARL APPLE: tx pending full, drop oldest\n");
+    }
+    unsigned slot = apple_tx_pending_tail;
+    memcpy(apple_tx_pending[slot], data, len);
+    apple_tx_pending_len[slot] = len;
+    apple_tx_pending_tail = (slot + 1) % APPLE_TX_PENDING_SLOTS;
+    apple_tx_pending_count++;
+}
+
+static void
+apple_tx_flush(void)
+{
+    for (unsigned i = 0; i < APPLE_CONN_MAX; i++) {
+        struct apple_conn *c = &apple_conns[i];
+        if (!c->active || !c->synack_wait)
+            continue;
+        if (--c->synack_wait == 0) {
+            apple_send_tcp(c->sport, c->dport, &c->mux_tx, 0x12, 0,
+                c->host_seq + 1, NULL, 0, c->synack_muxrx);
+            c->dev_seq = 1;
+            printf("PEARL APPLE: tcp SYN/ACK delayed sport=%u dport=%u\n",
+                c->sport, c->dport);
+        }
+    }
+    while (apple_tx_pending_count && !usb.tx_busy) {
+        unsigned slot = apple_tx_pending_head;
+        if (!usb_tx_queue(apple_tx_pending[slot], apple_tx_pending_len[slot]))
+            break;
+        apple_tx_pending_head = (slot + 1) % APPLE_TX_PENDING_SLOTS;
+        apple_tx_pending_count--;
+    }
+}
+
+static void
+apple_send_tcp(uint16_t host_sport, uint16_t host_dport,
+    uint16_t *mux_tx, uint8_t flags, uint32_t seq, uint32_t ack,
+    const uint8_t *payload, uint32_t len, uint16_t mux_rx)
+{
+    uint8_t buf[1024];
+    uint32_t total = 16 + 20 + len;
+
+    if (total > sizeof(buf)) {
+        printf("PEARL APPLE: tcp frame too large total=%u\n", total);
+        return;
+    }
+    apple_put_be32(buf, 6);
+    apple_put_be32(buf + 4, total);
+    apple_put_be32(buf + 8, 0xfeedface);
+    buf[12] = (uint8_t)(*mux_tx >> 8);
+    buf[13] = (uint8_t)*mux_tx;
+    buf[14] = (uint8_t)(mux_rx >> 8);
+    buf[15] = (uint8_t)mux_rx;
+    (*mux_tx)++;
+    uint8_t *t = buf + 16;
+    t[0] = (uint8_t)(host_dport >> 8);
+    t[1] = (uint8_t)host_dport;
+    t[2] = (uint8_t)(host_sport >> 8);
+    t[3] = (uint8_t)host_sport;
+    apple_put_be32(t + 4, seq);
+    apple_put_be32(t + 8, ack);
+    t[12] = 5 << 4;
+    t[13] = flags;
+    t[14] = 0x10; t[15] = 0x00;
+    if (len)
+        memcpy(t + 20, payload, len);
+    if (!usb_tx_queue(buf, total))
+        apple_tx_pending_push(buf, total);
+}
+
+static void
+apple_send_xml(struct apple_conn *c, const char *body, uint32_t host_seq,
+    uint32_t host_len, uint16_t mux_rx)
+{
+    char xml[960];
+    int n = snprintf(xml, sizeof(xml),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+        "<plist version=\"1.0\"><dict>%s</dict></plist>", body);
+    if (n <= 0 || n >= (int)sizeof(xml)) {
+        printf("PEARL APPLE: xml too large n=%d\n", n);
+        return;
+    }
+    uint8_t frame[4 + sizeof(xml)];
+    apple_put_be32(frame, (uint32_t)n);
+    memcpy(frame + 4, xml, (size_t)n);
+    apple_send_tcp(c->sport, c->dport, &c->mux_tx, 0x10, c->dev_seq,
+        host_seq + host_len, frame, 4 + (uint32_t)n, mux_rx);
+    c->dev_seq += 4 + (uint32_t)n;
+}
+
+static uint64_t
+apple_get_le64(const uint8_t *p)
+{
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+static void
+apple_put_le64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++) {
+        p[i] = (uint8_t)v;
+        v >>= 8;
+    }
+}
+
+static uint32_t
+afc_append_str(uint8_t *buf, uint32_t off, const char *s)
+{
+    size_t n = strlen(s) + 1;
+    memcpy(buf + off, s, n);
+    return off + (uint32_t)n;
+}
+
+static uint32_t
+afc_append_kv(uint8_t *buf, uint32_t off, const char *key, const char *value)
+{
+    off = afc_append_str(buf, off, key);
+    return afc_append_str(buf, off, value);
+}
+
+static int
+apple_disk_usage(uint64_t *total, uint64_t *available)
+{
+    vnode_t root = vfs_rootvnode();
+    if (!root)
+        return -1;
+    mount_t mp = vnode_mount(root);
+    const struct vfsstatfs *s = vfs_statfs(mp);
+    *total = (uint64_t)s->f_blocks * s->f_bsize;
+    *available = (uint64_t)s->f_bavail * s->f_bsize;
+    vnode_put(root);
+    return 0;
+}
+
+static void
+afc_send_packet(struct apple_conn *c, uint64_t packet_num, uint64_t operation,
+    const uint8_t *payload, uint32_t payload_len, uint32_t host_seq,
+    uint32_t host_len, uint16_t mux_rx)
+{
+    uint8_t pkt[1024];
+    uint8_t err[8];
+    uint32_t total = AFC_HEADER_SIZE + payload_len;
+
+    if (total > 980) {
+        apple_put_le64(err, 15); /* AFC_E_OP_NOT_SUPPORTED */
+        payload = err;
+        payload_len = sizeof(err);
+        operation = 0x01; /* AFC_OP_STATUS */
+        total = AFC_HEADER_SIZE + payload_len;
+    }
+    memcpy(pkt, "CFA6LPAA", 8);
+    apple_put_le64(pkt + 8, total);
+    apple_put_le64(pkt + 16, total);
+    apple_put_le64(pkt + 24, packet_num);
+    apple_put_le64(pkt + 32, operation);
+    if (apple_afc_logged < 48) {
+        apple_afc_logged++;
+        printf("PEARL AFC: tx op=%llu len=%u\n",
+            (unsigned long long)operation, payload_len);
+    }
+    if (payload_len)
+        memcpy(pkt + AFC_HEADER_SIZE, payload, payload_len);
+    apple_send_tcp(c->sport, c->dport, &c->mux_tx, 0x10, c->dev_seq,
+        host_seq + host_len, pkt, total, mux_rx);
+    c->dev_seq += total;
+}
+
+static void
+afc_status(struct apple_conn *c, uint64_t packet_num, uint64_t code,
+    uint32_t host_seq, uint32_t host_len, uint16_t mux_rx)
+{
+    uint8_t buf[8];
+    apple_put_le64(buf, code);
+    afc_send_packet(c, packet_num, 0x01, buf, sizeof(buf), host_seq,
+        host_len, mux_rx);
+}
+
+static int
+afc_is_dir(const char *path)
+{
+    return !strcmp(path, "/") || !strcmp(path, "/DCIM") ||
+        !strcmp(path, "/DCIM/100APPLE") || !strcmp(path, "/PublicStaging") ||
+        !strcmp(path, "/Books") || !strcmp(path, "/Downloads") ||
+        !strcmp(path, "/iTunes_Control") ||
+        !strcmp(path, "/iTunes_Control/iTunes");
+}
+
+static int
+afc_is_file(const char *path)
+{
+    return !strcmp(path, AFC_MARKER_PATH);
+}
+
+static void
+afc_handle(struct apple_conn *c, const uint8_t *payload, uint32_t len,
+    uint64_t packet_num, uint64_t operation, uint32_t host_seq,
+    uint32_t host_len, uint16_t mux_rx)
+{
+    if (operation == 0x0B) { /* AFC_OP_GET_DEVINFO */
+        uint8_t buf[256];
+        uint32_t off = 0;
+        uint64_t total = 0, freeb = 0;
+        char total_s[32], free_s[32];
+        if (apple_disk_usage(&total, &freeb)) {
+            total = 0;
+            freeb = 0;
+        }
+        snprintf(total_s, sizeof(total_s), "%llu",
+            (unsigned long long)total);
+        snprintf(free_s, sizeof(free_s), "%llu",
+            (unsigned long long)freeb);
+        off = afc_append_kv(buf, off, "Model", "iPhone X");
+        off = afc_append_kv(buf, off, "FSTotalBytes", total_s);
+        off = afc_append_kv(buf, off, "FSFreeBytes", free_s);
+        off = afc_append_kv(buf, off, "FSBlockSize", "4096");
+        afc_send_packet(c, packet_num, 0x02, buf, off, host_seq, host_len,
+            mux_rx);
+        return;
+    }
+    if (operation == 0x03) { /* AFC_OP_READ_DIR */
+        if (!len || payload[len - 1] != 0) {
+            afc_status(c, packet_num, 7, host_seq, host_len, mux_rx);
+            return;
+        }
+        const char *path = (const char *)payload;
+        uint8_t buf[128];
+        uint32_t off = 0;
+        if (!strcmp(path, "/")) {
+            off = afc_append_str(buf, off, "DCIM");
+            off = afc_append_str(buf, off, "PublicStaging");
+            off = afc_append_str(buf, off, "Books");
+            off = afc_append_str(buf, off, "Downloads");
+            off = afc_append_str(buf, off, "iTunes_Control");
+        } else if (!strcmp(path, "/DCIM")) {
+            off = afc_append_str(buf, off, "100APPLE");
+        } else if (!strcmp(path, "/iTunes_Control")) {
+            off = afc_append_str(buf, off, "iTunes");
+        } else if (!strcmp(path, "/iTunes_Control/iTunes")) {
+            off = afc_append_str(buf, off, "i4tools2.acc");
+        } else if (!afc_is_dir(path)) {
+            afc_status(c, packet_num, 8, host_seq, host_len, mux_rx);
+            return;
+        }
+        afc_send_packet(c, packet_num, 0x02, buf, off, host_seq, host_len,
+            mux_rx);
+        return;
+    }
+    if (operation == 0x0A) { /* AFC_OP_GET_FILE_INFO */
+        if (!len || payload[len - 1] != 0) {
+            afc_status(c, packet_num, 7, host_seq, host_len, mux_rx);
+            return;
+        }
+        const char *path = (const char *)payload;
+        int is_file = afc_is_file(path);
+        if (!afc_is_dir(path) && !is_file) {
+            afc_status(c, packet_num, 8, host_seq, host_len, mux_rx);
+            return;
+        }
+        uint8_t buf[256];
+        uint32_t off = 0;
+        char size_s[32];
+        snprintf(size_s, sizeof(size_s), "%u",
+            is_file ? (unsigned)(sizeof(afc_marker_data) - 1) : 0);
+        off = afc_append_kv(buf, off, "st_size", size_s);
+        off = afc_append_kv(buf, off, "st_blocks", "0");
+        off = afc_append_kv(buf, off, "st_nlink", "1");
+        off = afc_append_kv(buf, off, "st_ifmt",
+            is_file ? "S_IFREG" : "S_IFDIR");
+        off = afc_append_kv(buf, off, "st_mtime", "1700000000");
+        off = afc_append_kv(buf, off, "st_birthtime", "1700000000");
+        afc_send_packet(c, packet_num, 0x02, buf, off, host_seq, host_len,
+            mux_rx);
+        return;
+    }
+    if (operation == 0x0D) { /* AFC_OP_FILE_OPEN */
+        if (len < 9 || payload[len - 1] != 0) {
+            afc_status(c, packet_num, 7, host_seq, host_len, mux_rx);
+            return;
+        }
+        const char *path = (const char *)(payload + 8);
+        if (!afc_is_file(path)) {
+            afc_status(c, packet_num, 8, host_seq, host_len, mux_rx);
+            return;
+        }
+        uint8_t handle[8];
+        apple_put_le64(handle, 1);
+        afc_send_packet(c, packet_num, 0x0E, handle, sizeof(handle),
+            host_seq, host_len, mux_rx);
+        return;
+    }
+    if (operation == 0x0F) { /* AFC_OP_FILE_READ */
+        if (len < 16) {
+            afc_status(c, packet_num, 7, host_seq, host_len, mux_rx);
+            return;
+        }
+        uint64_t handle = apple_get_le64(payload);
+        uint64_t size = apple_get_le64(payload + 8);
+        if (handle != 1) {
+            afc_status(c, packet_num, 8, host_seq, host_len, mux_rx);
+            return;
+        }
+        uint32_t n = (uint32_t)(sizeof(afc_marker_data) - 1);
+        if (size < n)
+            n = (uint32_t)size;
+        afc_send_packet(c, packet_num, 0x02,
+            (const uint8_t *)afc_marker_data, n, host_seq, host_len,
+            mux_rx);
+        return;
+    }
+    if (operation == 0x11) { /* AFC_OP_FILE_SEEK */
+        afc_status(c, packet_num, 0, host_seq, host_len, mux_rx);
+        return;
+    }
+    if (operation == 0x12) { /* AFC_OP_FILE_TELL */
+        uint8_t pos[8];
+        apple_put_le64(pos, 0);
+        afc_send_packet(c, packet_num, 0x13, pos, sizeof(pos), host_seq,
+            host_len, mux_rx);
+        return;
+    }
+    if (operation == 0x16) { /* AFC_OP_GET_CON_INFO */
+        uint8_t buf[64];
+        uint32_t off = afc_append_kv(buf, 0, "Model", "iPhone X");
+        afc_send_packet(c, packet_num, 0x02, buf, off, host_seq, host_len,
+            mux_rx);
+        return;
+    }
+    if (operation == 0x17 || operation == 0x19 || operation == 0x1A ||
+        operation == 0x14) { /* SET_CON_OPTIONS, SET_*_BS, FILE_CLOSE */
+        afc_status(c, packet_num, 0, host_seq, host_len, mux_rx);
+        return;
+    }
+    afc_status(c, packet_num, 15, host_seq, host_len, mux_rx);
+}
+
+static void
+afc_rx(struct apple_conn *c, const uint8_t *data, uint32_t len,
+    uint32_t host_seq, uint32_t host_len, uint16_t mux_rx)
+{
+    if (len > sizeof(c->afc_rx) - c->afc_rx_len) {
+        c->afc_rx_len = 0;
+        if (len > sizeof(c->afc_rx)) {
+            afc_status(c, 0, 7, host_seq, host_len, mux_rx);
+            return;
+        }
+    }
+    memcpy(c->afc_rx + c->afc_rx_len, data, len);
+    c->afc_rx_len += len;
+    while (c->afc_rx_len >= AFC_HEADER_SIZE) {
+        uint8_t *p = c->afc_rx;
+        if (memcmp(p, "CFA6LPAA", 8)) {
+            c->afc_rx_len = 0;
+            break;
+        }
+        uint64_t entire = apple_get_le64(p + 8);
+        uint64_t this_len = apple_get_le64(p + 16);
+        uint64_t packet_num = apple_get_le64(p + 24);
+        uint64_t operation = apple_get_le64(p + 32);
+        if (apple_afc_logged < 24) {
+            apple_afc_logged++;
+            printf("PEARL AFC: op=%llu len=%u pkt=%llu\n",
+                (unsigned long long)operation,
+                (uint32_t)(entire - AFC_HEADER_SIZE),
+                (unsigned long long)packet_num);
+        }
+        if (entire < AFC_HEADER_SIZE || this_len < AFC_HEADER_SIZE ||
+            this_len > entire || entire > sizeof(c->afc_rx)) {
+            c->afc_rx_len = 0;
+            break;
+        }
+        if (c->afc_rx_len < entire)
+            break;
+        afc_handle(c, p + AFC_HEADER_SIZE,
+            (uint32_t)(entire - AFC_HEADER_SIZE), packet_num, operation,
+            host_seq, host_len, mux_rx);
+        if (c->afc_rx_len > entire)
+            memmove(p, p + entire,
+                c->afc_rx_len - (uint32_t)entire);
+        c->afc_rx_len -= (uint32_t)entire;
+    }
+}
+
+static int
+apple_battery_sample(struct lk_battery_sample *sample)
+{
+    return yukino_power_last(sample);
+}
+
+static void
+apple_lockdown_reply(struct apple_conn *c, const uint8_t *p, uint32_t n,
+    uint32_t seq, uint32_t pl, uint16_t mux_rx)
+{
+    const char *body;
+    char value[768];
+    if (apple_contains(p, n, "QueryType")) {
+        body = "<key>Type</key><string>com.apple.mobile.lockdown</string>";
+    } else if (apple_contains(p, n, "GetValue")) {
+        const char *v = NULL;
+        if (!apple_contains(p, n, "<key>Key</key>") &&
+            !apple_contains(p, n, "<key>Domain</key>")) {
+            body = "<key>Request</key><string>GetValue</string>"
+                "<key>Value</key><dict>"
+                "<key>ActivationState</key><string>Activated</string>"
+                "<key>BuildVersion</key><string>20H392</string>"
+                "<key>DeviceClass</key><string>iPhone</string>"
+                "<key>DeviceName</key><string>Pearl</string>"
+                "<key>HardwareModel</key><string>D22AP</string>"
+                "<key>ModelName</key><string>iPhone X</string>"
+                "<key>ModelNumber</key><string>MQA52CH/A</string>"
+                "<key>ProductType</key><string>iPhone10,3</string>"
+                "<key>ProductVersion</key><string>16.7.16</string>"
+                "<key>RegionInfo</key><string>CH/A</string>"
+                "<key>SerialNumber</key><string>0000803000000000000000000000000000000000</string>"
+                "<key>UniqueDeviceID</key><string>0000803000000000000000000000000000000000</string>"
+                "<key>PasswordProtected</key><false/>"
+                "</dict>";
+            apple_send_xml(c, body, seq, pl, mux_rx);
+            return;
+        }
+        if (apple_contains(p, n, "com.apple.mobile.battery")) {
+            struct lk_battery_sample bs;
+            if (apple_battery_sample(&bs)) {
+                body = "<key>Request</key><string>GetValue</string>"
+                    "<key>Error</key><string>MissingKey</string>";
+                apple_send_xml(c, body, seq, pl, mux_rx);
+                return;
+            }
+            int wrote = snprintf(value, sizeof(value),
+                "<key>Request</key><string>GetValue</string>"
+                "<key>Value</key><dict>"
+                "<key>BatteryCurrentCapacity</key><integer>%u</integer>"
+                "<key>BatteryIsCharging</key><%s/>"
+                "<key>ExternalConnected</key><%s/>"
+                "<key>ExternalChargeCapable</key><%s/>"
+                "<key>BatteryVoltage</key><integer>%u</integer>"
+                "<key>BatteryTemperature</key><integer>%d</integer>"
+                "<key>BatteryCycleCount</key><integer>%u</integer>"
+                "<key>BatteryCurrent</key><integer>%d</integer>"
+                "<key>BatteryAverageCurrent</key><integer>%d</integer>"
+                "<key>BatteryRemainingCapacity</key><integer>%u</integer>"
+                "<key>BatteryFullCapacity</key><integer>%u</integer>"
+                "<key>BatteryDesignCapacity</key><integer>%u</integer>"
+                "</dict>",
+                bs.soc, bs.charging ? "true" : "false",
+                bs.external ? "true" : "false",
+                (bs.external && !bs.charge_inhibit) ? "true" : "false",
+                bs.voltage_mv, bs.temperature_decic, bs.cycles,
+                bs.current_ma, bs.average_ma, bs.remaining_mah,
+                bs.full_mah, bs.design_mah);
+            if (wrote <= 0 || wrote >= (int)sizeof(value)) {
+                body = "<key>Request</key><string>GetValue</string>"
+                    "<key>Error</key><string>MissingKey</string>";
+            } else {
+                body = value;
+            }
+            apple_send_xml(c, body, seq, pl, mux_rx);
+            return;
+        }
+        if (apple_contains(p, n, "com.apple.disk_usage")) {
+            uint64_t total = 0, available = 0;
+            if (apple_disk_usage(&total, &available)) {
+                total = 0;
+                available = 0;
+            }
+            int wrote = snprintf(value, sizeof(value),
+                "<key>Request</key><string>GetValue</string>"
+                "<key>Value</key><dict>"
+                "<key>TotalDataCapacity</key><integer>%llu</integer>"
+                "<key>TotalDataAvailable</key><integer>%llu</integer>"
+                "<key>TotalDiskCapacity</key><integer>%llu</integer>"
+                "<key>TotalSystemCapacity</key><integer>%llu</integer>"
+                "<key>TotalSystemAvailable</key><integer>%llu</integer>"
+                "</dict>",
+                (unsigned long long)total,
+                (unsigned long long)available,
+                (unsigned long long)total,
+                (unsigned long long)total,
+                (unsigned long long)available);
+            if (wrote <= 0 || wrote >= (int)sizeof(value)) {
+                body = "<key>Request</key><string>GetValue</string>"
+                    "<key>Error</key><string>MissingKey</string>";
+            } else {
+                body = value;
+            }
+            apple_send_xml(c, body, seq, pl, mux_rx);
+            return;
+        }
+        if (apple_contains(p, n, "ProductVersion"))
+            v = "16.7.16";
+        else if (apple_contains(p, n, "DeviceClass"))
+            v = "iPhone";
+        else if (apple_contains(p, n, "ProductType"))
+            v = "iPhone10,3";
+        else if (apple_contains(p, n, "UniqueDeviceID") ||
+                 apple_contains(p, n, "SerialNumber"))
+            v = "0000803000000000000000000000000000000000";
+        else if (apple_contains(p, n, "BuildVersion"))
+            v = "20H392";
+        else if (apple_contains(p, n, "DeviceName"))
+            v = "Pearl";
+        else if (apple_contains(p, n, "HardwareModel"))
+            v = "D22AP";
+        else if (apple_contains(p, n, "HardwarePlatform"))
+            v = "t8015";
+        else if (apple_contains(p, n, "CPUArchitecture"))
+            v = "arm64";
+        else if (apple_contains(p, n, "RegulatoryModelNumber"))
+            v = "A1865";
+        else if (apple_contains(p, n, "ModelName"))
+            v = "iPhone X";
+        else if (apple_contains(p, n, "ModelNumber"))
+            v = "MQA52CH/A";
+        else if (apple_contains(p, n, "ProductName"))
+            v = "iPhone10,3";
+        else if (apple_contains(p, n, "ActivationState"))
+            v = "Activated";
+        else if (apple_contains(p, n, "RegionInfo"))
+            v = "CH/A";
+        if (v) {
+            snprintf(value, sizeof(value),
+                "<key>Request</key><string>GetValue</string>"
+                "<key>Value</key><string>%s</string>", v);
+            body = value;
+        } else {
+            body = "<key>Request</key><string>GetValue</string>"
+                "<key>Error</key><string>MissingKey</string>";
+        }
+    } else if (apple_contains(p, n, "SetValue")) {
+        body = "<key>Request</key><string>SetValue</string>";
+    } else if (apple_contains(p, n, "StopSession")) {
+        body = "<key>Request</key><string>StopSession</string>";
+    } else if (apple_contains(p, n, "Goodbye")) {
+        body = "<key>Request</key><string>Goodbye</string>";
+    } else if (apple_contains(p, n, "StartService")) {
+        if (apple_contains(p, n, "com.apple.afc2")) {
+            snprintf(value, sizeof(value),
+                "<key>Request</key><string>StartService</string>"
+                "<key>Port</key><integer>%d</integer>"
+                "<key>ServicePort</key><integer>%d</integer>"
+                "<key>EnableServiceSSL</key><false/>",
+                APPLE_AFC2_PORT, APPLE_AFC2_PORT);
+            body = value;
+        } else if (apple_contains(p, n, "com.apple.afc")) {
+            snprintf(value, sizeof(value),
+                "<key>Request</key><string>StartService</string>"
+                "<key>Port</key><integer>%d</integer>"
+                "<key>ServicePort</key><integer>%d</integer>"
+                "<key>EnableServiceSSL</key><false/>",
+                APPLE_AFC_PORT, APPLE_AFC_PORT);
+            body = value;
+        } else {
+            body = "<key>Request</key><string>StartService</string>"
+                "<key>Error</key><string>InvalidService</string>";
+        }
+    } else if (apple_contains(p, n, "StartSession")) {
+        snprintf(value, sizeof(value),
+            "<key>Request</key><string>StartSession</string>"
+            "<key>SessionID</key><string>PEARL%08x</string>"
+            "<key>EnableSessionSSL</key><false/>", ++apple_session_seq);
+        body = value;
+    } else if (apple_contains(p, n, ">Pair<") ||
+               apple_contains(p, n, "ValidatePair") ||
+               apple_contains(p, n, "Unpair")) {
+        body = "<key>Request</key><string>Pair</string>"
+            "<key>Error</key><string>InvalidHostID</string>";
+    } else {
+        body = "<key>Error</key><string>InvalidRequest</string>";
+    }
+    apple_send_xml(c, body, seq, pl, mux_rx);
+}
+
+static struct apple_conn *
+apple_conn_find(uint16_t sport, uint16_t dport)
+{
+    for (unsigned i = 0; i < APPLE_CONN_MAX; i++) {
+        struct apple_conn *c = &apple_conns[i];
+        if (c->active && c->sport == sport && c->dport == dport)
+            return c;
+    }
+    return NULL;
+}
+
+static struct apple_conn *
+apple_conn_alloc(uint16_t sport, uint16_t dport)
+{
+    for (unsigned i = 0; i < APPLE_CONN_MAX; i++) {
+        struct apple_conn *c = &apple_conns[i];
+        if (!c->active) {
+            memset(c, 0, sizeof(*c));
+            c->sport = sport;
+            c->dport = dport;
+            c->active = 1;
+            return c;
+        }
+    }
+    struct apple_conn *c = &apple_conns[0];
+    memset(c, 0, sizeof(*c));
+    c->sport = sport;
+    c->dport = dport;
+    c->active = 1;
+    printf("PEARL APPLE: conn table full, recycle sport=%u dport=%u\n",
+        sport, dport);
+    return c;
+}
+
+static void
+apple_conn_reset(struct apple_conn *c)
+{
+    c->active = 0;
+    c->synack_wait = 0;
+    c->afc_rx_len = 0;
+}
+
+static void
+apple_send_rst(uint16_t sport, uint16_t dport, uint32_t seq,
+    uint32_t payload_len, uint16_t mux_rx)
+{
+    uint16_t mux_tx = 0;
+    printf("PEARL APPLE: tcp RST sport=%u dport=%u\n", sport, dport);
+    apple_send_tcp(sport, dport, &mux_tx, 0x14, 0,
+        seq + payload_len, NULL, 0, mux_rx);
+}
+
+static int
+apple_service_port(uint16_t dport)
+{
+    return dport == APPLE_LOCKDOWN_PORT || dport == APPLE_AFC_PORT ||
+        dport == APPLE_AFC2_PORT;
+}
+
+static void
+apple_rx(const uint8_t *data, uint32_t len)
+{
+    for (uint32_t i = 0; i < len; i++) {
+        if (apple_rx_len >= sizeof(apple_rx_buf))
+            apple_rx_len = 0;
+        apple_rx_buf[apple_rx_len++] = data[i];
+        while (apple_rx_len >= 8) {
+            uint32_t proto = apple_be32(apple_rx_buf);
+            uint32_t plen = apple_be32(apple_rx_buf + 4);
+            if (plen < 8 || plen > sizeof(apple_rx_buf)) {
+                apple_rx_len = 0;
+                break;
+            }
+            if (apple_rx_len < plen)
+                break;
+            if (apple_pkt_logged < 16) {
+                apple_pkt_logged++;
+                printf("PEARL APPLE: pkt proto=%u plen=%u b4=%02x\n",
+                    proto, plen, apple_rx_buf[4]);
+            }
+            if (proto == 0) {
+                uint8_t reply[20];
+                apple_put_be32(reply, 0);
+                apple_put_be32(reply + 4, 20);
+                apple_put_be32(reply + 8, 2);
+                apple_put_be32(reply + 12, 0);
+                apple_put_be32(reply + 16, 0);
+                if (usb_tx_queue(reply, sizeof(reply))) {
+                    apple_version_done = 1;
+                    printf("PEARL APPLE: usbmux version reply v2.0\n");
+                }
+            } else if (proto == 6) {
+                const uint8_t *t = apple_rx_buf + 16;
+                if (plen >= 36) {
+                    uint8_t flags = t[13];
+                    uint16_t sport = apple_be16(t);
+                    uint16_t dport = apple_be16(t + 2);
+                    uint32_t seq = apple_be32(t + 4);
+                    uint32_t ack = apple_be32(t + 8);
+                    unsigned off = (unsigned)(t[12] >> 4) * 4;
+                    const uint8_t *payload = t + off;
+                    uint32_t pl = plen - 16 - off;
+                    uint16_t mux_rx = apple_be16(apple_rx_buf + 12);
+                    if (off < 20 || plen < 16 + off)
+                        pl = 0;
+                    if (apple_tcp_logged < 8) {
+                        apple_tcp_logged++;
+                        printf("PEARL APPLE: tcp sport=%u dport=%u flags=%02x seq=%u ack=%u len=%u\n",
+                            sport, dport, flags, seq, ack, pl);
+                    }
+                    if (flags & 0x02) {
+                        if (apple_service_port(dport)) {
+                            struct apple_conn *c = apple_conn_find(sport, dport);
+                            if (!c)
+                                c = apple_conn_alloc(sport, dport);
+                            c->host_seq = seq;
+                            c->dev_seq = 0;
+                            c->mux_tx = 0;
+                            c->afc_rx_len = 0;
+                            c->synack_muxrx = mux_rx;
+                            c->synack_wait = 1;
+                            printf("PEARL APPLE: tcp SYN pending sport=%u dport=%u\n",
+                                sport, dport);
+                        } else {
+                            apple_send_rst(sport, dport, seq, 1, mux_rx);
+                        }
+                    } else if (flags & 0x04) {
+                        struct apple_conn *c = apple_conn_find(sport, dport);
+                        if (c)
+                            apple_conn_reset(c);
+                    } else {
+                        struct apple_conn *c = apple_conn_find(sport, dport);
+                        if (pl && (!c || !apple_service_port(dport))) {
+                            apple_send_rst(sport, dport, seq, pl, mux_rx);
+                        } else if (pl) {
+                            uint32_t n = pl < 64 ? pl : 64;
+                            printf("PEARL APPLE: tcp data len=%u head=%02x%02x%02x%02x\n",
+                                pl, payload[0], n > 1 ? payload[1] : 0,
+                                n > 2 ? payload[2] : 0, n > 3 ? payload[3] : 0);
+                            if (dport == APPLE_LOCKDOWN_PORT)
+                                apple_lockdown_reply(c, payload, pl, seq, pl,
+                                    mux_rx);
+                            else
+                                afc_rx(c, payload, pl, seq, pl, mux_rx);
+                        }
+                        if ((flags & 0x01) && c) {
+                            apple_send_tcp(c->sport, c->dport, &c->mux_tx,
+                                0x11, c->dev_seq, seq + pl + 1, NULL, 0,
+                                mux_rx);
+                            c->dev_seq++;
+                            apple_conn_reset(c);
+                        }
+                    }
+                }
+            } else if (proto == 1 || proto == 2) {
+                printf("PEARL APPLE: mux proto=%u len=%u\n", proto, plen);
+            }
+            if (apple_rx_len > plen)
+                memmove(apple_rx_buf, apple_rx_buf + plen,
+                    apple_rx_len - plen);
+            apple_rx_len -= plen;
+        }
+    }
+}
+
+static void
+usb_rx_poll(void)
+{
+    static unsigned rx_logged;
+    if (!rx_ready || !usb.mac)
+        return;
+    uint32_t status = rd(usb.mac, U3D_QISAR0) &
+        QMU_RX_DONE_INT(USB_EP_BULK_OUT);
+    if (status)
+        wr(usb.mac, U3D_QISAR0, status);
+    uint32_t errors = rd(usb.mac, U3D_RQERRIR0);
+    if (errors) {
+        if (rx_logged < 8) {
+            rx_logged++;
+            printf("PEARL USB: rx err=%08x q=%08x cpr=%08x\n", errors,
+                rd(usb.mac, U3D_QISAR0),
+                rd(usb.mac, U3D_RXQCPR(USB_EP_BULK_OUT)));
+        }
+        wr(usb.mac, U3D_RQERRIR0, errors);
+    }
+
+    for (unsigned n = 0; n < RX_GPD_COUNT; n++) {
+        unsigned i = rx_index;
+        volatile struct qmu_gpd *g = (volatile struct qmu_gpd *)
+            usb_rx_gpd_at(i);
+        usb_cache_invalidate((const void *)g, GPD_STRIDE);
+        if (g->dw0_info & GPD_HWO)
+            break;
+        uint32_t len = g->dw3_info & 0xffff;
+        if (len > RX_BUF_SIZE)
+            len = RX_BUF_SIZE;
+        if (usb_apple_mode && apple_gpd_logged < 32) {
+            apple_gpd_logged++;
+            printf("PEARL APPLE: rx gpd i=%u len=%u\n", i, len);
+        }
+        if (rx_logged < 8 || (shell_trace_on && len >= 64)) {
+            if (rx_logged < 8)
+                rx_logged++;
+            printf("PEARL USB: rx gpd i=%u len=%u\n", i, len);
+        }
+        usb_cache_invalidate(rxbuf + (uint64_t)i * RX_BUF_SIZE,
+            RX_BUF_SIZE);
+        if (usb_apple_mode)
+            apple_rx(rxbuf + (uint64_t)i * RX_BUF_SIZE, len);
+        else if (!shell_rx_put(rxbuf + (uint64_t)i * RX_BUF_SIZE, len))
+            break;
+        usb_rx_arm(i);
+        rx_index = (i + 1) % RX_GPD_COUNT;
+    }
+
+    /* The QMU goes inactive between GPD batches (and after RXQ_EMPTY).
+     * Resume unconditionally, exactly like ruby_ep2_rx_resume(): waiting
+     * for a poll that processed a GPD leaves the remaining host packets
+     * NAKed forever. */
+    wr(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT), QMU_Q_RESUME);
+    if (!(rd(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT)) & QMU_Q_ACTIVE))
+        wr(usb.mac, U3D_RXQCSR(USB_EP_BULK_OUT), QMU_Q_RESUME);
+}
+
+static int
+usb_cdc_console_ready(void)
+{
+    return usb_composite_mode ? (cdc_tx_ready != 0) :
+        (usb.tx_ready != 0);
+}
+
+static int
+usb_cdc_console_busy(void)
+{
+    return usb_composite_mode ? (cdc_tx_busy != 0) :
+        (usb.tx_busy != 0);
+}
+
+static int
+usb_cdc_console_queue(const uint8_t *data, unsigned len)
+{
+    return usb_composite_mode ? usb_cdc_tx_queue(data, len) :
+        usb_tx_queue(data, len);
+}
+
+static void
+usb_cdc_console_poll(void)
+{
+    if (usb_composite_mode)
+        usb_cdc_tx_poll();
+    else
+        usb_tx_poll();
+}
+
+static int
+usb_cdc_console_rx_ready(void)
+{
+    return usb_composite_mode ? (cdc_rx_ready != 0) :
+        (rx_ready != 0);
+}
+
+static int
+usb_cdc_console_pump(void)
+{
+    lck_mtx_lock(&usb_control_lock);
+    if (!usb.configured || !usb_cdc_console_rx_ready()) {
+        lck_mtx_unlock(&usb_control_lock);
+        return ENOTCONN;
+    }
+    if (usb_composite_mode)
+        usb_cdc_rx_poll();
+    else
+        usb_rx_poll();
+    usb_cdc_console_poll();
+    lck_mtx_unlock(&usb_control_lock);
+    return 0;
+}
+
+static uint32_t
+shell_console_generation(void)
+{
+    lck_mtx_lock(&usb_control_lock);
+    uint32_t generation = usb.config_generation;
+    lck_mtx_unlock(&usb_control_lock);
+    return generation;
+}
+
+static int
+shell_write(const uint8_t *data, unsigned len, uint32_t generation)
+{
+    uint64_t expires;
+    int error = 0;
+    clock_interval_to_deadline(CDC_TX_TIMEOUT_SEC, NSEC_PER_SEC, &expires);
+    lck_mtx_lock(&usb_control_lock);
+    while (len) {
+        if (!usb.configured || !usb_cdc_console_ready() ||
+            usb.config_generation != generation) {
+            error = ENOTCONN;
+            break;
+        }
+        usb_cdc_console_poll();
+        if (!usb_cdc_console_busy()) {
+            unsigned n = len > CDC_TX_BUF_SIZE ? CDC_TX_BUF_SIZE : len;
+            if (!usb_cdc_console_queue(data, n)) {
+                error = EIO;
+                break;
+            }
+            data += n;
+            len -= n;
+            clock_interval_to_deadline(CDC_TX_TIMEOUT_SEC, NSEC_PER_SEC, &expires);
+            continue;
+        }
+        if (mach_absolute_time() >= expires) {
+            error = ETIMEDOUT;
+            break;
+        }
+
+        /* QMU completion is polled on Pearl. Release the lock during the
+         * wait so EP0 can handle control requests and bus resets. */
+        lck_mtx_unlock(&usb_control_lock);
+        uint64_t poll;
+        clock_interval_to_deadline(CDC_TX_POLL_US, NSEC_PER_USEC, &poll);
+        (void)assert_wait_deadline((event_t)&usb_started, THREAD_UNINT, poll);
+        thread_block(THREAD_CONTINUE_NULL);
+        lck_mtx_lock(&usb_control_lock);
+    }
+    lck_mtx_unlock(&usb_control_lock);
+    return error;
+}
+
+static void
+shell_puts(const char *text)
+{
+    if (text)
+        (void)shell_write((const uint8_t *)text, (unsigned)strlen(text),
+            shell_console_generation());
+}
+
+static void
+shell_printf(const char *format, ...)
+{
+    char text[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    shell_puts(text);
+}
+
+static void usb_log_file_sync(void);
+static void usb_log_file_open(void);
+static void usb_log_file_write(const char *data, uint32_t len);
+
+static void
+shell_trace(const char *format, ...)
+{
+    char text[256];
+    va_list args;
+    if (!shell_trace_on)
+        return;
+    if (!usb.log_vp)
+        usb_log_file_open();
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    printf("PEARL trace: %s\n", text);
+    usb_log_file_sync();
+}
+
+static int
+shell_rx_wait(unsigned ticks)
+{
+    for (unsigned i = 0; i < ticks; i++) {
+        int error = usb_cdc_console_pump();
+        if (error)
+            return error;
+        if (__atomic_load_n(&shell_rx_head, __ATOMIC_ACQUIRE) !=
+            shell_rx_tail)
+            return 0;
+        tsleep(&usb_started, PZERO, "pearlsh", 1);
+    }
+    return ETIMEDOUT;
+}
+
+static int
+shell_read_exact(uint8_t *data, uint32_t bytes)
+{
+    uint32_t got = 0;
+    while (got < bytes) {
+        int error = usb_cdc_console_pump();
+        if (error)
+            return error;
+        uint8_t value;
+        while (got < bytes && shell_rx_get(&value))
+            data[got++] = value;
+        if (got < bytes) {
+            error = shell_rx_wait(6000);
+            if (error) {
+                printf("PEARL USB: read timeout got=%u/%u\n", got, bytes);
+                shell_trace("read timeout %u/%u", got, bytes);
+                return error;
+            }
+        }
+    }
+    return 0;
+}
+
+static int
+shell_read_line(char *buffer, size_t size)
+{
+    size_t length = 0;
+    for (;;) {
+        int error = usb_cdc_console_pump();
+        if (error)
+            return error;
+        uint8_t value;
+        if (!shell_rx_get(&value)) {
+            error = shell_rx_wait(6000);
+            if (error)
+                return error;
+            continue;
+        }
+        if (value == 0 || value == '\r')
+            continue;
+        if (value == '\n')
+            break;
+        if (length + 1 < size)
+            buffer[length++] = (char)value;
+    }
+    buffer[length] = 0;
+    return 0;
+}
+
+static int
+shell_mkdir_one(const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL, parent = NULL;
+    if (!vnode_lookup(path, 0, &vp, ctx)) {
+        int type = vnode_vtype(vp);
+        vnode_put(vp);
+        return type == VDIR ? 0 : ENOTDIR;
+    }
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1])
+        return EINVAL;
+    char parent_path[256];
+    size_t length = (size_t)(slash - path);
+    if (!length) {
+        parent_path[0] = '/';
+        parent_path[1] = 0;
+    } else {
+        if (length >= sizeof(parent_path))
+            return ENAMETOOLONG;
+        memcpy(parent_path, path, length);
+        parent_path[length] = 0;
+    }
+    int error = vnode_lookup(parent_path, 0, &parent, ctx);
+    if (error)
+        return error;
+    struct componentname cn;
+    memset(&cn, 0, sizeof(cn));
+    cn.cn_nameiop = CREATE;
+    cn.cn_flags = ISLASTCN;
+    cn.cn_nameptr = cn.cn_pnbuf = __DECONST(char *, slash + 1);
+    cn.cn_namelen = (int)strlen(slash + 1);
+    cn.cn_pnlen = cn.cn_namelen + 1;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_SET(&va, va_type, VDIR);
+    VATTR_SET(&va, va_mode, 0755);
+    VATTR_SET(&va, va_uid, 0);
+    VATTR_SET(&va, va_gid, 0);
+    error = VNOP_MKDIR(parent, &vp, &cn, &va, ctx);
+    if (vp)
+        vnode_put(vp);
+    vnode_put(parent);
+    return error;
+}
+
+static int
+shell_mkdir_p(const char *path)
+{
+    char temp[256];
+    if (!path || strlen(path) >= sizeof(temp))
+        return ENAMETOOLONG;
+    strlcpy(temp, path, sizeof(temp));
+    for (char *p = temp + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = 0;
+        int error = shell_mkdir_one(temp);
+        *p = '/';
+        if (error && error != EEXIST && error != ENOTDIR)
+            return error;
+    }
+    return shell_mkdir_one(temp);
+}
+
+static int
+shell_remove(const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    const char *slash = strrchr(path, '/');
+    if (!slash || !slash[1])
+        return EINVAL;
+    char parent_path[256];
+    size_t length = (size_t)(slash - path);
+    if (!length || length >= sizeof(parent_path))
+        return EINVAL;
+    memcpy(parent_path, path, length);
+    parent_path[length] = 0;
+    vnode_t parent = NULL, vp = NULL;
+    int error = vnode_lookup(parent_path, 0, &parent, ctx);
+    if (error)
+        return error;
+    error = vnode_lookup(path, 0, &vp, ctx);
+    if (!error) {
+        struct componentname cn;
+        memset(&cn, 0, sizeof(cn));
+        cn.cn_nameiop = DELETE;
+        cn.cn_flags = ISLASTCN;
+        cn.cn_nameptr = cn.cn_pnbuf = __DECONST(char *, slash + 1);
+        cn.cn_namelen = (int)strlen(slash + 1);
+        cn.cn_pnlen = cn.cn_namelen + 1;
+        error = VNOP_REMOVE(parent, vp, &cn, 0, ctx);
+        vnode_put(vp);
+    }
+    vnode_put(parent);
+    return error;
+}
+
+static int
+shell_chmod(const char *path, unsigned mode)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int error = vnode_lookup(path, 0, &vp, ctx);
+    if (error)
+        return error;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_SET(&va, va_mode, (mode_t)mode);
+    VATTR_SET(&va, va_uid, 0);
+    VATTR_SET(&va, va_gid, 0);
+    error = vnode_setattr(vp, &va, ctx);
+    vnode_put(vp);
+    return error;
+}
+
+static uint32_t
+shell_parse_uint(const char *text, int base)
+{
+    uint32_t value = 0;
+    if (!text)
+        return 0;
+    while (*text == ' ')
+        text++;
+    if (base == 16 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X'))
+        text += 2;
+    for (; *text; text++) {
+        int digit;
+        if (*text >= '0' && *text <= '9')
+            digit = *text - '0';
+        else if (*text >= 'a' && *text <= 'f')
+            digit = *text - 'a' + 10;
+        else if (*text >= 'A' && *text <= 'F')
+            digit = *text - 'A' + 10;
+        else
+            break;
+        if (digit >= base)
+            break;
+        value = value * (uint32_t)base + (uint32_t)digit;
+    }
+    return value;
+}
+
+static int
+shell_store(const char *path, uint32_t bytes, unsigned mode)
+{
+    char parent[256];
+    uint8_t discard[256];
+    shell_trace("store enter %s size=%u mode=%o", path, bytes, mode);
+    strlcpy(parent, path, sizeof(parent));
+    char *slash = strrchr(parent, '/');
+    if (!slash || !slash[1]) {
+        while (bytes) {
+            uint32_t n = bytes > sizeof(discard) ? sizeof(discard) : bytes;
+            if (shell_read_exact(discard, n))
+                return ETIMEDOUT;
+            bytes -= n;
+        }
+        return EINVAL;
+    }
+    *slash = 0;
+    int error = shell_mkdir_p(parent);
+    if (error && error != EEXIST) {
+        shell_printf("ERR mkdir %d %s\n", error, path);
+        while (bytes) {
+            uint32_t n = bytes > sizeof(discard) ? sizeof(discard) : bytes;
+            if (shell_read_exact(discard, n))
+                return ETIMEDOUT;
+            bytes -= n;
+        }
+        return error;
+    }
+
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    error = vnode_open(path, FREAD | FWRITE | O_CREAT | O_TRUNC | O_NOFOLLOW,
+        (mode_t)(mode ? mode : 0644), 0, &vp, ctx);
+    if (error) {
+        shell_printf("ERR open %d %s\n", error, path);
+        while (bytes) {
+            uint32_t n = bytes > sizeof(discard) ? sizeof(discard) : bytes;
+            if (shell_read_exact(discard, n))
+                return ETIMEDOUT;
+            bytes -= n;
+        }
+        return error;
+    }
+    shell_trace("store begin %s size=%u", path, bytes);
+
+    static uint8_t io[4096];
+    uint32_t offset = 0;
+    while (offset < bytes) {
+        uint32_t n = bytes - offset;
+        if (n > sizeof(io))
+            n = sizeof(io);
+        if (shell_read_exact(io, n)) {
+            shell_trace("store rx timeout %s off=%u", path, offset);
+            error = ETIMEDOUT;
+            break;
+        }
+        int resid = 0;
+        shell_trace("store wr %s off=%u n=%u", path, offset, n);
+        error = vn_rdwr(UIO_WRITE, vp, (caddr_t)io, n, (off_t)offset,
+            UIO_SYSSPACE, IO_NOAUTH | IO_SYNC, vfs_context_ucred(ctx),
+            &resid, current_proc());
+        shell_trace("store wr done %s off=%u err=%d resid=%d", path,
+            offset, error, resid);
+        if (error || resid)
+            break;
+        offset += n;
+    }
+    if (error)
+        shell_printf("ERR write %d %s\n", error, path);
+    if (!error) {
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_SET(&va, va_uid, 0);
+        VATTR_SET(&va, va_gid, 0);
+        VATTR_SET(&va, va_mode, (mode_t)(mode ? mode : 0644));
+        error = vnode_setattr(vp, &va, ctx);
+        if (!error) {
+            shell_trace("store fsync %s", path);
+            error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+            shell_trace("store fsync done %s err=%d", path, error);
+        }
+        if (error)
+            shell_printf("ERR meta %d %s\n", error, path);
+    }
+    shell_trace("store close %s", path);
+    int close_error = vnode_close(vp, FREAD | FWRITE, ctx);
+    shell_trace("store done %s close=%d err=%d", path, close_error, error);
+    if (!error)
+        error = close_error;
+    return error;
+}
+
+static int
+shell_put(const char *path, uint32_t bytes, unsigned mode)
+{
+    int error = shell_store(path, bytes, mode);
+    if (error)
+        return error;
+    shell_printf("OK %u\n", bytes);
+    return 0;
+}
+
+static int
+shell_symlink(const char *path, const char *target)
+{
+    char parent[256];
+    strlcpy(parent, path, sizeof(parent));
+    char *slash = strrchr(parent, '/');
+    if (!slash || !slash[1])
+        return EINVAL;
+    *slash = 0;
+    int error = shell_mkdir_p(parent);
+    if (error && error != EEXIST)
+        return error;
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t parent_vp = NULL, vp = NULL;
+    error = vnode_lookup(parent, 0, &parent_vp, ctx);
+    if (error)
+        return error;
+    struct componentname cn;
+    memset(&cn, 0, sizeof(cn));
+    cn.cn_nameiop = CREATE;
+    cn.cn_flags = ISLASTCN;
+    cn.cn_nameptr = cn.cn_pnbuf = __DECONST(char *, slash + 1);
+    cn.cn_namelen = (int)strlen(slash + 1);
+    cn.cn_pnlen = cn.cn_namelen + 1;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_SET(&va, va_type, VLNK);
+    VATTR_SET(&va, va_mode, 0777);
+    VATTR_SET(&va, va_uid, 0);
+    VATTR_SET(&va, va_gid, 0);
+    error = VNOP_SYMLINK(parent_vp, &vp, &cn, &va,
+        __DECONST(char *, target), ctx);
+    if (vp)
+        vnode_put(vp);
+    vnode_put(parent_vp);
+    return error;
+}
+
+/* Batch transfer: headers are newline-delimited ASCII, file payloads are
+ * the exact byte count following the header newline. Ends with END and
+ * answers "OK files dirs links errors". Errors are reported inline and do
+ * not abort the batch; the host decides whether to retry. */
+static int
+shell_putbatch(void)
+{
+    static char line[512];
+    char target[512];
+    unsigned files = 0, dirs = 0, links = 0, errors = 0, seq = 0;
+
+    shell_puts("BATCH\n");
+    for (;;) {
+        int line_error = shell_read_line(line, sizeof(line));
+        if (line_error) {
+            shell_puts("ERR timeout\n");
+            return line_error;
+        }
+        if (!line[0])
+            continue;
+        if (!strcmp(line, "END")) {
+            shell_printf("OK %u %u %u %u\n", files, dirs, links, errors);
+            return errors ? EIO : 0;
+        }
+        if (!strncmp(line, "F ", 2)) {
+            char *mode_s = line + 2;
+            char *space = strchr(mode_s, ' ');
+            if (!space)
+                goto proto;
+            *space++ = 0;
+            char *size_s = space;
+            space = strchr(size_s, ' ');
+            if (!space)
+                goto proto;
+            *space++ = 0;
+            unsigned mode = (unsigned)shell_parse_uint(mode_s, 8);
+            uint32_t bytes = shell_parse_uint(size_s, 10);
+            int error = shell_store(space, bytes, mode);
+            if (error == ETIMEDOUT) {
+                shell_puts("ERR timeout\n");
+                return error;
+            }
+            if (error)
+                errors++;
+            else
+                files++;
+            shell_printf("A %u\n", ++seq);
+            continue;
+        }
+        if (!strncmp(line, "D ", 2)) {
+            char *mode_s = line + 2;
+            char *space = strchr(mode_s, ' ');
+            if (!space)
+                goto proto;
+            *space++ = 0;
+            int error = shell_mkdir_p(space);
+            if (error && error != EEXIST) {
+                shell_printf("ERR mkdir %d %s\n", error, space);
+                errors++;
+            } else {
+                dirs++;
+            }
+            shell_printf("A %u\n", ++seq);
+            continue;
+        }
+        if (!strncmp(line, "L ", 2)) {
+            const char *path = line + 2;
+            int error = shell_read_line(target, sizeof(target));
+            if (error) {
+                shell_puts("ERR timeout\n");
+                return error;
+            }
+            error = shell_symlink(path, target);
+            if (error) {
+                shell_printf("ERR symlink %d %s\n", error, path);
+                errors++;
+            } else {
+                links++;
+            }
+            shell_printf("A %u\n", ++seq);
+            continue;
+        }
+proto:
+        shell_printf("ERR proto %s\n", line);
+        errors++;
+        shell_printf("A %u\n", ++seq);
+    }
+}
+
+static int
+shell_rename(const char *from, const char *to)
+{
+    char from_parent[256], to_parent[256], from_name[256], to_name[256];
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t fdvp = NULL, fvp = NULL, tdvp = NULL, tvp = NULL;
+    int error;
+
+    strlcpy(from_parent, from, sizeof(from_parent));
+    char *slash = strrchr(from_parent, '/');
+    if (!slash || !slash[1])
+        return EINVAL;
+    strlcpy(from_name, slash + 1, sizeof(from_name));
+    *slash = 0;
+
+    strlcpy(to_parent, to, sizeof(to_parent));
+    slash = strrchr(to_parent, '/');
+    if (!slash || !slash[1])
+        return EINVAL;
+    strlcpy(to_name, slash + 1, sizeof(to_name));
+    *slash = 0;
+
+    error = vnode_lookup(from_parent, 0, &fdvp, ctx);
+    if (error)
+        return error;
+    error = vnode_lookup(to_parent, 0, &tdvp, ctx);
+    if (error)
+        goto out;
+    error = vnode_lookup(from, 0, &fvp, ctx);
+    if (error)
+        goto out;
+    if (vnode_lookup(to, 0, &tvp, ctx))
+        tvp = NULL;
+
+    struct componentname fcn, tcn;
+    memset(&fcn, 0, sizeof(fcn));
+    fcn.cn_nameiop = DELETE;
+    fcn.cn_flags = ISLASTCN;
+    fcn.cn_nameptr = fcn.cn_pnbuf = from_name;
+    fcn.cn_namelen = (int)strlen(from_name);
+    fcn.cn_pnlen = fcn.cn_namelen + 1;
+    memset(&tcn, 0, sizeof(tcn));
+    tcn.cn_nameiop = RENAME;
+    tcn.cn_flags = ISLASTCN;
+    tcn.cn_nameptr = tcn.cn_pnbuf = to_name;
+    tcn.cn_namelen = (int)strlen(to_name);
+    tcn.cn_pnlen = tcn.cn_namelen + 1;
+
+    error = VNOP_RENAME(fdvp, fvp, &fcn, tdvp, tvp, &tcn, ctx);
+out:
+    if (tvp)
+        vnode_put(tvp);
+    if (fvp)
+        vnode_put(fvp);
+    if (tdvp)
+        vnode_put(tdvp);
+    if (fdvp)
+        vnode_put(fdvp);
+    return error;
+}
+
+static int
+shell_cat(const char *path)
+{
+    uint32_t generation = shell_console_generation();
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int error = vnode_lookup(path, 0, &vp, ctx);
+    if (error) {
+        shell_printf("ERR open %d\n", error);
+        return error;
+    }
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    error = vnode_getattr(vp, &va, ctx);
+    if (!error && !VATTR_IS_SUPPORTED(&va, va_data_size))
+        error = ENOTSUP;
+    uint64_t size = error ? 0 : va.va_data_size;
+    static uint8_t io[CDC_TX_BUF_SIZE];
+    uint64_t offset = 0;
+    while (!error && offset < size) {
+        unsigned n = size - offset > sizeof(io) ? sizeof(io) :
+            (unsigned)(size - offset);
+        int resid = 0;
+        error = vn_rdwr(UIO_READ, vp, (caddr_t)io, n, (off_t)offset,
+            UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
+            current_proc());
+        if (!error && resid)
+            error = EIO;
+        if (!error)
+            error = shell_write(io, n, generation);
+        offset += n;
+    }
+    vnode_put(vp);
+    if (error) {
+        if (error != ENOTCONN && error != ETIMEDOUT) {
+            char reply[32];
+            snprintf(reply, sizeof(reply), "ERR read %d\n", error);
+            (void)shell_write((const uint8_t *)reply, (unsigned)strlen(reply), generation);
+        }
+        return error;
+    }
+    static const uint8_t ok[] = "\nOK\n";
+    return shell_write(ok, sizeof(ok) - 1, generation);
+}
+
+static int
+shell_execute(char *line)
+{
+    while (*line == ' ')
+        line++;
+    if (!*line)
+        return 0;
+    if (!strcmp(line, "help")) {
+        shell_puts("PEARL shell: help echo cat put putbatch quiet loud trace mv mkdir rm chmod sync usbstat\n");
+        return 0;
+    }
+    if (!strcmp(line, "usbstat")) {
+        char text[512];
+        pearl_usb_phy_line(text, sizeof(text));
+        shell_puts(text);
+        shell_puts("\n");
+        return 0;
+    }
+    if (!strcmp(line, "quiet")) {
+        shell_quiet = 1;
+        shell_puts("OK\n");
+        return 0;
+    }
+    if (!strcmp(line, "loud")) {
+        shell_quiet = 0;
+        shell_puts("OK\n");
+        return 0;
+    }
+    if (!strcmp(line, "trace on")) {
+        shell_trace_on = 1;
+        shell_puts("OK\n");
+        return 0;
+    }
+    if (!strcmp(line, "trace off")) {
+        shell_trace_on = 0;
+        shell_puts("OK\n");
+        return 0;
+    }
+    if (!strcmp(line, "putbatch")) {
+        return shell_putbatch();
+    }
+    if (!strncmp(line, "echo ", 5)) {
+        shell_puts(line + 5);
+        shell_puts("\n");
+        return 0;
+    }
+    if (!strcmp(line, "sync")) {
+        shell_puts("OK\n");
+        return 0;
+    }
+    if (!strncmp(line, "put ", 4)) {
+        char *mode_s = strrchr(line, ' ');
+        if (!mode_s)
+            return EINVAL;
+        *mode_s++ = 0;
+        char *size_s = strrchr(line, ' ');
+        if (!size_s)
+            return EINVAL;
+        *size_s++ = 0;
+        char *path = line + 4;
+        while (*path == ' ')
+            path++;
+        if (*path == '"' && path[strlen(path) - 1] == '"') {
+            path++;
+            path[strlen(path) - 1] = 0;
+        }
+        uint32_t bytes = shell_parse_uint(size_s, 10);
+        unsigned mode = (unsigned)shell_parse_uint(mode_s, 8);
+        shell_printf("READY %u\n", bytes);
+        return shell_put(path, bytes, mode);
+    }
+    if (!strncmp(line, "mv ", 3)) {
+        char *from = line + 3;
+        while (*from == ' ')
+            from++;
+        char *space = strchr(from, ' ');
+        if (!space)
+            return EINVAL;
+        *space++ = 0;
+        while (*space == ' ')
+            space++;
+        int error = shell_rename(from, space);
+        shell_printf(error ? "ERR %d\n" : "OK\n", error);
+        return error;
+    }
+    if (!strncmp(line, "cat ", 4)) {
+        const char *path = line + 4;
+        while (*path == ' ')
+            path++;
+        return shell_cat(path);
+    }
+    if (!strncmp(line, "mkdir ", 6)) {
+        const char *path = line + 6;
+        while (*path == ' ')
+            path++;
+        int error = shell_mkdir_p(path);
+        shell_printf(error ? "ERR %d\n" : "OK\n", error);
+        return error;
+    }
+    if (!strncmp(line, "rm ", 3)) {
+        const char *path = line + 3;
+        while (*path == ' ')
+            path++;
+        int error = shell_remove(path);
+        shell_printf(error ? "ERR %d\n" : "OK\n", error);
+        return error;
+    }
+    if (!strncmp(line, "chmod ", 6)) {
+        char *mode_s = strrchr(line, ' ');
+        if (!mode_s)
+            return EINVAL;
+        *mode_s++ = 0;
+        const char *path = line + 6;
+        while (*path == ' ')
+            path++;
+        int error = shell_chmod(path, (unsigned)shell_parse_uint(mode_s, 8));
+        shell_printf(error ? "ERR %d\n" : "OK\n", error);
+        return error;
+    }
+    shell_puts("ERR unknown\n");
+    return EINVAL;
+}
+
+static void
+pearlsh_poll(void)
+{
+    if (!usb_cdc_mode)
+        return;
+    if (usb.dtr && !shell_dtr) {
+        shell_dtr = 1;
+        shell_started = 0;
+        shell_quiet = 0;
+        shell_trace_on = 0;
+    } else if (!usb.dtr) {
+        shell_dtr = 0;
+    }
+    if (!usb.configured || !usb_cdc_console_rx_ready() ||
+        !usb_cdc_console_ready())
+        return;
+    if (!shell_started) {
+        shell_started = 1;
+        printf("PEARL USB: shell prompt rx=%u tx=%u\n",
+            usb_cdc_console_rx_ready(), usb_cdc_console_ready());
+        shell_puts("\nPEARL> ");
+    }
+    uint8_t value;
+    while (shell_rx_get(&value)) {
+        if (value == '\r' || value == '\n') {
+            if (!shell_line_len) {
+                shell_puts("PEARL> ");
+                continue;
+            }
+            shell_line[shell_line_len] = 0;
+            shell_line_len = 0;
+            shell_execute(shell_line);
+            shell_puts("PEARL> ");
+        } else if (value == 8 || value == 127) {
+            if (shell_line_len)
+                shell_line_len--;
+        } else if (value >= 32 && value < 127) {
+            if (shell_line_len + 1 < sizeof(shell_line))
+                shell_line[shell_line_len++] = (char)value;
+        }
+    }
 }
 
 /* Serialize periodic logging and explicit diagnostic checkpoints. A Wi-Fi
@@ -1574,19 +4055,27 @@ usb_log_file_open(void)
 		"/private/var/logs/yukino-boot.log",
 		"/Library/Logs/yukino-boot.log",
 	};
+	static int reported;
 	vfs_context_t ctx = vfs_context_current();
 
+	if (usb.log_vp)
+		return;
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		vnode_t vp = NULL;
 		errno_t error = vnode_open(paths[i], O_WRONLY | O_APPEND | O_CREAT,
 		    0644, 0, &vp, ctx);
 		if (error == 0 && vp) {
 			usb.log_vp = vp;
+			static const char banner[] = "\n===== YukinoXNU boot =====\n";
+			usb_log_file_write(banner, sizeof(banner) - 1);
 			printf("PEARL USB: persistent console log at %s\n", paths[i]);
 			return;
 		}
 	}
-	printf("PEARL USB: persistent console log open failed\n");
+	if (!reported) {
+		reported = 1;
+		printf("PEARL USB: persistent console log open failed\n");
+	}
 }
 
 static void
@@ -1636,29 +4125,60 @@ usb_log_thread(__unused void *arg, __unused wait_result_t wr)
 
 	usb.log_pos = 0;
 
-	usb_log_raw_sync();
-	usb_log_file_open();
-	if (usb.log_vp) {
-		static const char banner[] = "\n===== YukinoXNU boot =====\n";
-		usb_log_file_write(banner, sizeof(banner) - 1);
+	if (usb_cdc_mode) {
+		usb_log_raw_sync();
 		usb.log_file_pos = 0;
-		usb_log_file_sync();
+		usb_log_file_open();
+		if (usb.log_vp)
+			usb_log_file_sync();
 	}
 
+	unsigned log_open_ticks = 0;
 	for (;;) {
-		usb_log_file_sync();
+		if (usb_cdc_mode) {
+			usb_log_file_sync();
+			if (!usb.log_vp && ++log_open_ticks >= 1000) {
+				log_open_ticks = 0;
+				usb_log_file_open();
+				if (usb.log_vp)
+					usb_log_file_sync();
+			}
+		}
 		lck_mtx_lock(&usb_control_lock);
-		if (usb.configured && usb.tx_ready) {
-			usb_tx_poll();
-			if (usb.dtr && !usb.tx_busy) {
-				uint64_t next_pos = usb.log_pos;
-				uint32_t n = usb_console_copy(&next_pos,
-				    chunk, sizeof(chunk));
-				if (n && usb_tx_queue((const uint8_t *)chunk, n))
+		uint32_t configured = usb.configured;
+		if (configured) {
+			usb_rx_poll();
+			if (usb_composite_mode)
+				usb_cdc_rx_poll();
+			if (usb.tx_ready) {
+				usb_tx_poll();
+				if (usb_composite_mode)
+					usb_cdc_tx_poll();
+				if (usb_apple_mode)
+					apple_tx_flush();
+				if (usb_cdc_mode && !shell_quiet && usb.dtr &&
+				    !usb_cdc_console_busy()) {
+					uint64_t next_pos = usb.log_pos;
+					uint32_t n = usb_console_copy(&next_pos,
+					    chunk, sizeof(chunk));
+					if (n && usb_cdc_console_queue(
+					    (const uint8_t *)chunk, n))
+						usb.log_pos = next_pos;
+				} else if (shell_quiet) {
+					uint64_t next_pos = usb.log_pos;
+					(void)usb_console_copy(&next_pos,
+					    chunk, sizeof(chunk));
 					usb.log_pos = next_pos;
+				}
 			}
 		}
 		lck_mtx_unlock(&usb_control_lock);
+		/* Shell I/O may sleep in HFS for seconds.  Keep it off the
+		 * control lock so EP0 (CDC status/reboot) still runs while a
+		 * file write is in flight; the bulk endpoints have no other
+		 * user in this thread. */
+		if (configured)
+			pearlsh_poll();
 		tsleep(&usb_started, PZERO, "pearlusb", 1);
 	}
 }
@@ -1699,8 +4219,12 @@ usb_poll_link(void)
 	if (intr)
 		wr(usb.mac, U3D_COMMON_USB_INTR, intr);
 	if (intr & 0x4) { /* RESET_INTR */
-		(void)usb_tx_stop();
-		wr(usb.mac, U3D_DEVICE_CONF, 0);
+		pearl_cdc_control_reset();
+		(void)usb_stop_data_endpoints();
+		shell_rx_head = shell_rx_tail = 0;
+		shell_line_len = 0;
+		shell_started = 0;
+		wr(usb.mac, U3D_DEVICE_CONF, conf & ~(0x7fU << 24));
 		wr(usb.mac, U3D_EPISR, EP0ISR | SETUPENDISR);
 		usb.line_coding_valid = 0;
 		usb.setup_count = 0;
@@ -1753,6 +4277,59 @@ usb_interrupt_enable(void)
 	return 0;
 }
 
+static void
+usb_phy_hs_slew_cal(void)
+{
+    uint32_t tmp;
+    int fm_out = 0;
+    int calib = 4;
+    unsigned spin;
+
+    /* Mainline generic-tphy-v2 HS slew calibration. */
+    wr(usb.phy, PHY_USBPHYACR5,
+        rd(usb.phy, PHY_USBPHYACR5) | PHY_PA5_HSTX_SRCAL_EN);
+    delay(1);
+
+    wr(usb.phy, PHY_U2FREQ_FMMONR1,
+        rd(usb.phy, PHY_U2FREQ_FMMONR1) | PHY_FM_FRCK_EN);
+
+    tmp = rd(usb.phy, PHY_U2FREQ_FMCR0);
+    tmp &= ~(0xffffffU | (3U << 26));
+    tmp |= 1024U;
+    wr(usb.phy, PHY_U2FREQ_FMCR0, tmp);
+    wr(usb.phy, PHY_U2FREQ_FMCR0, tmp | PHY_FM_FREQDET_EN);
+
+    for (spin = 0; spin < 200; spin++) {
+        if (rd(usb.phy, PHY_U2FREQ_FMMONR1) & PHY_FM_VALID)
+            break;
+        delay(1);
+    }
+    if (spin < 200)
+        fm_out = rd(usb.phy, PHY_U2FREQ_VALUE);
+
+    wr(usb.phy, PHY_U2FREQ_FMCR0,
+        rd(usb.phy, PHY_U2FREQ_FMCR0) & ~PHY_FM_FREQDET_EN);
+    wr(usb.phy, PHY_U2FREQ_FMMONR1,
+        rd(usb.phy, PHY_U2FREQ_FMMONR1) & ~PHY_FM_FRCK_EN);
+
+    if (fm_out > 0) {
+        uint32_t v = (26U * 28U * 1024U) / (uint32_t)fm_out;
+        calib = (int)((v + 500U) / 1000U);
+    }
+    if (calib < 0)
+        calib = 0;
+    if (calib > 7)
+        calib = 7;
+    tmp = rd(usb.phy, PHY_USBPHYACR5);
+    tmp &= ~PHY_PA5_HSTX_SRCTRL;
+    tmp |= ((uint32_t)calib << 12);
+    tmp &= ~PHY_PA5_HSTX_SRCAL_EN;
+    wr(usb.phy, PHY_USBPHYACR5, tmp);
+    usb.hs_fm = fm_out;
+    usb.hs_calib = calib;
+    printf("PEARL USB: HS slew fm=%d calib=%d\n", fm_out, calib);
+}
+
 static int
 usb_hw_start(void)
 {
@@ -1777,6 +4354,13 @@ usb_hw_start(void)
 
 	/* Initialize/power the V2 USB2 T-PHY (mainline u2 init + power_on). */
 	uint32_t inherited_dtm0 = rd(usb.phy, PHY_U2PHYDTM0);
+	usb.phy_in_acr0 = rd(usb.phy, PHY_USBPHYACR0);
+	usb.phy_in_acr1 = rd(usb.phy, PHY_USBPHYACR1);
+	usb.phy_in_acr5 = rd(usb.phy, PHY_USBPHYACR5);
+	usb.phy_in_acr6 = rd(usb.phy, PHY_USBPHYACR6);
+	usb.phy_in_dtm0 = inherited_dtm0;
+	usb.phy_in_dtm1 = rd(usb.phy, PHY_U2PHYDTM1);
+	usb.phy_in_fm = rd(usb.phy, PHY_U2FREQ_VALUE);
 	uint32_t dtm0 = inherited_dtm0 & ~(PHY_DTM0_FORCE_UART | PHY_DTM0_FORCE_DATAIN |
 	    PHY_DTM0_FORCE_DM_PD | PHY_DTM0_FORCE_DP_PD | PHY_DTM0_FORCE_XCVRSEL |
 	    PHY_DTM0_FORCE_SUSPEND | PHY_DTM0_FORCE_TERMSEL | PHY_DTM0_DATAIN |
@@ -1786,6 +4370,11 @@ usb_hw_start(void)
 	dtm1 &= ~(1U << 16);
 	wr(usb.phy, PHY_U2PHYDTM1, dtm1);
 	wr(usb.phy, PHY_USBPHYACR0, rd(usb.phy, PHY_USBPHYACR0) | (1U << 5));
+	/* Force the U2 PLL on and select the 26 MHz reference divider. */
+	uint32_t acr0 = rd(usb.phy, PHY_USBPHYACR0);
+	acr0 &= ~(3U << 6);
+	acr0 |= (1U << 5) | (1U << 15);
+	wr(usb.phy, PHY_USBPHYACR0, acr0);
 	wr(usb.phy, PHY_USBPHYACR5, rd(usb.phy, PHY_USBPHYACR5) & ~(1U << 11));
 	wr(usb.phy, PHY_U2PHYACR4, rd(usb.phy, PHY_U2PHYACR4) & ~0x300U);
 	/* Pearl mainline u2port: eye-vrt=3, eye-term=3, discth=0xb. */
@@ -1823,6 +4412,8 @@ usb_hw_start(void)
 	if (retry == 1000)
 		return -1;
 
+	usb_phy_hs_slew_cal();
+
 	/* MAC reset/init for high-speed device. */
 	wr(usb.mac, U3D_LV1IECR, ~0U);
 	wr(usb.mac, U3D_EPIECR, ~0U);
@@ -1840,8 +4431,12 @@ usb_hw_start(void)
 		wr(usb.mac, U3D_QFCR, ~0U);
 	usb_clrbits(usb.mac, U3D_MISC_CTRL, MISC_VBUS_ON | MISC_VBUS_FRC_EN);
 	usb_clrbits(usb.mac, U3D_USB3_CONFIG, 1);
-	usb_clrbits(usb.mac, U3D_POWER_MANAGEMENT, (1U << 5)); /* HS_ENABLE */
-	/* Select full speed through HS_ENABLE and USB3_EN, as MTU3 does. */
+	if (usb_high_speed)
+		usb_setbits(usb.mac, U3D_POWER_MANAGEMENT, (1U << 5)); /* HS_ENABLE */
+	else
+		usb_clrbits(usb.mac, U3D_POWER_MANAGEMENT, (1U << 5));
+	/* USB2 high-speed chirp is controlled by HS_ENABLE; descriptors still
+	 * advertise 64-byte bulk endpoints until the link speed is confirmed. */
 	wr(usb.mac, U3D_USB2_TEST_MODE, 0);
 	/* Disable the bootloader's long chirp delay and enable LPM HWRW. */
 	usb_clrbits(usb.mac, U3D_LINK_RESET_INFO, 0xf0000U);
@@ -1867,9 +4462,13 @@ usb_hw_start(void)
 	if (usb_interrupt_enable())
 		return -1;
 
-	/* Full-speed soft connect after the PHY has settled. */
+	/* Connect after the PHY has settled and the speed policy is programmed. */
 	usb_setbits(usb.mac, U3D_POWER_MANAGEMENT,
 	    (1U << 6) | (1U << 0));
+	usb.phy_out_acr0 = rd(usb.phy, PHY_USBPHYACR0);
+	usb.phy_out_acr5 = rd(usb.phy, PHY_USBPHYACR5);
+	usb.phy_out_dtm0 = rd(usb.phy, PHY_U2PHYDTM0);
+	usb.phy_out_dtm1 = rd(usb.phy, PHY_U2PHYDTM1);
 
 	usb.connected = 1;
 	extern uint64_t gDramBase, gDramSize;
@@ -1886,6 +4485,8 @@ usb_hw_start(void)
 static void
 usb_poll_thread(__unused void *arg, __unused wait_result_t wr)
 {
+	pearl_cdc_control_start();
+	pearl_cdc_control_reset();
 	if (usb_hw_start()) {
 		usb.ui_stage = 14;
 		yukino_ui_wifi("USB controller not ready; disconnected");
@@ -1995,6 +4596,16 @@ pearl_usb_probe(void)
 	usb_started = TRUE;
 	yukino_ui_wifi("USB probe enter");
 	PE_parse_boot_argn("yukino-usb", &on, sizeof(on));
+	int apple = 0;
+	int both = 0;
+	int hs = 0;
+	PE_parse_boot_argn("-usb-apple", &apple, sizeof(apple));
+	PE_parse_boot_argn("-usb-both", &both, sizeof(both));
+	PE_parse_boot_argn("-usb-highspeed", &hs, sizeof(hs));
+	usb_composite_mode = both != 0;
+	usb_apple_mode = (apple || both) != 0;
+	usb_cdc_mode = (!apple || both) != 0;
+	usb_high_speed = on == 2 || hs != 0;
 	if (!on) {
 		yukino_ui_wifi("USB disabled by boot-arg");
 		return;
@@ -2033,6 +4644,18 @@ pearl_usb_probe(void)
 	usb.gpd_pa = usb.dma_pa;
 	usb.txbuf = usb.dma + 0x1000;
 	usb.txbuf_pa = usb.dma_pa + 0x1000;
+	rx_gpd = (struct qmu_gpd *)(usb.dma + 0x3000);
+	rx_gpd_pa = usb.dma_pa + 0x3000;
+	rxbuf = usb.dma + 0x4000;
+	rxbuf_pa = usb.dma_pa + 0x4000;
+	cdc_tx_gpd = (struct qmu_gpd *)(usb.dma + 0x24000);
+	cdc_tx_gpd_pa = usb.dma_pa + 0x24000;
+	cdc_txbuf = usb.dma + 0x25000;
+	cdc_txbuf_pa = usb.dma_pa + 0x25000;
+	cdc_rx_gpd = (struct qmu_gpd *)(usb.dma + 0x27000);
+	cdc_rx_gpd_pa = usb.dma_pa + 0x27000;
+	cdc_rxbuf = usb.dma + 0x28000;
+	cdc_rxbuf_pa = usb.dma_pa + 0x28000;
 
 	usb.ui_stage = 1;
 	usb_ep0_abort();

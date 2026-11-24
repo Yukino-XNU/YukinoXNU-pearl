@@ -1,0 +1,2 @@
+# Pearl CDC control only; unrelated USB devices retain their existing policy.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1d6b", ATTR{idProduct}=="0104", ATTR{manufacturer}=="MediaTek", ATTR{product}=="Pearl XNU Serial", ATTR{serial}=="0001", OWNER="mytiantian", MODE="0600"

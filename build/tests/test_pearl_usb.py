@@ -26,8 +26,12 @@ def function(source, name):
     body = source[match.start():end]
     # The host cannot execute an ARM barrier. Its position still participates
     # in the descriptor-publication model below.
-    return body.replace('__asm__ volatile("dmb sy" ::: "memory");',
-                        'host_barrier();')
+    return (body.replace('__asm__ volatile("dmb sy" ::: "memory");',
+                         'host_barrier();')
+                .replace('__asm__ volatile("dsb sy" ::: "memory");',
+                         'host_barrier();')
+                .replace(r'__asm__ volatile("dc ivac, %0\n\tdsb sy" :: "r"(line) : "memory");',
+                         'usb_cache_invalidate((const void *)line, GPD_STRIDE);'))
 
 
 PROLOGUE = r'''
@@ -38,6 +42,7 @@ PROLOGUE = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <lk/pearl_cdc_control.h>
 typedef void *vnode_t;
 typedef uintptr_t vm_offset_t;
 typedef uintptr_t lk_uptr;
@@ -48,14 +53,25 @@ struct lk_memory_range { uint64_t base, size; };
 '''
 
 MODEL = r'''
+static unsigned ctl_requests,ctl_acks,ctl_resets,ctl_bytes;
+static unsigned char ctl_reply[72];
+static unsigned char shot_block[4096];
+const unsigned char *pearl_cdc_control_shot_reply(unsigned block,unsigned *n){
+    *n=block==0?4096:block==1?64:0;return *n?shot_block:NULL;
+}
+const unsigned char *pearl_cdc_control_reply(unsigned *n){*n=sizeof(ctl_reply);return ctl_reply;}
+int pearl_cdc_control_request(const void *p,unsigned n){(void)p;++ctl_requests;ctl_bytes=n;return 0;}
+void pearl_cdc_control_reply_complete(void){++ctl_acks;}
+void pearl_cdc_control_reset(void){++ctl_resets;}
 static struct usb_softc usb;
 static uint32_t mac[0x3000/4];
 static uint32_t ippc[0x200/4];
 static _Alignas(64) uint8_t cpu_dma[DMA_SIZE], device_dma[DMA_SIZE];
-static uint8_t input[512], output[1024];
+static uint8_t input[512], output[8192];
 static unsigned input_len,input_pos,output_len;
 static unsigned raw_reads,raw_writes,tail16,tail8,reg_reads,reg_writes;
 static unsigned starts,resumes,stops,tx_pkts,dataends,invalidates;
+static unsigned secondary_stops, rx_stops;
 static unsigned ru_reads;
 static unsigned level_writes, access_order, first_level_read, first_ep_read;
 static uint32_t staged_ep_event;
@@ -75,6 +91,25 @@ static void usb_ep0_poll(void);
 static void usb_ep0_poll_tx(void);
 static struct qmu_gpd *usb_gpd_at(unsigned index);
 static uint32_t fifo_rd32(void);
+static struct qmu_gpd *rx_gpd, *cdc_rx_gpd, *cdc_tx_gpd;
+static uint64_t rx_gpd_pa, rxbuf_pa, cdc_rx_gpd_pa, cdc_rxbuf_pa;
+static uint64_t cdc_tx_gpd_pa, cdc_txbuf_pa;
+static uint8_t *rxbuf, *cdc_rxbuf, *cdc_txbuf;
+static uint32_t rx_index, rx_ready, cdc_rx_index, cdc_rx_ready;
+static uint32_t cdc_tx_busy, cdc_tx_enq, cdc_tx_index, cdc_tx_ready;
+static uint32_t cdc_tx_wait, cdc_tx_diag, cdc_tx_packets, cdc_tx_errors;
+static int usb_apple_mode, usb_composite_mode, usb_cdc_mode, usb_high_speed;
+static uint8_t shell_rx[SHELL_RX_SIZE];
+static volatile uint32_t shell_rx_head, shell_rx_tail;
+static unsigned shell_line_len;
+static int shell_started, shell_trace_on;
+static unsigned apple_gpd_logged;
+static int usb_control_lock;
+static int usb_rx_start(void), usb_cdc_rx_start(void);
+static int shell_rx_put(const uint8_t *data,uint32_t len);
+static void apple_rx(const uint8_t *data,uint32_t len){(void)data;(void)len;}
+static void lck_mtx_lock(int *lock){assert(!*lock);*lock=1;}
+static void lck_mtx_unlock(int *lock){assert(*lock);*lock=0;}
 
 static int PE_parse_boot_argn(const char *name,void *out,unsigned size) {
     assert(!strcmp(name,"usb-mmio-posted") && size==sizeof(uint32_t));
@@ -107,7 +142,8 @@ static void wr(volatile uint32_t *base,uint32_t off,uint32_t value) {
     reg_writes++;
     if(base!=mac){base[off/4]=value;return;}
     if(off==U3D_LV1ISR)level_writes++;
-    if(off==U3D_EPISR || off==U3D_QISAR0 || off==U3D_TQERRIR0) {
+    if(off==U3D_EPISR || off==U3D_QISAR0 || off==U3D_TQERRIR0 ||
+       off==U3D_RQERRIR0 || off==U3D_COMMON_USB_INTR || off==U3D_DEV_LINK_INTR) {
         base[off/4]&=~value;return;
     }
     if(off==U3D_EP0CSR) {
@@ -123,6 +159,17 @@ static void wr(volatile uint32_t *base,uint32_t off,uint32_t value) {
         if(value==QMU_Q_START){starts++;base[off/4]=QMU_Q_ACTIVE;}
         else if(value==QMU_Q_RESUME){resumes++;if(resume_activates)base[off/4]=QMU_Q_ACTIVE;}
         else if(value==QMU_Q_STOP){stops++;if(!stop_stuck)base[off/4]=0;}
+        return;
+    }
+    if(off==U3D_TXQCSR(USB_EP_CDC_IN) || off==U3D_RXQCSR(USB_EP_CDC_OUT) ||
+       off==U3D_RXQCSR(USB_EP_BULK_OUT)) {
+        if(value==QMU_Q_START || (value==QMU_Q_RESUME && resume_activates))
+            base[off/4]=QMU_Q_ACTIVE;
+        else if(value==QMU_Q_STOP) {
+            if(off==U3D_TXQCSR(USB_EP_CDC_IN))secondary_stops++;
+            else rx_stops++;
+            if(!stop_stuck)base[off/4]=0;
+        }
         return;
     }
     if(off==U3D_QIESR0){base[U3D_QIER0/4]|=value;return;}
@@ -172,6 +219,11 @@ static void usb_gpd_invalidate(unsigned index) {
     assert(index<GPD_COUNT);invalidates++;
     memcpy(cpu_dma+index*GPD_STRIDE,device_dma+index*GPD_STRIDE,GPD_STRIDE);
 }
+static void usb_cache_invalidate(const void *address,uint32_t count) {
+    uintptr_t offset=(uintptr_t)address-(uintptr_t)cpu_dma;
+    assert(offset+count<=DMA_SIZE);
+    memcpy(cpu_dma+offset,device_dma+offset,count);
+}
 static void reset_model(void) {
     memset(&usb,0,sizeof(usb));memset(mac,0,sizeof(mac));
     memset(ippc,0,sizeof(ippc));memset(cpu_dma,0,sizeof(cpu_dma));
@@ -180,12 +232,25 @@ static void reset_model(void) {
     usb.phy=(void *)phy_page;
     usb.gpd=(void *)cpu_dma;usb.gpd_pa=usb.dma_pa;
     usb.txbuf=cpu_dma+0x1000;usb.txbuf_pa=usb.dma_pa+0x1000;
+    rx_gpd=(void *)(cpu_dma+0x3000);rx_gpd_pa=usb.dma_pa+0x3000;
+    rxbuf=cpu_dma+0x4000;rxbuf_pa=usb.dma_pa+0x4000;
+    cdc_tx_gpd=(void *)(cpu_dma+0x24000);cdc_tx_gpd_pa=usb.dma_pa+0x24000;
+    cdc_txbuf=cpu_dma+0x25000;cdc_txbuf_pa=usb.dma_pa+0x25000;
+    cdc_rx_gpd=(void *)(cpu_dma+0x27000);cdc_rx_gpd_pa=usb.dma_pa+0x27000;
+    cdc_rxbuf=cpu_dma+0x28000;cdc_rxbuf_pa=usb.dma_pa+0x28000;
+    rx_ready=cdc_rx_ready=cdc_tx_ready=0;
+    rx_index=cdc_rx_index=cdc_tx_index=0;
+    usb_apple_mode=usb_composite_mode=usb_high_speed=0;usb_cdc_mode=1;
+    cdc_tx_busy=cdc_tx_enq=0;
+    shell_rx_head=shell_rx_tail=shell_line_len=shell_started=0;
+    usb_control_lock=0;
     mac[U3D_EPIER/4]=EP0ISR|SETUPENDISR;
     ippc[IPPC_PW_STS1/4]=IPPC_STS1_USB_CLOCKS;
     ippc[IPPC_PW_STS2/4]=IPPC_STS2_USB2_MAC;
     input_len=input_pos=output_len=0;
     raw_reads=raw_writes=tail16=tail8=reg_reads=reg_writes=0;
     starts=resumes=stops=tx_pkts=dataends=invalidates=0;
+    secondary_stops=rx_stops=0;
     ru_reads=0;
     level_writes=access_order=first_level_read=first_ep_read=0;staged_ep_event=0;
     publishes=publish_barrier=0;stop_stuck=resume_activates=0;
@@ -222,6 +287,46 @@ static void hardware_complete(unsigned index) {
         (uint32_t)((next>>32)<<8)|(uint32_t)(usb.gpd_pa>>32);
     mac[U3D_QISAR0/4]|=QMU_TX_DONE_INT(USB_EP_BULK_IN_NUM);
 }
+static void hardware_complete_cdc(unsigned index) {
+    struct qmu_gpd *g=(void *)(device_dma+0x24000+index*GPD_STRIDE);
+    g->dw0_info&=~GPD_HWO;
+    uint64_t next=cdc_tx_gpd_pa+((index+1)%GPD_COUNT)*GPD_STRIDE;
+    mac[U3D_TXQCPR(USB_EP_CDC_IN)/4]=(uint32_t)next;
+    mac[U3D_TXQHIAR(USB_EP_CDC_IN)/4]=
+        (uint32_t)((next>>32)<<8)|(uint32_t)(cdc_tx_gpd_pa>>32);
+    mac[U3D_QISAR0/4]|=QMU_TX_DONE_INT(USB_EP_CDC_IN);
+}
+typedef void *event_t;
+#define THREAD_UNINT 0
+#define THREAD_CONTINUE_NULL NULL
+#define NSEC_PER_USEC 1000ULL
+#define NSEC_PER_SEC 1000000000ULL
+static int usb_started;
+static uint64_t model_time, model_deadline;
+static unsigned tx_waits;
+static enum { TX_COMPLETES, TX_STALLS, TX_RESETS } tx_wait_behavior;
+static uint64_t mach_absolute_time(void) { return model_time; }
+static void clock_interval_to_deadline(unsigned interval, uint64_t scale, uint64_t *deadline) {
+    *deadline = model_time + interval * scale;
+}
+static int assert_wait_deadline(event_t event, unsigned mode, uint64_t deadline) {
+    assert(event == &usb_started && mode == THREAD_UNINT);
+    assert(!usb_control_lock && deadline - model_time == CDC_TX_POLL_US * NSEC_PER_USEC);
+    model_deadline = deadline;
+    return 0;
+}
+static void thread_block(void *continuation) {
+    assert(!continuation && !usb_control_lock);
+    model_time = model_deadline;
+    ++tx_waits;
+    if(tx_wait_behavior == TX_COMPLETES) {
+        hardware_complete(usb.tx_index);
+    } else if(tx_wait_behavior == TX_RESETS) {
+        ++usb.config_generation;
+    } else {
+        model_time += CDC_TX_TIMEOUT_SEC * NSEC_PER_SEC;
+    }
+}
 '''
 
 TESTS = r'''
@@ -232,6 +337,46 @@ int main(void) {
     const uint8_t seven[]={1,2,3,4,5,6,7};
     uint8_t buffer[128];for(unsigned i=0;i<sizeof(buffer);i++)buffer[i]=(uint8_t)i;
     assert(sizeof(struct qmu_gpd)==GPD_SIZE);
+
+    /* Vendor control uses EP0 and preserves CDC line coding. Requests are
+     * delivered only after the OUT status completes; reboot ACK is delivered
+     * only after the entire IN response and status complete. */
+    const uint8_t ctl_send[]={0x40,0x51,0x4c,0x50,0,0,72,0};
+    const uint8_t ctl_get[]={0xc0,0x50,0x4c,0x50,0,0,0,2};
+    reset_model();ctl_requests=ctl_acks=ctl_resets=0;
+    load_setup(ctl_send,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_state==EP0_RX&&usb.ep0_control==2);
+    memcpy(input,buffer,64);input_len=64;input_pos=0;
+    mac[U3D_RXCOUNT0/4]=64;mac[U3D_EP0CSR/4]|=EP0_RXPKTRDY;
+    usb_ep0_poll_rx();assert(usb.ep0_sent==64&&!ctl_requests);
+    memcpy(input,buffer+64,8);input_len=8;input_pos=0;
+    mac[U3D_RXCOUNT0/4]=8;mac[U3D_EP0CSR/4]|=EP0_RXPKTRDY;
+    usb_ep0_poll_rx();assert(usb.ep0_state==EP0_STATUS&&!ctl_requests);
+    finish_status();assert(ctl_requests==1&&ctl_bytes==72&&!usb.line_coding_valid);
+    load_setup(ctl_get,EP0ISR);usb_ep0_poll();assert(!ctl_acks);
+    for(unsigned guard=0;usb.ep0_state!=EP0_STATUS;++guard){
+        assert(guard<8);consume_packet();usb_ep0_poll();assert(!ctl_acks);
+    }
+    finish_status();assert(ctl_acks==1);
+    load_setup(ctl_get,EP0ISR);usb_ep0_poll();usb_ep0_abort();assert(ctl_acks==1);
+    load_setup(ctl_send,EP0ISR);usb_ep0_poll();
+    memcpy(input,buffer,8);input_len=8;input_pos=0;
+    mac[U3D_RXCOUNT0/4]=8;mac[U3D_EP0CSR/4]|=EP0_RXPKTRDY;
+    usb_ep0_poll_rx();assert(usb.ep0_state==EP0_SETUP&&ctl_requests==1);
+
+    /* Native screenshots use bounded binary EP0 blocks, independently of
+     * the authenticated command reply. A partial final packet still gets
+     * its short-transfer ZLP and cannot acknowledge a queued reboot. */
+    for(unsigned i=0;i<sizeof(shot_block);++i)shot_block[i]=(unsigned char)i;
+    uint8_t shot_get[]={0xc0,0x52,0x4c,0x50,0,0,0,0x10};
+    reset_model();load_setup(shot_get,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_len==4096&&!usb.ep0_control);
+    for(unsigned guard=0;usb.ep0_state!=EP0_STATUS;++guard){assert(guard<80);consume_packet();usb_ep0_poll();}
+    finish_status();assert(output_len==4096&&!memcmp(output,shot_block,4096)&&ctl_acks==1);
+    reset_model();shot_get[4]=1;load_setup(shot_get,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_len==64&&usb.ep0_zlp);
+    for(unsigned guard=0;usb.ep0_state!=EP0_STATUS;++guard){assert(guard<8);consume_packet();usb_ep0_poll();}
+    finish_status();assert(output_len==64&&ctl_acks==1);
 
     /* One physical controller page, equal addresses and independent PHY policy. */
     for(unsigned posted=0;posted<2;posted++) {
@@ -454,6 +599,82 @@ int main(void) {
     assert(((mac[(U3D_TX1CSR1+32)/4]>>8)&63)==1); /* bulk two segments */
     assert((mac[(U3D_TX1CSR2+32)/4]&0x1fff)==512/16);
 
+    /* The descriptor, endpoint hardware and TX completion use the same speed. */
+    for (unsigned mode=1;mode<=3;mode++) {
+        for (unsigned high=0;high<2;high++) {
+            reset_model();
+            usb_high_speed=1;usb_composite_mode=mode==3;usb_apple_mode=mode!=1;
+            mac[U3D_DEVICE_CONF/4]=high ? USB_LINK_HIGH_SPEED : 1;
+            for (unsigned other=0;other<2;other++) {
+                unsigned type=other ? USB_DT_OTHER_SPEED_CONFIG : USB_DT_CONFIG;
+                unsigned len,bulk=0,interrupt=0;
+                int descriptor_high=high!=other;
+                const uint8_t *conf=usb_config_descriptor(type,&len);
+                assert(conf[1]==type && (unsigned)(conf[2]|conf[3]<<8)==len);
+                for(unsigned i=0;i<len;i+=conf[i]) {
+                    assert(conf[i]>=2 && i+conf[i]<=len);
+                    if(conf[i+1]!=USB_DT_ENDPOINT)continue;
+                    unsigned mps=conf[i+4]|conf[i+5]<<8;
+                    if((conf[i+3]&3)==USB_ENDPOINT_XFER_BULK) {
+                        assert(mps==(descriptor_high ? 512U : 64U) && !conf[i+6]);
+                        bulk++;
+                    } else {
+                        assert((conf[i+3]&3)==USB_ENDPOINT_XFER_INT);
+                        assert(mps==16 && conf[i+6]==(descriptor_high ? 7 : 10));
+                        interrupt++;
+                    }
+                }
+                assert(bulk==(mode==3 ? 4U : 2U) && interrupt==(mode!=2));
+            }
+        }
+    }
+    const uint8_t other_speed[]={0x80,6,0,USB_DT_OTHER_SPEED_CONFIG,0,0,9,0};
+    reset_model();load_setup(other_speed,EP0ISR);usb_ep0_poll();
+    assert(!output_len && (mac[U3D_EP0CSR/4]&EP0_SENDSTALL));
+    reset_model();usb_high_speed=1;mac[U3D_DEVICE_CONF/4]=USB_LINK_HIGH_SPEED;
+    load_setup(other_speed,EP0ISR);usb_ep0_poll();
+    assert(output_len==9 && output[1]==USB_DT_OTHER_SPEED_CONFIG);
+    reset_model();known_gic();usb_high_speed=1;assert(!usb_hw_start());
+    assert(mac[U3D_POWER_MANAGEMENT/4]&(1U<<5));
+
+    reset_model();usb.u3_ip=1;usb_composite_mode=usb_apple_mode=1;
+    mac[U3D_DEVICE_CONF/4]=(9U<<24)|USB_LINK_HIGH_SPEED;
+    mac[U3D_CAP_EPNTXFFSZ/4]=5*USB_FIFO_UNIT;
+    mac[U3D_CAP_EPNRXFFSZ/4]=4*USB_FIFO_UNIT;
+    assert(!usb_ep_configure_all());
+    assert((mac[U3D_TX1CSR0/4]&0x7ff)==16);
+    assert((mac[U3D_TX1CSR2/4]>>24)==7);
+    assert((mac[(U3D_TX1CSR0+0x40)/4]&0x7ff)==512);
+    assert((mac[(U3D_RX1CSR0+0x30)/4]&0x7ff)==512);
+    assert(((mac[(U3D_TX1CSR1+0x40)/4]>>8)&63)==1);
+    assert(((mac[(U3D_RX1CSR1+0x30)/4]>>8)&63)==1);
+
+    /* A completed CDC OUT descriptor stays CPU-owned while its bytes cannot
+     * fit. The same descriptor is delivered when the consumer makes room. */
+    struct qmu_gpd *completed=(void *)(device_dma+0x27000);
+    completed->dw0_info&=~GPD_HWO;
+    completed->dw3_info=sizeof(seven);
+    memcpy(device_dma+0x28000,seven,sizeof(seven));
+    shell_rx_head=SHELL_RX_SIZE-3;
+    assert(!usb_cdc_console_pump() && cdc_rx_index==0);
+    assert(shell_rx_head==SHELL_RX_SIZE-3 && !(completed->dw0_info&GPD_HWO));
+    shell_rx_tail=10;
+    assert(!usb_cdc_console_pump() && cdc_rx_index==1);
+    assert(shell_rx_head==SHELL_RX_SIZE+4 && (completed->dw0_info&GPD_HWO));
+    assert(!memcmp(shell_rx+SHELL_RX_SIZE-3,seven,3) && !memcmp(shell_rx,seven+3,4));
+
+    /* A reset stops both endpoint pairs and keeps the negotiated speed. */
+    mac[U3D_COMMON_USB_INTR/4]=4;
+    usb_poll_link();
+    assert(!usb.configured && !usb.tx_ready && !rx_ready && !cdc_tx_ready && !cdc_rx_ready);
+    assert(stops==1 && secondary_stops==1 && rx_stops==2);
+    assert(mac[U3D_DEVICE_CONF/4]==USB_LINK_HIGH_SPEED);
+    assert(usb_cdc_console_pump()==ENOTCONN);
+    assert(!usb_ep_configure_all());
+    stop_stuck=1;
+    assert(usb_ep_configure_all()==-1 && starts==2);
+    assert(!usb.configured && !usb.tx_ready && !rx_ready && !cdc_tx_ready && !cdc_rx_ready);
+
     /* START only initializes an inactive queue; it never rewinds on RESUME. */
     reset_model();mac[U3D_TXQCSR(USB_EP_BULK_IN_NUM)/4]=QMU_Q_ACTIVE;
     assert(usb_tx_start()==-1 && !starts);
@@ -471,7 +692,7 @@ int main(void) {
     usb.gen2cp=1;assert(usb_gpd_tx_ext(0xa00000000ULL,0xb00000000ULL)==0xba000000);
 
     /* A full log chunk must be visible across every device-side cache line. */
-    reset_model();assert(!usb_tx_start());
+    reset_model();usb_apple_mode=1;assert(!usb_tx_start());
     uint8_t log_chunk[TX_BUF_SIZE];
     for(unsigned i=0;i<sizeof(log_chunk);i++)log_chunk[i]=(uint8_t)(1+i%251);
     assert(usb_tx_queue(log_chunk,sizeof(log_chunk))==1 && publishes==1);
@@ -511,6 +732,53 @@ int main(void) {
         if(gen2)assert((hw->dw0_info&GPD_ZLP) && hw->dw3_info==64);
         else assert(!(hw->dw0_info&GPD_ZLP) && hw->dw3_info==(64|GPD_OLD_ZLP));
     }
+    uint8_t hs_packet[512]={0};
+    reset_model();usb.gen2cp=1;mac[U3D_DEVICE_CONF/4]=USB_LINK_HIGH_SPEED;
+    assert(!usb_tx_start() && usb_tx_queue(hs_packet,64));
+    hw=(void *)device_dma;assert(!(hw->dw0_info&GPD_ZLP) && hw->dw3_info==64);
+    hardware_complete(0);usb_tx_poll();
+    assert(usb_tx_queue(hs_packet,sizeof(hs_packet)));
+    hw=(void *)(device_dma+GPD_STRIDE);
+    assert((hw->dw0_info&GPD_ZLP) && hw->dw3_info==512);
+
+    /* CDC's shared staging area stays immutable until QMU retires the GPD.
+     * A full 8 KiB reaches DMA on both CDC layouts, including after wrap. */
+    uint8_t file_chunk[CDC_TX_BUF_SIZE];
+    memset(file_chunk,0x5a,sizeof(file_chunk));
+    for(unsigned composite=0;composite<2;composite++) {
+        reset_model();usb.gen2cp=1;usb_apple_mode=usb_composite_mode=composite;
+        mac[U3D_DEVICE_CONF/4]=USB_LINK_HIGH_SPEED;
+        assert(!(composite ? usb_cdc_tx_start() : usb_tx_start()));
+        size_t descriptor_offset=composite ? 0x24000 : 0;
+        size_t buffer_offset=composite ? 0x25000 : 0x1000;
+        for(unsigned i=0;i<=GPD_COUNT;i++) {
+            unsigned index=i%GPD_COUNT;
+            file_chunk[0]=(uint8_t)i;
+            assert(usb_cdc_console_queue(file_chunk,sizeof(file_chunk)));
+            hw=(void *)(device_dma+descriptor_offset+index*GPD_STRIDE);
+            assert(hw->dw3_info==sizeof(file_chunk) && (hw->dw0_info&GPD_ZLP));
+            assert(hw->buffer==(uint32_t)(usb.dma_pa+buffer_offset));
+            assert(!usb_cdc_console_queue(seven,sizeof(seven)));
+            assert(!memcmp(device_dma+buffer_offset,file_chunk,sizeof(file_chunk)));
+            if(composite)hardware_complete_cdc(index);else hardware_complete(index);
+            usb_cdc_console_poll();
+            assert(!usb_cdc_console_busy());
+        }
+    }
+
+    /* Avoid sleeping after a completed descriptor, and never send a pending
+     * chunk across a reset or wait forever for an unread host transfer. */
+    reset_model();assert(!usb_tx_start());usb.configured=1;
+    const uint32_t transfer_generation=shell_console_generation();
+    assert(!shell_write(file_chunk,sizeof(file_chunk),transfer_generation));
+    hardware_complete(0);
+    assert(!shell_write(seven,sizeof(seven),transfer_generation) && !tx_waits);
+    assert(!shell_write(seven,sizeof(seven),transfer_generation) && tx_waits==1);
+    tx_wait_behavior=TX_STALLS;
+    assert(shell_write(seven,sizeof(seven),transfer_generation)==ETIMEDOUT && tx_waits==2);
+    tx_wait_behavior=TX_RESETS;
+    assert(shell_write(seven,sizeof(seven),transfer_generation)==ENOTCONN && tx_waits==3);
+    assert(usb.tx_enq==3 && usb.tx_busy && !usb_control_lock);
 
     /* Reset blocks queue reuse; a failed hardware STOP leaves it unavailable. */
     reset_model();assert(!usb_tx_start());usb.configured=1;
@@ -524,6 +792,7 @@ int main(void) {
     usb_poll_link();
     assert(!usb.configured && !usb.dtr && !usb.tx_ready && !usb.tx_busy && stops==1);
     assert(usb.ep0_state==EP0_SETUP && !usb.ep0_len && !usb.line_coding_valid);
+    assert(usb.config_generation==1);
     puts("Pearl USB real EP0/QMU helper model PASS");
     return 0;
 }
@@ -543,14 +812,24 @@ class PearlUsbTests(unittest.TestCase):
         descriptors = descriptors.rsplit('/* ------------------------------------------------------------------ */', 1)[0]
         names = (
             'usb_cache_clean', 'usb_gpd_tx_ext', 'usb_gpd_at', 'usb_tx_current', 'usb_gpd_init_ring',
-            'usb_tx_resume', 'usb_tx_stop', 'usb_tx_start', 'usb_ep_config',
+            'usb_tx_resume', 'usb_tx_stop', 'usb_tx_start',
+            'usb_cdc_gpd_at', 'usb_cdc_tx_current', 'usb_cdc_gpd_init_ring',
+            'usb_cdc_tx_resume', 'usb_cdc_tx_stop', 'usb_cdc_tx_start',
+            'usb_link_is_high_speed', 'usb_bulk_max_packet', 'usb_rx_stop',
+            'usb_stop_data_endpoints', 'usb_ep_config',
             'usb_fifo_layout', 'usb_ep_configure_all', 'usb_ep0_fifo_write',
             'usb_ep0_fifo_read', 'usb_ep0_abort', 'usb_ep0_snapshot',
             'usb_ep0_send', 'usb_ep0_stall',
-            'usb_ep0_start_status', 'usb_ep0_status', 'usb_get_descriptor', 'usb_handle_setup',
+            'usb_ep0_start_status', 'usb_ep0_status', 'usb_config_descriptor', 'usb_get_descriptor', 'usb_handle_setup',
             'usb_ep0_poll_tx', 'usb_ep0_poll_rx', 'usb_ep0_complete_status', 'usb_ep0_poll', 'usb_tx_poll',
-            'usb_tx_queue', 'usb_ep0_arm', 'usb_poll_link', 'usb_poll_events',
-            'usb_interrupt_enable', 'usb_hw_start', 'usb_map_registers',
+            'usb_tx_queue', 'usb_cdc_tx_poll', 'usb_cdc_tx_queue', 'usb_rx_gpd_at',
+            'usb_gpd_checksum', 'usb_rx_arm', 'usb_rx_start', 'usb_cdc_rx_gpd_at',
+            'usb_cdc_rx_arm', 'usb_cdc_rx_start', 'shell_rx_put', 'shell_rx_get',
+            'usb_cdc_rx_poll', 'usb_rx_poll', 'usb_cdc_console_rx_ready', 'usb_cdc_console_poll',
+            'usb_cdc_console_ready', 'usb_cdc_console_busy', 'usb_cdc_console_queue',
+            'shell_console_generation', 'shell_write',
+            'usb_cdc_console_pump', 'usb_ep0_arm', 'usb_poll_link', 'usb_poll_events',
+            'usb_interrupt_enable', 'usb_phy_hs_slew_cal', 'usb_hw_start', 'usb_map_registers',
         )
         irq = (ROOT / 'application/xnu/kernel_irq.c').read_text()
         start = irq.index('int yukino_gic_mask_spi(unsigned irq)\n{')
@@ -564,6 +843,7 @@ class PearlUsbTests(unittest.TestCase):
                 os.environ.get('HOST_CC', 'cc'), '-std=c11', '-O2', '-g',
                 '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
                 '-Wno-unused-variable', '-fsanitize=address,undefined',
+                '-I'+str(ROOT/'application/include'),
                 str(path / 'usb.c'), '-o', str(path / 'usb')], check=True)
             result = subprocess.run([str(path / 'usb')], timeout=20,
                                     capture_output=True, text=True,
