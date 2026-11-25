@@ -5,6 +5,7 @@
 #include <lk/memory.h>
 #include <lk/xnu_trace.h>
 #include <lk/ios_identity.h>
+#include <lk/log.h>
 
 _Static_assert(sizeof(struct lk_xnu_boot_args) <= LK_XNU_ADT_OFFSET, "boot_args before ADT");
 _Static_assert(LK_XNU_TRACE_OFFSET >= sizeof(struct lk_xnu_boot_args) &&
@@ -49,6 +50,44 @@ static int argument(const char *command,const char *wanted)
     return 0;
 }
 static int ios_mode(const char *command){return argument(command,"yukino-ios-userland=1");}
+enum {
+    TREE_STAGE_GENERIC,
+    TREE_STAGE_ROOT,
+    TREE_STAGE_IOS_ASMB,
+    TREE_STAGE_DEVELOPMENT,
+    TREE_STAGE_MEMORY_MAP,
+    TREE_STAGE_MEMORY_MAP_ENTRIES,
+    TREE_STAGE_TIMEOUTS,
+    TREE_STAGE_IOS_DEVICES,
+    TREE_STAGE_SPARSE,
+    TREE_STAGE_CPUS,
+    TREE_STAGE_RESOURCES,
+    TREE_STAGE_DESCRIBE,
+    TREE_STAGE_FINISH,
+    TREE_STAGE_LOOKUP
+};
+static unsigned tree_stage;
+
+static const char *tree_stage_text(unsigned stage)
+{
+    switch (stage) {
+    case TREE_STAGE_ROOT: return "XNU ADT failed: root/chosen";
+    case TREE_STAGE_IOS_ASMB: return "XNU ADT failed: ios/asmb";
+    case TREE_STAGE_DEVELOPMENT: return "XNU ADT failed: development";
+    case TREE_STAGE_MEMORY_MAP: return "XNU ADT failed: memory-map";
+    case TREE_STAGE_MEMORY_MAP_ENTRIES: return "XNU ADT failed: memory-map entries";
+    case TREE_STAGE_TIMEOUTS: return "XNU ADT failed: timeouts";
+    case TREE_STAGE_IOS_DEVICES: return "XNU ADT failed: ios/devices";
+    case TREE_STAGE_SPARSE: return "XNU ADT failed: sparse-memory";
+    case TREE_STAGE_CPUS: return "XNU ADT failed: cpus";
+    case TREE_STAGE_RESOURCES: return "XNU ADT failed: resources";
+    case TREE_STAGE_DESCRIBE: return "XNU ADT failed: platform-describe";
+    case TREE_STAGE_FINISH: return "XNU ADT failed: finish";
+    case TREE_STAGE_LOOKUP: return "XNU ADT failed: lookup";
+    default: return "XNU Apple device tree construction failed";
+    }
+}
+
 static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
                   const struct lk_xnu_profile *profile, const struct lk_xnu_environment *env,
                   lk_u64 dram_base, const char *command, const struct lk_memory_map *map)
@@ -59,6 +98,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
     env = &checked;
     int development=ios_mode(command) && argument(command,"yukino-desktop=1");
     lk_u32 method=profile->psci_method ? (lk_u32)profile->psci_method:LK_PSCI_SMC;
+    tree_stage = TREE_STAGE_ROOT;
     if (lk_adt_init(&w, (void *)(lk_uptr)boot->adt, LK_ADT_MAX_SIZE) ||
         lk_adt_begin(&w, "device-tree") || lk_adt_string(&w, "model", ios_mode(command) ? lk_ios_product:profile->model) ||
         platform_compatible(&w, ios_mode(command) ? lk_ios_board:profile->compatible) ||
@@ -70,6 +110,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         lk_adt_property(&w, "dram-size", &env->actual_ram, sizeof(env->actual_ram)) ||
         lk_adt_property(&w, "psci-method", &method, sizeof(method)) ||
         (env->random_seed && lk_adt_property(&w, "random-seed", env->random_seed, 64))) return -1;
+    tree_stage = TREE_STAGE_IOS_ASMB;
     if(ios_mode(command)){
         lk_u32 scale=3;
         if(lk_adt_property(&w,"boot-manifest-hash",lk_ios_boot_manifest,sizeof(lk_ios_boot_manifest)) ||
@@ -80,6 +121,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
            lk_adt_property(&w,"unique-chip-id",&lk_ios_development_id,8) ||
            lk_adt_property(&w,"display-scale",&scale,sizeof(scale)))return -1;
     }
+    tree_stage = TREE_STAGE_DEVELOPMENT;
     /* Explicit local development desktop profile, matching ios-sweet's
      * native development-device path. No authenticated production identity. */
     if(development){
@@ -95,6 +137,13 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
            lk_adt_property(&w,"certificate-security-mode",&security,4) ||
            lk_adt_property(&w,"effective-security-mode-sep",&security,4))return -1;
     }
+    if(ios_mode(command)){
+        lk_u64 csr=8; /* CSR_ALLOW_KERNEL_DEBUGGER for the explicit CDC KDP path. */
+        tree_stage = TREE_STAGE_IOS_ASMB;
+        if(lk_adt_begin(&w,"asmb") || lk_adt_property(&w,"lp-sip0",&csr,sizeof(csr)) ||
+           lk_adt_end(&w))return -1;
+    }
+    tree_stage = TREE_STAGE_MEMORY_MAP;
     if(lk_adt_begin(&w,"memory-map"))return -1;
     for (lk_u32 i = 0; i < image->count; ++i) {
         char key[24] = "Kernel-";
@@ -104,6 +153,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         if (!j || lk_adt_u64_pair(&w, key, boot->physical_base +
                 (image->segments[i].address - image->virtual_base), image->segments[i].size)) return -1;
     }
+    tree_stage = TREE_STAGE_MEMORY_MAP_ENTRIES;
     if (lk_adt_u64_pair(&w, "BootArgs", boot->args, sizeof(struct lk_xnu_boot_args)) ||
         lk_adt_u64_pair(&w, "DeviceTree", boot->adt, 0) ||
         (boot->ramdisk_size && lk_adt_u64_pair(&w, "RAMDisk", boot->ramdisk, boot->ramdisk_size)) ||
@@ -116,11 +166,13 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
      * Do not disable deadlock detection or extend deadlines for emulation. */
     const lk_u64 lock_ps=250000000000ULL,ticket_ps=125000000000ULL;
     const lk_u64 spin_ps=10000000ULL,panic_ps=524288000000ULL;
+    tree_stage = TREE_STAGE_TIMEOUTS;
     if(lk_adt_begin(&w,"machine-timeouts") ||
        lk_adt_property(&w,"lock",&lock_ps,8) ||
        lk_adt_property(&w,"ticket-lock",&ticket_ps,8) ||
        lk_adt_property(&w,"mutex-spin",&spin_ps,8) ||
        lk_adt_property(&w,"lock-panic",&panic_ps,8) || lk_adt_end(&w))return -1;
+    tree_stage = TREE_STAGE_IOS_DEVICES;
     if(ios_mode(command)){
         lk_u32 no_effaceable=1;
         if(lk_adt_begin(&w,"defaults") ||
@@ -141,6 +193,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
                                lk_ios_product_ui[i].size))return -1;
         if(lk_adt_end(&w))return -1;
     }
+    tree_stage = TREE_STAGE_SPARSE;
     if(profile->sparse_memory){
         static unsigned char extents[LK_MEMORY_MAX_USABLE*16];
         lk_u32 count=0;
@@ -157,6 +210,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         if(!count || lk_adt_begin(&w,"yukino-memory") ||
            lk_adt_property(&w,"usable-ranges",extents,count*16) || lk_adt_end(&w))return -1;
     }
+    tree_stage = TREE_STAGE_CPUS;
     if (env->smp && env->smp->requested && env->smp->requested <= LK_SMP_MAX_CPUS) {
         if (lk_adt_begin(&w, "cpus")) return -1;
         for (lk_u32 i = 0; i < env->smp->requested; ++i) {
@@ -186,6 +240,7 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         }
         if (lk_adt_end(&w)) return -1;
     }
+    tree_stage = TREE_STAGE_RESOURCES;
     if (profile->resources) {
         struct lk_xnu_io io = {0};
         if (profile->resources(env->tree, &io))return -1;
@@ -197,9 +252,12 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         }
         if(lk_xnu_write_io(&w,&io))return -1;
     }
+    tree_stage = TREE_STAGE_DESCRIBE;
     if (profile->describe && profile->describe(&w, env)) return -1;
+    tree_stage = TREE_STAGE_FINISH;
     if (lk_adt_end(&w) || lk_adt_finish(&w, &boot->adt_size)) return -1;
     const void *value; lk_u32 size;
+    tree_stage = TREE_STAGE_LOOKUP;
     if (lk_adt_lookup((const void *)(lk_uptr)boot->adt, boot->adt_size,
                      "/chosen/memory-map", "DeviceTree", &value, &size) || size != 16) return -1;
     put64((unsigned char *)(lk_uptr)value + 8, boot->adt_size);
@@ -299,7 +357,7 @@ void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
         memcpy((void *)(lk_uptr)boot->ramdisk, payload.ramdisk, payload.ramdisk_size);
     }
     if (tree(boot, &image, &profile, env, dram_base, payload.command_line, map)) {
-        blocked(boot, LK_XNU_INVALID, "XNU Apple device tree construction failed"); return;
+        blocked(boot, LK_XNU_INVALID, tree_stage_text(tree_stage)); return;
     }
     struct lk_xnu_args_input args_input = {
         .virtual_base = boot->virtual_base, .physical_base = base, .memory_size = window,
