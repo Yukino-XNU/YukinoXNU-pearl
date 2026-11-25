@@ -11,6 +11,11 @@ void pearl_cdc_control_reset(void);
 int pearl_cdc_control_request(const void *,unsigned);
 const unsigned char *pearl_cdc_control_reply(unsigned *);
 void pearl_cdc_control_reply_complete(void);
+int pearl_cdc_control_take_debugger(void);
+int pearl_usb_kdp_available(void);
+unsigned pearl_usb_kdp_debug_state(void);
+int pearl_cdc_debugger_begin(void);
+void pearl_cdc_debugger_end(void);
 const unsigned char *pearl_cdc_control_shot_reply(unsigned block,unsigned *bytes);
 /* Bound a diagnostic scan even if USB or the scheduler stops responding.
  * Only the radio owner calls these; explicit acknowledged reboot wins. */

@@ -26,9 +26,13 @@ extern vm_offset_t ml_io_map(vm_offset_t,vm_size_t);
 extern void pearl_ui_inventory_start(void);
 extern void pearl_usb_console_write(const char *,int);
 extern const char version[];
+extern uint64_t max_mem_actual;
+extern unsigned int debug_boot_arg;
 static struct sxnu_control_state control;
 static unsigned char reply[SXNU_CONTROL_REPLY_BYTES];
 static unsigned reply_bytes,reply_reboot,reboot_queued,reboot_seq,worker_ready;
+static unsigned reply_debugger,debugger_pending,debugger_seq,debugger_armed;
+static unsigned debugger_reserved;
 static volatile unsigned reboot_armed;
 static volatile uint32_t *watchdog;
 static volatile unsigned watchdog_gate;
@@ -46,6 +50,23 @@ static int watchdog_take(void)
 }
 static void watchdog_release(void)
 { __atomic_store_n(&watchdog_gate,0,__ATOMIC_RELEASE); }
+
+int pearl_cdc_debugger_begin(void)
+{
+    if(!worker_ready||!watchdog||reboot_queued||!watchdog_take())return 0;
+    /* Parked CPUs cannot pet the Wi-Fi watchdog. Keep its owner and any
+     * pending restart intact, and exclude new watchdog arms until resume. */
+    int idle=!__atomic_load_n(&debugger_reserved,__ATOMIC_ACQUIRE)&&
+        !__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)&&
+        !guard_owned&&!(watchdog[0]&1U);
+    if(idle)__atomic_store_n(&debugger_reserved,1,__ATOMIC_RELEASE);
+    watchdog_release();
+    return idle;
+}
+
+void pearl_cdc_debugger_end(void)
+{ __atomic_store_n(&debugger_reserved,0,__ATOMIC_RELEASE); }
+
 static void watchdog_arm(unsigned seconds)
 {
     uint32_t mode=watchdog[0];
@@ -59,7 +80,8 @@ int pearl_cdc_restart_guard(int howto)
     if(howto&(RB_HALT|RB_UPSDELAY|RB_PANIC))return 0;
     if(!worker_ready||!watchdog||!watchdog_take())return -1;
     int error=0;
-    if(!__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)){
+    if(__atomic_load_n(&debugger_reserved,__ATOMIC_ACQUIRE))error=-1;
+    else if(!__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)){
         if(!guard_owned&&(watchdog[0]&1U))error=-1;
         else{
             // The normal restart now owns this timer. Wi-Fi pets/stops and
@@ -79,7 +101,8 @@ int pearl_cdc_guard_start(unsigned seconds)
     if(!worker_ready)pearl_cdc_control_start();
     if(!worker_ready||!watchdog||!watchdog_take())return -1;
     int error=-1;
-    if(!__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)&&
+    if(!__atomic_load_n(&debugger_reserved,__ATOMIC_ACQUIRE)&&
+       !__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)&&
        (guard_owned||!(watchdog[0]&1U))){
         if(!guard_owned)guard_mode=watchdog[0];
         watchdog_arm(seconds);guard_owned=1;
@@ -119,6 +142,7 @@ static void response(const struct sxnu_control_frame *frame,const char *status,c
     sxnu_control_writer_text(&w,detail);
     reply_bytes=(unsigned)sxnu_control_reply_finish(&w);
     reply_reboot=frame->verb==SXNU_CONTROL_VERB_REBOOT&&!strcmp(status,"OK");
+    reply_debugger=frame->verb==SXNU_CONTROL_VERB_DEBUGGER&&!strcmp(status,"OK");
 }
 void pearl_cdc_control_reset(void)
 {
@@ -127,6 +151,7 @@ void pearl_cdc_control_reset(void)
     if(!nonce||nonce==control.session)nonce=control.session+1;
     control.session=nonce?nonce:1;control.last_seq=0;++control.generation;
     reboot_queued=0;reboot_seq=0;
+    debugger_pending=0;debugger_armed=0;
     __atomic_add_fetch(&shot_generation,1,__ATOMIC_RELEASE);
     __atomic_store_n(&shot_state,0,__ATOMIC_RELEASE);
     struct sxnu_control_frame hello={.seq=0,.verb=SXNU_CONTROL_VERB_HELLO};
@@ -232,6 +257,53 @@ static int control_stat(const char *path, char *out, unsigned capacity)
     return 0;
 }
 
+static int control_append_hex(char *out,unsigned capacity,unsigned used,
+                              const unsigned char *data,unsigned length)
+{
+    static const char hex[]="0123456789abcdef";
+    if(used>=capacity || length>(capacity-used-1)/2)return -1;
+    for(unsigned i=0;i<length;++i){
+        out[used++]=hex[data[i]>>4];
+        out[used++]=hex[data[i]&15];
+    }
+    out[used]=0;
+    return 0;
+}
+
+static const char *control_panicdump(const struct sxnu_control_frame *frame,
+                                   char *out,unsigned capacity)
+{
+    char args[40];
+    uint64_t offset=0,length=0;
+    if(frame->arg_bytes){
+        if(!control_arg_text(frame,args,sizeof(args)))return " state=args";
+        if(strcmp(args,"info")){
+            if(strncmp(args,"log ",4))return " state=args";
+            char *separator=strchr(args+4,' ');
+            if(!separator)return " state=args";
+            *separator++=0;
+            if(!control_parse_u64(args+4,&offset)||!control_parse_u64(separator,&length)||
+               !length||length>128)return " state=args";
+        }
+    }
+    DTEntry node;
+    const void *log;
+    unsigned bytes;
+    if(SecureDTLookupEntry(NULL,"/yukino-wifi-memory",&node)!=kSuccess ||
+       SecureDTGetProperty(node,"previous-pstore-tail",&log,&bytes)!=kSuccess ||
+       !bytes||bytes>4096U)return " state=nolog";
+    if(!length){
+        snprintf(out,capacity," state=ready source=previous-pstore bytes=%u",bytes);
+        return NULL;
+    }
+    if(offset>=bytes)return " state=eof";
+    unsigned count=length>bytes-offset ? bytes-(unsigned)offset : (unsigned)length;
+    unsigned used=(unsigned)snprintf(out,capacity," state=ready source=previous-pstore bytes=%u off=%llu len=%u data=",
+        bytes,(unsigned long long)offset,count);
+    if(control_append_hex(out,capacity,used,(const unsigned char *)log+offset,count))return " state=range";
+    return NULL;
+}
+
 static int control_readfile(const char *path, uint64_t offset, uint64_t length,
                             char *out, unsigned capacity)
 {
@@ -257,18 +329,10 @@ static int control_readfile(const char *path, uint64_t offset, uint64_t length,
     vnode_put(vp);
     if (error || resid < 0 || (unsigned)resid > want) return -5;
     unsigned got = want - (unsigned)resid;
-    static const char hex[] = "0123456789abcdef";
     unsigned used = (unsigned)snprintf(out, capacity,
         " state=ready size=%llu off=%llu len=%u data=",
         (unsigned long long)va.va_data_size, (unsigned long long)offset, got);
-    if (used >= capacity) return -6;
-    for (unsigned i = 0; i < got; i++) {
-        if (used + 3 >= capacity) return -6;
-        out[used++] = hex[data[i] >> 4];
-        out[used++] = hex[data[i] & 15];
-    }
-    out[used] = 0;
-    return 0;
+    return control_append_hex(out,capacity,used,data,got) ? -6 : 0;
 }
 
 int pearl_cdc_control_request(const void *data,unsigned bytes)
@@ -281,7 +345,7 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
     enum sxnu_control_verb verb=sxnu_control_accept(&control,&frame);
     if(verb==SXNU_CONTROL_VERB_INVALID)return -1;
     const char *status="OK",*detail=" state=ready platform=pearl default=android";
-    unsigned queue=0,queue_shot=0;
+    unsigned queue=0,queue_shot=0,queue_debugger=0;
     char hello[448];
     if(verb==SXNU_CONTROL_VERB_HELLO){
         snprintf(hello,sizeof(hello)," state=ready last_seq=%u platform=pearl default=android",control.last_seq);
@@ -311,9 +375,36 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
         else{status="ERR";detail=" state=nofile";}
     }else if(verb==SXNU_CONTROL_VERB_REBOOT){
         if(!worker_ready||!watchdog){status="ERR";detail=" state=nohook";}
-        else if(reboot_queued||__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)){
+        else if(reboot_queued||debugger_armed||debugger_pending||
+           __atomic_load_n(&debugger_reserved,__ATOMIC_ACQUIRE)||__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)){
             status="ERR";detail=" state=busy";
         }else{detail=" state=queued platform=pearl default=android watchdog_seconds=8";queue=1;}
+    }else if(verb==SXNU_CONTROL_VERB_DEBUGGER){
+        if(frame.arg_bytes){status="ERR";detail=" state=args";}
+        else if(!pearl_usb_kdp_available()){
+            snprintf(hello,sizeof(hello)," state=disabled bits=%x debug=%x",
+                pearl_usb_kdp_debug_state(),debug_boot_arg);
+            status="ERR";detail=hello;
+        }
+        else if(debugger_pending||debugger_armed||reboot_queued||__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)){
+            status="ERR";detail=" state=busy";
+        }else{detail=" state=entering framing=kdpf version=1";queue_debugger=1;}
+    }else if(verb==SXNU_CONTROL_VERB_SYSCTL){
+        char name[16];
+        if(!control_arg_text(&frame,name,sizeof(name))||strcmp(name,"hw.memsize")){
+            status="ERR";detail=" state=args";
+        }else{
+            uint64_t bytes=max_mem_actual;
+            unsigned char word[8];
+            for(unsigned i=0;i<sizeof(word);++i)word[i]=(unsigned char)(bytes>>(i*8));
+            unsigned used=(unsigned)snprintf(hello,sizeof(hello)," state=ready bytes=%llu data=",(unsigned long long)bytes);
+            (void)control_append_hex(hello,sizeof(hello),used,word,sizeof(word));
+            detail=hello;
+        }
+    }else if(verb==SXNU_CONTROL_VERB_PANICDUMP){
+        detail=control_panicdump(&frame,hello,sizeof(hello));
+        if(detail)status="ERR";
+        else detail=hello;
     }else if(verb==SXNU_CONTROL_VERB_BOOTARGS){
         char *args=PE_boot_args();
         snprintf(hello,sizeof(hello)," state=ready args=%.*s",
@@ -354,7 +445,7 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
                 else detail=hello;
             }
         }
-    }else if(verb==SXNU_CONTROL_VERB_FLIPNOW){
+    }else if(verb==SXNU_CONTROL_VERB_FLIPNOW||verb==SXNU_CONTROL_VERB_DISPREGS){
         struct pearl_display_stats stats;
         if(pearl_display_stats(&stats)){status="ERR";detail=" state=nodisplay";}
         else{
@@ -380,6 +471,8 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
     response(&frame,status,detail);
     if(!reply_bytes||!sxnu_control_commit(&control,&frame,verb))return -1;
     if(queue){reboot_seq=frame.seq;reboot_queued=1;}
+    debugger_pending=queue_debugger;
+    if(queue_debugger)debugger_seq=frame.seq;
     if(queue_shot){
         shot_tries=0;
         __atomic_add_fetch(&shot_generation,1,__ATOMIC_RELEASE);
@@ -395,6 +488,16 @@ void pearl_cdc_control_reply_complete(void)
         reboot_queued=0;
         __atomic_store_n(&reboot_armed,1,__ATOMIC_RELEASE);
     }
+    if(reply_debugger&&debugger_pending&&control.last_seq==debugger_seq){
+        debugger_pending=0;
+        debugger_armed=1;
+    }
+}
+int pearl_cdc_control_take_debugger(void)
+{
+    unsigned armed=debugger_armed;
+    debugger_armed=0;
+    return armed!=0;
 }
 static voidpf shot_zalloc(voidpf opaque,uInt items,uInt size)
 {

@@ -44,6 +44,11 @@ static uint64_t mach_absolute_time(void){return ++ticks;}
 static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *ns){*ns=time;}
 static char *PE_boot_args(void){return NULL;}
 const char version[]="test kernel";
+uint64_t max_mem_actual=0x200000000ULL;
+static int kdp_available;
+int pearl_usb_kdp_available(void){return kdp_available;}
+unsigned int debug_boot_arg;
+unsigned pearl_usb_kdp_debug_state(void){return 0;}
 static vfs_context_t vfs_context_current(void){return NULL;}
 static void *vfs_context_ucred(vfs_context_t ctx){return ctx;}
 static void *current_proc(void){return NULL;}
@@ -59,8 +64,17 @@ static int vn_rdwr(int rw,vnode_t vp,char *buf,int len,off_t off,int seg,
     (void)rw;(void)vp;(void)buf;(void)len;(void)off;(void)seg;
     (void)flags;(void)cred;(void)resid;(void)proc;assert(0);return -1;
 }
-static int SecureDTLookupEntry(DTEntry a,const char *b,DTEntry *c){(void)a;*c=(void *)1;return missing||strcmp(b,"/yukino-power")?-1:0;}
-static int SecureDTGetProperty(DTEntry a,const char *b,const void **c,unsigned *n){(void)a;(void)b;*c=resource;*n=sizeof(resource);return 0;}
+static int pstore_available;
+static int SecureDTLookupEntry(DTEntry a,const char *b,DTEntry *c){
+    (void)a;
+    if(pstore_available&&!strcmp(b,"/yukino-wifi-memory")){*c=(void *)2;return 0;}
+    *c=(void *)1;return missing||strcmp(b,"/yukino-power")?-1:0;
+}
+static int SecureDTGetProperty(DTEntry a,const char *b,const void **c,unsigned *n){
+    static const unsigned char pstore[]={1,2,3,4};
+    if(a==(void *)2){assert(!strcmp(b,"previous-pstore-tail"));*c=pstore;*n=sizeof(pstore);return 0;}
+    *c=resource;*n=sizeof(resource);return 0;
+}
 vm_offset_t ml_io_map(vm_offset_t p,vm_size_t n){assert(p==0x1c007000&&n==0x100);++maps;return (uintptr_t)regs;}
 static int kernel_thread_start(void (*fn)(void *,int),void *arg,thread_t *t){(void)arg;if(!worker)worker=fn;*t=(void *)1;++creates;return 0;}
 #define Z_WAITOK 1
@@ -105,7 +119,9 @@ int main(void){
     regs[0]=1;assert(pearl_cdc_restart_guard(0)<0&&regs[0]==1&&!reboot_armed);
     regs[0]=0;watchdog_gate=1;assert(pearl_cdc_restart_guard(0)<0&&!regs[0]);watchdog_gate=0;
     assert(!pearl_cdc_guard_start(10));
+    assert(!pearl_cdc_debugger_begin()&&guard_owned&&(regs[0]&1));
     assert(!pearl_cdc_restart_guard(0)&&reboot_armed==2&&!guard_owned);
+    assert(!pearl_cdc_debugger_begin());
     assert(regs[1]==((30*64<<5)|8));regs[2]=0;
     pearl_cdc_guard_pet();pearl_cdc_guard_stop();assert((regs[0]&1)&&!regs[2]);
     pearl_cdc_control_reset();assert(reboot_armed==2); /* link reset cannot cancel restart */
@@ -115,6 +131,10 @@ int main(void){
     reboot_armed=0;regs[0]=0;
     assert(pearl_cdc_guard_start(0)<0&&pearl_cdc_guard_start(32)<0&&!regs[0]);
     regs[0]=1;assert(pearl_cdc_guard_start(10)<0&&regs[0]==1); /* foreign watchdog */
+    assert(!pearl_cdc_debugger_begin()&&regs[0]==1);
+    regs[0]=0;assert(pearl_cdc_debugger_begin()&&!pearl_cdc_debugger_begin());
+    assert(pearl_cdc_guard_start(10)<0&&pearl_cdc_restart_guard(0)<0&&!regs[0]);
+    pearl_cdc_debugger_end();
     regs[0]=0;assert(!pearl_cdc_guard_start(10)&&guard_owned&&(regs[0]&1));
     assert(regs[1]==((10*64<<5)|8));regs[2]=0;
     pearl_cdc_guard_pet();assert(regs[2]==0x1971);
@@ -147,6 +167,28 @@ int main(void){
     unsigned char decoded[252];uLongf decoded_bytes=sizeof(decoded);
     assert(!uncompress(decoded,&decoded_bytes,block,count)&&decoded_bytes==252);
     for(unsigned i=0;i<252;++i)assert(decoded[i]==(unsigned char)i);
+    pearl_cdc_control_reset();session=control.session;
+    n=request(session,1,"DEBUGGER",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"state=disabled")&&!pearl_cdc_control_take_debugger());
+    kdp_available=1;
+    n=request(session,2,"DEBUGGER",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"framing=kdpf")&&!pearl_cdc_control_take_debugger());
+    n=request(session,3,"PING",frame);assert(!pearl_cdc_control_request(frame,n));
+    pearl_cdc_control_reply_complete();assert(!pearl_cdc_control_take_debugger());
+    n=request(session,4,"DEBUGGER",frame);assert(!pearl_cdc_control_request(frame,n));
+    pearl_cdc_control_reply_complete();assert(pearl_cdc_control_take_debugger());
+    pearl_cdc_control_reply_complete();assert(!pearl_cdc_control_take_debugger());
+    n=request(session,5,"SYSCTL hw.memsize",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"bytes=8589934592 data=0000000002000000"));
+    n=request(session,6,"DISPREGS",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"state=nodisplay"));
+    n=request(session,7,"PANICDUMP info",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"state=nolog"));
+    pstore_available=1;
+    n=request(session,8,"PANICDUMP log 2 80",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"bytes=4 off=2 len=2 data=0304"));
+    n=request(session,9,"PANICDUMP log ffffffffffffffff 1",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"state=eof"));
     pearl_cdc_control_reset();session=control.session;
     n=request(session,1,"STATUS",frame);assert(!pearl_cdc_control_request(frame,n));
     n=request(session,2,"PING",frame);assert(!pearl_cdc_control_request(frame,n));

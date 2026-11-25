@@ -37,6 +37,10 @@ enum sxnu_control_verb {
     SXNU_CONTROL_VERB_STAT,
     SXNU_CONTROL_VERB_READFILE,
     SXNU_CONTROL_VERB_FLIPNOW,
+    SXNU_CONTROL_VERB_DEBUGGER,
+    SXNU_CONTROL_VERB_SYSCTL,
+    SXNU_CONTROL_VERB_DISPREGS,
+    SXNU_CONTROL_VERB_PANICDUMP,
     SXNU_CONTROL_VERB_LAST
 };
 
@@ -150,6 +154,17 @@ sxnu_control_parse_verb(const uint8_t *text, size_t bytes)
     if (bytes == 7u && text[0] == 'F' && text[1] == 'L' && text[2] == 'I' &&
         text[3] == 'P' && text[4] == 'N' && text[5] == 'O' &&
         text[6] == 'W') return SXNU_CONTROL_VERB_FLIPNOW;
+    if (bytes == 8u && text[0] == 'D' && text[1] == 'E' && text[2] == 'B' &&
+        text[3] == 'U' && text[4] == 'G' && text[5] == 'G' && text[6] == 'E' &&
+        text[7] == 'R') return SXNU_CONTROL_VERB_DEBUGGER;
+    if (bytes == 6u && text[0] == 'S' && text[1] == 'Y' && text[2] == 'S' &&
+        text[3] == 'C' && text[4] == 'T' && text[5] == 'L') return SXNU_CONTROL_VERB_SYSCTL;
+    if (bytes == 8u && text[0] == 'D' && text[1] == 'I' && text[2] == 'S' &&
+        text[3] == 'P' && text[4] == 'R' && text[5] == 'E' && text[6] == 'G' &&
+        text[7] == 'S') return SXNU_CONTROL_VERB_DISPREGS;
+    if (bytes == 9u && text[0] == 'P' && text[1] == 'A' && text[2] == 'N' &&
+        text[3] == 'I' && text[4] == 'C' && text[5] == 'D' && text[6] == 'U' &&
+        text[7] == 'M' && text[8] == 'P') return SXNU_CONTROL_VERB_PANICDUMP;
     return SXNU_CONTROL_VERB_INVALID;
 }
 
@@ -170,6 +185,10 @@ sxnu_control_verb_name(enum sxnu_control_verb verb)
     case SXNU_CONTROL_VERB_STAT: return "STAT";
     case SXNU_CONTROL_VERB_READFILE: return "READFILE";
     case SXNU_CONTROL_VERB_FLIPNOW: return "FLIPNOW";
+    case SXNU_CONTROL_VERB_DEBUGGER: return "DEBUGGER";
+    case SXNU_CONTROL_VERB_SYSCTL: return "SYSCTL";
+    case SXNU_CONTROL_VERB_DISPREGS: return "DISPREGS";
+    case SXNU_CONTROL_VERB_PANICDUMP: return "PANICDUMP";
     default: return "";
     }
 }

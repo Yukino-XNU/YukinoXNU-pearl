@@ -1,0 +1,119 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -322,6 +322,7 @@
+  * Return from Debugger() is currently only implemented on x86
+  */
+ static boolean_t debugger_is_panic = TRUE;
++extern bool pearl_usb_kdp_active(void);
+ 
+ TUNABLE(unsigned int, debug_boot_arg, "debug", 0);
+ 
+@@ -838,14 +839,16 @@
+ 	/* do max nested panic/debugger check, this will report nesting to the console and spin forever if we exceed a limit */
+ 	check_and_handle_nested_panic(debugger_options_mask, debugger_caller, message, NULL);
+ 
+-	/* Handle any necessary platform specific actions before we proceed */
+-	PEInitiatePanic();
++	/* The explicitly armed USB debugger uses the recoverable trap path. */
++	if (!pearl_usb_kdp_active()) {
++		PEInitiatePanic();
+ 
+ #if DEVELOPMENT || DEBUG
+-	INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_ENTRY);
+-#endif
+-
+-	PE_panic_hook(message);
++		INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_ENTRY);
++#endif
++
++		PE_panic_hook(message);
++	}
+ 
+ 	doprnt_hide_pointers = FALSE;
+ 
+@@ -1207,6 +1210,13 @@
+ static void
+ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned int subcode, void *state)
+ {
++#if defined(__arm64__) && MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
++	if (debugger_current_op == DBOP_DEBUGGER && debugger_safe_to_return &&
++	    kernel_debugger_entry_count == 1 && pearl_usb_kdp_active()) {
++		kdp_raise_exception(exception, code, subcode, state);
++		return;
++	}
++#endif
+ #if DEVELOPMENT || DEBUG
+ 	INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_PRELOG);
+ #endif
+@@ -1757,7 +1767,7 @@
+ panic_active(void)
+ {
+ 	return debugger_current_op == DBOP_PANIC ||
+-	       (debugger_current_op == DBOP_DEBUGGER && debugger_is_panic);
++	       (debugger_current_op == DBOP_DEBUGGER && debugger_is_panic && !pearl_usb_kdp_active());
+ }
+ 
+ void
+--- a/osfmk/kdp/kdp_udp.c
++++ b/osfmk/kdp/kdp_udp.c
+@@ -256,6 +256,8 @@
+ static kdp_receive_t kdp_en_recv_pkt;
+ static kdp_link_t    kdp_en_linkstatus;
+ static kdp_mode_t    kdp_en_setmode;
++extern bool pearl_usb_kdp_active(void);
++extern bool pearl_usb_kdp_expired(void);
+ 
+ #if CONFIG_SERIAL_KDP
+ static void kdp_serial_send(void *rpkt, unsigned int rpkt_len);
+@@ -1116,6 +1118,10 @@
+ 
+ 	do {
+ 		while (!pkt.input) {
++			if (pearl_usb_kdp_expired()) {
++				kdp_reset();
++				return;
++			}
+ 			kdp_poll();
+ 		}
+ 
+@@ -1260,6 +1266,9 @@
+ 		kdp_hdr_t aligned_hdr, *hdr = &aligned_hdr;
+ 
+ 		while (!pkt.input) {
++			if (pearl_usb_kdp_expired()) {
++				return;
++			}
+ 			if (kdp_flag & KDP_GETC_ENA) {
+ 				switch (kdp_getc()) {
+ 				case 'c':
+@@ -1473,6 +1482,15 @@
+ 	}
+ 
+ 	kdp_sync_cache();
++
++	/* The Pearl CDC owner is held only for this explicit debugger stop. */
++	if (pearl_usb_kdp_active() && (reattach_wait == 0 || pearl_usb_kdp_expired())) {
++		kdp_remove_all_breakpoints();
++		kdp_reset();
++		reattach_wait = 0;
++		active_debugger = 0;
++		goto exit_debugger_loop;
++	}
+ 
+ #if defined(__x86_64__)
+ 	/* We only support returning from KDP on x86 */
+@@ -2270,6 +2288,14 @@
+ 
+ #if defined(__arm64__)
++	/* LK already selected a Pearl USB profile. Leave the default serial
++	 * transport idle so only an explicit CDC stop can claim KDP. */
++	int usb_profile = 0;
++	if (!kdp_match_name_found &&
++	    (PE_parse_boot_argn("-usb-both", &usb_profile, sizeof(usb_profile)) ||
++	    PE_parse_boot_argn("-usb-apple", &usb_profile, sizeof(usb_profile)))) {
++		return;
++	}
+ 	//respect any custom debugger boot-args
+ 	if (kdp_match_name_found && kdp_not_serial) {
+ 		return;
+ 	}

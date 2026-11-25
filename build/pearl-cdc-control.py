@@ -147,8 +147,8 @@ def download_screenshot(transact,read_image=None):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command',choices=['hello','ping','status','reboot','screenshot','diag',
-        'bootargs','version','uptime','stat','readfile','flipnow'],default='status',nargs='?')
-    parser.add_argument('args',nargs='*',help='arguments for STAT/READFILE')
+        'bootargs','version','uptime','stat','readfile','flipnow','debugger','sysctl','dispregs','panicdump'],default='status',nargs='?')
+    parser.add_argument('args',nargs='*',help='arguments for STAT, READFILE, SYSCTL or PANICDUMP')
     parser.add_argument('--output',type=Path,help='PNG destination for screenshot; existing files are refused')
     args=parser.parse_args()
     device=find_device()
@@ -182,10 +182,10 @@ def main():
             output.parent.mkdir(parents=True,exist_ok=True)
             with output.open('xb') as capture:capture.write(png)
             print(json.dumps({'device':str(device),'image':str(output.resolve()),**metadata},indent=2))
-        elif args.command in ('stat','readfile'):
-            if args.command=='readfile':
+        elif args.command in ('stat','readfile','sysctl','panicdump'):
+            if args.command=='readfile' or (args.command=='panicdump' and args.args[:1]==['log']):
                 if len(args.args)!=3:
-                    parser.error('readfile requires PATH OFFSET LENGTH (length 1..128)')
+                    parser.error('expected PATH OFFSET LENGTH or panicdump log OFFSET LENGTH (length 1..128)')
                 path=args.args[0]
                 try:
                     off=int(args.args[1],0); length=int(args.args[2],0)
@@ -195,9 +195,13 @@ def main():
                     parser.error('length must be 1..128 bytes')
                 arg=f'{path} {off:x} {length:x}'
             else:
+                if args.command=='sysctl' and args.args!=['hw.memsize']:
+                    parser.error('SYSCTL supports hw.memsize')
+                if args.command=='panicdump' and args.args not in ([],['info']):
+                    parser.error('PANICDUMP supports info or log OFFSET LENGTH')
                 arg=' '.join(args.args)
             reply=transact(args.command.upper(),arg)
-            if args.command=='readfile' and 'data' in reply:
+            if args.command in ('readfile','panicdump') and 'data' in reply:
                 raw=bytes.fromhex(reply['data'])
                 reply['hex']=reply['data']
                 reply['ascii']=''.join(chr(b) if 32<=b<127 else '.' for b in raw)

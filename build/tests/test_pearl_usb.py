@@ -343,6 +343,11 @@ int main(void) {
      * only after the entire IN response and status complete. */
     const uint8_t ctl_send[]={0x40,0x51,0x4c,0x50,0,0,72,0};
     const uint8_t ctl_get[]={0xc0,0x50,0x4c,0x50,0,0,0,2};
+    reset_model();ctl_requests=ctl_acks=0;usb_cdc_mode=0;
+    load_setup(ctl_get,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_state==EP0_SETUP&&!ctl_acks);
+    load_setup(ctl_send,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_state==EP0_SETUP&&!ctl_requests);
     reset_model();ctl_requests=ctl_acks=ctl_resets=0;
     load_setup(ctl_send,EP0ISR);usb_ep0_poll();
     assert(usb.ep0_state==EP0_RX&&usb.ep0_control==2);
@@ -579,6 +584,26 @@ int main(void) {
     assert(usb.dtr && !usb.dtr_pending && usb.ep0_state==EP0_TX_END);
     load_setup(dtr_off,EP0ISR|SETUPENDISR);usb_ep0_poll();
     finish_status();assert(!usb.dtr);
+
+    const uint8_t composite_linecoding[]={0x21,0x20,0,0,1,0,7,0};
+    const uint8_t composite_get_linecoding[]={0xa1,0x21,0,0,1,0,7,0};
+    const uint8_t composite_dtr_on[]={0x21,0x22,1,0,1,0,0,0};
+    reset_model();usb_composite_mode=usb_apple_mode=1;
+    load_setup(linecoding,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_state==EP0_SETUP && (mac[U3D_EP0CSR/4]&EP0_SENDSTALL));
+    load_setup(composite_linecoding,EP0ISR);usb_ep0_poll();
+    assert(usb.ep0_state==EP0_RX && usb.ep0_len==7);
+    memcpy(input,seven,7);input[7]=0;input_len=8;input_pos=0;
+    mac[U3D_RXCOUNT0/4]=7;mac[U3D_EP0CSR/4]|=EP0_RXPKTRDY;
+    usb_ep0_poll();finish_status();
+    load_setup(composite_get_linecoding,EP0ISR);usb_ep0_poll();
+    assert(output_len==7 && !memcmp(output,seven,7));
+    load_setup(composite_dtr_on,EP0ISR|SETUPENDISR);usb_ep0_poll();
+    assert(usb.dtr_pending && usb.ep0_state==EP0_STATUS);
+    finish_status();assert(usb.dtr);
+    reset_model();usb_apple_mode=1;usb_cdc_mode=0;
+    load_setup(dtr_on,EP0ISR);usb_ep0_poll();
+    assert(!usb.dtr_pending && (mac[U3D_EP0CSR/4]&EP0_SENDSTALL));
 
     /* Separate TX/RX memories and shared U2 memory reserve every FIFO slot. */
     struct usb_fifo_layout layout;

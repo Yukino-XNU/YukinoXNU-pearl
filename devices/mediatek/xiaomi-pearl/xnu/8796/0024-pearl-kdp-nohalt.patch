@@ -1,0 +1,37 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1492,11 +1492,22 @@
+ 	unsigned int initial_not_in_kdp = not_in_kdp;
+ 	kern_return_t ret;
+ 	debugger_op db_prev_op = debugger_current_op;
++	boolean_t pearl_kdp_bypass = FALSE;
+ 
+ 	DEBUGGER_TRAP_TIMESTAMP(0);
+ 
+ 	DebuggerLock();
+-	ret = DebuggerHaltOtherCores(CPUDEBUGGERSYNC, (CPUDEBUGGEROP == DBOP_STACKSHOT));
++#if defined(__arm64__) && MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
++	/* The Pearl CDC KDP path owns its own stop: the generic ARM64
++	 * halt-other-cores IPI can wait forever on this SoC. Keep the other
++	 * CPUs running only for the explicit CDC debugger session. */
++	pearl_kdp_bypass = pearl_usb_kdp_active();
++#endif
++	if (!pearl_kdp_bypass) {
++		ret = DebuggerHaltOtherCores(CPUDEBUGGERSYNC, (CPUDEBUGGEROP == DBOP_STACKSHOT));
++	} else {
++		ret = KERN_SUCCESS;
++	}
+ 
+ 	DEBUGGER_TRAP_TIMESTAMP(1);
+ 
+@@ -1600,7 +1611,9 @@
+ 
+ 	DEBUGGER_TRAP_TIMESTAMP(6);
+ 
+-	DebuggerResumeOtherCores();
++	if (!pearl_kdp_bypass) {
++		DebuggerResumeOtherCores();
++	}
+ 
+ 	DEBUGGER_TRAP_TIMESTAMP(7);
+ 

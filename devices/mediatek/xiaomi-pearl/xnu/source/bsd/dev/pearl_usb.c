@@ -29,6 +29,7 @@
 #include <sys/mount.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <kern/debug.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <mach/mach_time.h>
@@ -41,6 +42,17 @@
 #include <lk/pearl_cdc_control.h>
 #include <lk/xnu_power.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
+#if MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
+#include <kdp/kdp_en_debugger.h>
+#include "../../osfmk/kdp/kdp_protocol.h"
+#include <libkern/zlib.h>
+extern void kdp_reset(void);
+extern void yukino_pstore_append(const char *, unsigned);
+#endif
+
+bool pearl_usb_kdp_active(void);
+bool pearl_usb_kdp_expired(void);
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, unsigned int);
@@ -1582,7 +1594,7 @@ usb_handle_setup(const uint8_t *s)
 
 	/* SXNU1 framing over vendor EP0 on the existing CDC device. Device
 	 * recipient avoids detaching the active cdc_acm console interface. */
-	if (bmRequestType == 0xc0 && bRequest == PEARL_CONTROL_SHOT_GET &&
+	if (usb_cdc_mode && bmRequestType == 0xc0 && bRequest == PEARL_CONTROL_SHOT_GET &&
 	    wValue == PEARL_CONTROL_MAGIC && wLength == 4096) {
 		unsigned bytes=0;
 		const unsigned char *data=pearl_cdc_control_shot_reply(wIndex,&bytes);
@@ -1590,7 +1602,7 @@ usb_handle_setup(const uint8_t *s)
 		usb_ep0_send(data,bytes,wLength);
 		return;
 	}
-	if (bmRequestType == 0xc0 && bRequest == PEARL_CONTROL_GET &&
+	if (usb_cdc_mode && bmRequestType == 0xc0 && bRequest == PEARL_CONTROL_GET &&
 	    wValue == PEARL_CONTROL_MAGIC && !wIndex) {
 		unsigned bytes;
 		const unsigned char *reply = pearl_cdc_control_reply(&bytes);
@@ -1602,7 +1614,7 @@ usb_handle_setup(const uint8_t *s)
 		usb_ep0_send(reply, bytes, wLength);
 		return;
 	}
-	if (bmRequestType == 0x40 && bRequest == PEARL_CONTROL_SEND &&
+	if (usb_cdc_mode && bmRequestType == 0x40 && bRequest == PEARL_CONTROL_SEND &&
 	    wValue == PEARL_CONTROL_MAGIC && !wIndex && wLength && wLength <= 128) {
 		usb.ep0_control = 2;
 		usb.ep0_state = EP0_RX;
@@ -1610,12 +1622,17 @@ usb_handle_setup(const uint8_t *s)
 		usb.ep0_sent = 0;
 		return;
 	}
-	/* CDC ACM class requests on interface 0 */
+	/* The composite descriptor reserves interface 0 for Apple USB. */
 	if ((bmRequestType & USB_TYPE_MASK) == 0x20 &&
 	    (bmRequestType & USB_RECIP_MASK) == USB_RECIP_INTERFACE) {
+		unsigned cdc_interface = usb_composite_mode ? 1U : 0U;
+		if (!usb_cdc_mode || wIndex != cdc_interface) {
+			usb_ep0_stall(wLength ? 0 : EP0_SETUPPKTRDY);
+			return;
+		}
 		switch (bRequest) {
 		case 0x20: /* SET_LINE_CODING */
-			if (bmRequestType != 0x21 || wIndex || wValue || wLength != 7) {
+			if (bmRequestType != 0x21 || wValue || wLength != 7) {
 				usb_ep0_stall(wLength ? 0 : EP0_SETUPPKTRDY);
 				return;
 			}
@@ -1626,7 +1643,7 @@ usb_handle_setup(const uint8_t *s)
 			return;
 		case 0x21: { /* GET_LINE_CODING */
 			static const uint8_t lc[7] = {0x80, 0x25, 0, 0, 0, 0, 8};
-			if (bmRequestType != 0xa1 || wIndex || wValue || !wLength) {
+			if (bmRequestType != 0xa1 || wValue || !wLength) {
 				usb_ep0_stall(wLength ? 0 : EP0_SETUPPKTRDY);
 				return;
 			}
@@ -1636,7 +1653,7 @@ usb_handle_setup(const uint8_t *s)
 		}
 		case 0x22: /* SET_CONTROL_LINE_STATE */
 		case 0x23: /* SEND_BREAK */
-			if (bmRequestType != 0x21 || wIndex || wLength) {
+			if (bmRequestType != 0x21 || wLength) {
 				usb_ep0_stall(wLength ? 0 : EP0_SETUPPKTRDY);
 				return;
 			}
@@ -3772,6 +3789,251 @@ shell_cat(const char *path)
     return shell_write(ok, sizeof(ok) - 1, generation);
 }
 
+#if MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
+#define PEARL_KDP_FRAME_HEADER 42U /* Ethernet + IPv4 + UDP, no options */
+#define PEARL_KDP_FRAME_MAX (PEARL_KDP_FRAME_HEADER + MAX_KDP_PKT_SIZE)
+#define PEARL_KDPF_HEADER 12U
+static const uint8_t pearl_kdpf_magic[4] = {'K', 'D', 'P', 'F'};
+static thread_t pearl_kdp_thread;
+static volatile int pearl_kdp_session;
+static uint64_t pearl_kdp_deadline;
+static bool pearl_kdp_polled;
+static unsigned pearl_kdp_rx_used, pearl_kdp_rx_length;
+static uint8_t pearl_kdp_rx[PEARL_KDPF_HEADER + PEARL_KDP_FRAME_MAX];
+static uint8_t pearl_kdp_tx[PEARL_KDPF_HEADER + PEARL_KDP_FRAME_MAX];
+
+static void
+pearl_kdp_checkpoint(const char *message)
+{
+    unsigned length = (unsigned)strlen(message);
+    yukino_pstore_append(message, length);
+    pearl_usb_console_write(message, (int)length);
+    /* KDP may never return; keep the checkpoint on the kernel display too. */
+    printf("%s", message);
+}
+
+bool
+pearl_usb_kdp_active(void)
+{
+    /* KDP traps can run on a different CPU/thread context than the USB log
+     * thread that armed the session; ownership is the session, not the
+     * current_thread() pointer. */
+    return __atomic_load_n(&pearl_kdp_session, __ATOMIC_ACQUIRE) != 0;
+}
+
+bool
+pearl_usb_kdp_expired(void)
+{
+    return pearl_usb_kdp_active() && (mach_absolute_time() >= pearl_kdp_deadline ||
+        (rd(usb.mac, U3D_COMMON_USB_INTR) & 4U));
+}
+
+static bool
+pearl_kdp_valid_frame(const uint8_t *frame, unsigned len)
+{
+    if (len < PEARL_KDP_FRAME_HEADER + sizeof(kdp_hdr_t) || len > PEARL_KDP_FRAME_MAX)
+        return false;
+    unsigned ip_len = ((unsigned)frame[16] << 8) | frame[17];
+    unsigned fragment = ((unsigned)frame[20] << 8) | frame[21];
+    unsigned udp_port = ((unsigned)frame[36] << 8) | frame[37];
+    unsigned udp_len = ((unsigned)frame[38] << 8) | frame[39];
+    unsigned kdp_len = (unsigned)frame[44] | ((unsigned)frame[45] << 8);
+    return frame[12] == 8 && frame[13] == 0 && frame[14] == 0x45 &&
+        frame[23] == 17 && !(fragment & 0x3fffU) && udp_port == KDP_REMOTE_PORT &&
+        ip_len == len - 14U && udp_len == len - 34U && kdp_len == len - PEARL_KDP_FRAME_HEADER;
+}
+
+static unsigned
+pearl_kdp_receive_byte(uint8_t byte)
+{
+    if (pearl_kdp_rx_used < sizeof(pearl_kdpf_magic)) {
+        if (byte != pearl_kdpf_magic[pearl_kdp_rx_used]) {
+            pearl_kdp_rx_used = 0;
+            if (byte != pearl_kdpf_magic[0])
+                return 0;
+        }
+    }
+    pearl_kdp_rx[pearl_kdp_rx_used++] = byte;
+    if (pearl_kdp_rx_used == PEARL_KDPF_HEADER) {
+        pearl_kdp_rx_length = (unsigned)pearl_kdp_rx[6] | ((unsigned)pearl_kdp_rx[7] << 8);
+        if (pearl_kdp_rx[4] != 1 || pearl_kdp_rx[5] || !pearl_kdp_rx_length ||
+            pearl_kdp_rx_length > PEARL_KDP_FRAME_MAX) {
+            pearl_kdp_rx_used = 0;
+            return 0;
+        }
+    }
+    if (pearl_kdp_rx_used < PEARL_KDPF_HEADER ||
+        pearl_kdp_rx_used - PEARL_KDPF_HEADER != pearl_kdp_rx_length)
+        return 0;
+    pearl_kdp_rx_used = 0;
+    uint32_t crc = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        crc |= (uint32_t)pearl_kdp_rx[8 + i] << (8 * i);
+    return crc32(0, pearl_kdp_rx + PEARL_KDPF_HEADER, pearl_kdp_rx_length) == crc ?
+        pearl_kdp_rx_length : 0;
+}
+
+static void
+pearl_kdp_send(void *packet, unsigned int len)
+{
+    if (!pearl_usb_kdp_active() || len > PEARL_KDP_FRAME_MAX || !len)
+        return;
+    memcpy(pearl_kdp_tx, pearl_kdpf_magic, sizeof(pearl_kdpf_magic));
+    pearl_kdp_tx[4] = 1;
+    pearl_kdp_tx[5] = 0;
+    pearl_kdp_tx[6] = (uint8_t)len;
+    pearl_kdp_tx[7] = (uint8_t)(len >> 8);
+    uint32_t crc = (uint32_t)crc32(0, packet, len);
+    for (unsigned i = 0; i < 4; ++i)
+        pearl_kdp_tx[8 + i] = (uint8_t)(crc >> (8 * i));
+    memcpy(pearl_kdp_tx + PEARL_KDPF_HEADER, packet, len);
+    uint64_t deadline;
+    clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+    do {
+        usb_cdc_console_poll();
+        if (!usb_cdc_console_busy()) {
+            (void)usb_cdc_console_queue(pearl_kdp_tx, PEARL_KDPF_HEADER + len);
+            return;
+        }
+    } while (mach_absolute_time() < deadline && !pearl_usb_kdp_expired());
+}
+
+static void
+pearl_kdp_receive(void *packet, unsigned int *len, unsigned int timeout)
+{
+    *len = 0;
+    if (!pearl_usb_kdp_active())
+        return;
+    if (!pearl_kdp_polled) {
+        pearl_kdp_polled = true;
+        pearl_kdp_checkpoint("PEARL KDP: polling CDC\n");
+    }
+    uint64_t deadline;
+    clock_interval_to_deadline(timeout, NSEC_PER_MSEC, &deadline);
+    do {
+        if (usb_composite_mode)
+            usb_cdc_rx_poll();
+        else
+            usb_rx_poll();
+        usb_cdc_console_poll();
+        uint8_t byte;
+        while (shell_rx_get(&byte)) {
+            unsigned int bytes = pearl_kdp_receive_byte(byte);
+            const uint8_t *frame = pearl_kdp_rx + PEARL_KDPF_HEADER;
+            if (bytes && pearl_kdp_valid_frame(frame, bytes)) {
+                memcpy(packet, frame, bytes);
+                *len = bytes;
+                clock_interval_to_deadline(300, NSEC_PER_SEC, &pearl_kdp_deadline);
+                return;
+            }
+            if (mach_absolute_time() >= deadline)
+                return;
+        }
+    } while (mach_absolute_time() < deadline && !pearl_usb_kdp_expired());
+}
+
+int
+pearl_usb_kdp_available(void)
+{
+    return usb_composite_mode && usb.configured && usb_cdc_console_ready() &&
+        usb_cdc_console_rx_ready() && current_debugger == NO_CUR_DB &&
+        (debug_boot_arg & DB_KDP_BP_DIS) &&
+        !(debug_boot_arg & (DB_HALT | DB_KDP_GETC_ENA)) &&
+        !kernel_debugging_restricted();
+}
+
+unsigned
+pearl_usb_kdp_debug_state(void)
+{
+    extern int reattach_wait;
+    extern int csr_get_active_config(uint32_t *);
+    extern volatile uint32_t debug_enabled;
+    uint32_t csr = 0;
+    unsigned bits = 0;
+    if (usb_composite_mode) bits |= 1U;
+    if (usb.configured) bits |= 2U;
+    if (usb_cdc_console_ready()) bits |= 4U;
+    if (usb_cdc_console_rx_ready()) bits |= 8U;
+    if (current_debugger == NO_CUR_DB) bits |= 16U;
+    if (debug_boot_arg & DB_KDP_BP_DIS) bits |= 32U;
+    if (!(debug_boot_arg & (DB_HALT | DB_KDP_GETC_ENA))) bits |= 64U;
+    if (!kernel_debugging_restricted()) bits |= 128U;
+    if (!reattach_wait) bits |= 256U;
+    /* Raw state for the one-shot disabled diagnostic. */
+    (void)csr_get_active_config(&csr);
+    if (csr & 8U) bits |= 1U << 9;
+    if (debug_enabled) bits |= 1U << 10;
+    bits |= (current_debugger & 0xfU) << 11;
+    if (reattach_wait) bits |= 1U << 15;
+    if (pearl_usb_kdp_available()) bits |= 1U << 16;
+    DTEntry asmb;
+    const void *sip = NULL;
+    unsigned sip_bytes = 0;
+    if (SecureDTLookupEntry(NULL, "/chosen/asmb", &asmb) == kSuccess &&
+        SecureDTGetProperty(asmb, "lp-sip0", &sip, &sip_bytes) == kSuccess &&
+        sip_bytes == sizeof(uint64_t) && sip && *(const uint64_t *)sip == 8)
+        bits |= 1U << 17;
+    bits |= (csr & 0xfffU) << 20;
+    return bits;
+}
+
+static bool
+pearl_kdp_run_locked(void)
+{
+    /* The shell or EP0 worker owns USB before parking the other CPUs. KDP
+     * callbacks drive the same QMU synchronously without taking any locks. */
+    if (!pearl_usb_kdp_available() || !pearl_cdc_debugger_begin()) {
+        pearl_kdp_checkpoint("PEARL KDP: deferred, USB or watchdog busy\n");
+        return false;
+    }
+    pearl_kdp_polled = false;
+    pearl_kdp_rx_used = 0;
+    kdp_reset();
+    kdp_register_send_receive(pearl_kdp_send, pearl_kdp_receive);
+    clock_interval_to_deadline(30, NSEC_PER_SEC, &pearl_kdp_deadline);
+    __atomic_store_n(&pearl_kdp_thread, current_thread(), __ATOMIC_RELEASE);
+    __atomic_store_n(&pearl_kdp_session, 1, __ATOMIC_RELEASE);
+    pearl_kdp_checkpoint("PEARL KDP: entering debugger\n");
+    Debugger("Pearl USB KDP");
+    __atomic_store_n(&pearl_kdp_session, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&pearl_kdp_thread, THREAD_NULL, __ATOMIC_RELEASE);
+    kdp_unregister_send_receive(pearl_kdp_send, pearl_kdp_receive);
+    __atomic_store_n(&shell_rx_tail, shell_rx_head, __ATOMIC_RELEASE);
+    pearl_cdc_debugger_end();
+    pearl_kdp_checkpoint("PEARL KDP: returned to CDC\n");
+    return pearl_kdp_polled;
+}
+
+static int
+shell_kdp(void)
+{
+    if (!pearl_usb_kdp_available()) {
+        shell_puts("ERR KDP disabled\n");
+        return EPERM;
+    }
+    static const uint8_t ready[] = "KDP READY\n";
+    uint32_t generation = shell_console_generation();
+    int error = shell_write(ready, sizeof(ready) - 1, generation);
+    if (error)
+        return error;
+    lck_mtx_lock(&usb_control_lock);
+    if (usb.config_generation != generation || !pearl_usb_kdp_available()) {
+        lck_mtx_unlock(&usb_control_lock);
+        return ENOTCONN;
+    }
+
+    bool ran = pearl_kdp_run_locked();
+    lck_mtx_unlock(&usb_control_lock);
+    shell_puts(ran ? "KDP DONE\n" : "KDP BUSY\n");
+    return ran ? 0 : EBUSY;
+}
+#else
+bool pearl_usb_kdp_active(void) { return false; }
+bool pearl_usb_kdp_expired(void) { return false; }
+int pearl_usb_kdp_available(void) { return 0; }
+unsigned pearl_usb_kdp_debug_state(void) { return 0; }
+#endif
+
 static int
 shell_execute(char *line)
 {
@@ -3783,6 +4045,10 @@ shell_execute(char *line)
         shell_puts("PEARL shell: help echo cat put putbatch quiet loud trace mv mkdir rm chmod sync usbstat\n");
         return 0;
     }
+#if MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
+    if (!strcmp(line, "kdp"))
+        return shell_kdp();
+#endif
     if (!strcmp(line, "usbstat")) {
         char text[512];
         pearl_usb_phy_line(text, sizeof(text));
@@ -4145,6 +4411,10 @@ usb_log_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 		}
 		lck_mtx_lock(&usb_control_lock);
+#if MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
+		bool kdp_requested = pearl_cdc_control_take_debugger();
+		bool kdp_ran = kdp_requested && pearl_kdp_run_locked();
+#endif
 		uint32_t configured = usb.configured;
 		if (configured) {
 			usb_rx_poll();
@@ -4173,6 +4443,10 @@ usb_log_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 		}
 		lck_mtx_unlock(&usb_control_lock);
+#if MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
+		if (kdp_requested)
+			shell_puts(kdp_ran ? "KDP DONE\nPEARL> " : "KDP BUSY\nPEARL> ");
+#endif
 		/* Shell I/O may sleep in HFS for seconds.  Keep it off the
 		 * control lock so EP0 (CDC status/reboot) still runs while a
 		 * file write is in flight; the bulk endpoints have no other
