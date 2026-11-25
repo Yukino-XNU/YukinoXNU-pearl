@@ -149,6 +149,14 @@ XNU_BUNDLE ?=
 WIFI_FIRMWARE_BUNDLE ?=
 GPU_CSF_BUNDLE ?=
 ANDROID_IMAGE_BUNDLE ?=
+# Diagnostic-only: use the text menu/console instead of the graphical menu.
+LK_TEXT_MENU ?= 0
+ifeq ($(LK_TEXT_MENU),1)
+DIAGNOSTIC_FLAGS += -DLK_TEXT_MENU=1
+DIAGNOSTIC_SUFFIX := $(DIAGNOSTIC_SUFFIX)-text-menu
+else ifneq ($(LK_TEXT_MENU),0)
+$(error LK_TEXT_MENU must be 0 or 1)
+endif
 BUNDLE_SUFFIX := $(if $(strip $(XNU_BUNDLE)),-xnu-bundle)
 WIFI_SUFFIX := $(if $(strip $(WIFI_FIRMWARE_BUNDLE)),-wifi-bundle)
 GPU_SUFFIX := $(if $(strip $(GPU_CSF_BUNDLE)),-csf-bundle)

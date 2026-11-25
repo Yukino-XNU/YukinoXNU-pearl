@@ -20,6 +20,11 @@
 #include <lk/gic.h>
 #endif
 #include <lk/entropy.h>
+/* Diagnostic-only: render the boot menu through the text console so the
+ * complete LK transcript (including tree/handoff failures) stays visible. */
+#ifndef LK_TEXT_MENU
+#define LK_TEXT_MENU 0
+#endif
 /* Build identity string: changes per experiment so the boot screen proves
  * which image is actually running. */
 #ifndef YUKINO_EXPERIMENT
@@ -279,10 +284,12 @@ static _Noreturn void lk_halt(void)
 
 /* Local wrapper keeps the function pointer in the same translation unit and
  * avoids a GOT entry in the PIE bootloader. */
+#if !LK_TEXT_MENU
 static void render_miuix(const struct lk_memu *menu, void *context)
 {
     lk_memu_render_miuix(menu, context);
 }
+#endif
 
 /* First-frame hook: keep the boot transcript off the panel, then attach the
  * text sink for post-menu output (handoff failures and kernel-adjacent logs). */
@@ -290,19 +297,6 @@ static void attach_live_console(void *context)
 {
     if (lk_log_attach_live(lk_simplefb_puts, context))
         lk_debug_event("console.live_attach.status", 1);
-}
-
-static void load_settings(void *context)
-{
-    (void)context;
-    (void)lk_device_settings_load(&lk_boot_options);
-    lk_usb_mode = lk_boot_options.cdc ? 3 : 0;
-}
-
-static void prepare_graphical_menu(void *context)
-{
-    load_settings(context);
-    attach_live_console(context);
 }
 
 static void open_advanced(void *context)
@@ -323,16 +317,18 @@ static void close_advanced(void *context)
     menu->selected = 1;
 }
 
-static void cycle_usb_mode(void *context)
+static void toggle_debug_mode(void *context)
 {
     (void)context;
-    lk_usb_mode = lk_usb_mode == 1 ? 2 : (lk_usb_mode == 2 ? 3 : (lk_usb_mode == 3 ? 0 : 1));
+    lk_usb_mode = lk_usb_mode == LK_PEARL_USB_DEBUG ? LK_PEARL_USB_APPLE : LK_PEARL_USB_DEBUG;
 }
 
 static void boot_ios(void *context)
 {
-    if (lk_xnu_patch_options(&xnu_boot, lk_usb_mode))
-        lk_puts("YukinoXNU: XNU bootargs patch refused; using prepared args\n");
+    if (lk_xnu_patch_options(&xnu_boot, lk_usb_mode)) {
+        lk_puts("YukinoXNU: cannot apply Debug Mode boot arguments\n");
+        return;
+    }
     lk_xnu_enter(context);
 }
 
@@ -421,6 +417,12 @@ static void inspect_fdt(lk_u64 address)
              * retained log still goes to RAM/pstore/UART for diagnostics. */
             framebuffer_status = 0;
             lk_memu_splash_miuix(&framebuffer_console);
+#if LK_TEXT_MENU
+            /* Text diagnostic mode: show the complete LK transcript, including
+             * XNU device-tree preparation failures that happen before the
+             * menu is opened. */
+            attach_live_console(&framebuffer_console);
+#endif
             lk_debug_event("framebuffer.background.complete", !framebuffer_console.clear_from);
         }
     }
@@ -862,8 +864,8 @@ static _Noreturn void main_continue(void)
         .boot = boot_ios, .context = &xnu_boot};
     boot_entries[2] = (struct lk_memu_entry){.name = "Advanced",
         .action = open_advanced, .context = &boot_menu};
-    advanced_entries[0] = (struct lk_memu_entry){.name = "USB mode",
-        .action = cycle_usb_mode};
+    advanced_entries[0] = (struct lk_memu_entry){.name = "Debug Mode",
+        .action = toggle_debug_mode};
     advanced_entries[1] = (struct lk_memu_entry){.name = "Android",
         .kernel_present = lk_pearl_android_present(),
         .boot = lk_pearl_android_enter, .context = (void *)boot_tree.data};
@@ -888,13 +890,19 @@ static _Noreturn void main_continue(void)
          * idle callback is installed for this menu.  The prepare hook attaches
          * future log output only after key init, so the first visible frame is
          * the selector, not the boot log. */
-        boot_menu.prepare = prepare_graphical_menu;
+        boot_menu.prepare = attach_live_console;
         boot_menu.prepare_context = &framebuffer_console;
+#if LK_TEXT_MENU
+        boot_menu.render = 0;
+        boot_menu.render_context = 0;
+        boot_menu.idle = menu_idle;
+        boot_menu.idle_context = &framebuffer_console;
+#else
         boot_menu.render = render_miuix;
         boot_menu.render_context = &framebuffer_console;
         boot_menu.idle = 0;
+#endif
     } else {
-        boot_menu.prepare = load_settings;
         boot_menu.idle = menu_idle;
         boot_menu.idle_context = &framebuffer_console;
     }

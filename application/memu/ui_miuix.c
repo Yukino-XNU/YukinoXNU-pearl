@@ -168,8 +168,8 @@ static int same_name(const char *a, const char *b)
 
 static const char *row_value(const char *name)
 {
-    if (same_name(name, "USB mode"))
-        return lk_usb_mode == 1 ? "CDC" : (lk_usb_mode == 2 ? "Apple" : (lk_usb_mode == 3 ? "CDC+Apple" : "Off"));
+    if (same_name(name, "Debug Mode"))
+        return lk_usb_mode == LK_PEARL_USB_DEBUG ? "On" : "Off";
     return 0;
 }
 

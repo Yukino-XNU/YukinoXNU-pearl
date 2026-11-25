@@ -6,7 +6,7 @@
 #include <lk/pearl_power.h>
 
 struct lk_boot_options lk_boot_options = {.cdc = 1};
-int lk_usb_mode = 1;
+int lk_usb_mode = LK_PEARL_USB_DEBUG;
 
 _Noreturn void lk_pearl_power_off(void *context)
 {
