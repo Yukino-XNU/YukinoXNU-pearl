@@ -28,3 +28,11 @@ struct pearl_wifi_rom_result {
  * -1=shutdown uncertain: retain WFSYS/CONN, do not force off or retry. */
 int pearl_wifi_rom_probe(const struct pearl_wifi_rom_io *,lk_u64,
                          struct pearl_wifi_rom_result *);
+
+struct pearl_wifi_fw_dump {
+    lk_u32 state, print_bytes;
+    char cause[128];
+    char print_tail[192];
+};
+/* Read the live owner's WFSYS dump header and first tagged exception line. */
+int pearl_wifi_fw_dump_read(struct pearl_wifi_fw_dump *);

@@ -9,6 +9,7 @@
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <lk/pearl_wifi_checkpoint.h>
+#include <lk/xnu_pmif.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void ml_io_unmap(vm_offset_t, vm_size_t);
@@ -191,6 +192,300 @@ static int wifi_identify(struct wifi_power *p)
     pearl_wifi_log("YukinoXNU: WiFi W2 CONN IP=%08x expected=02050100 %s at=18011000; no firmware/RF\n",
         ip,ip==0x02050100U?"PASS":"FAIL");
     return ip==0x02050100U;
+}
+
+/* MT6368 VCN33_2 supplies the MT6637 RF PA.  The WFSYS digital path can
+ * reach ROM idle without it, but the first scan then spins in the firmware
+ * radio path.  Keep this optional and log every readback so it can be
+ * compared with the digital-only image. */
+#define WF_ADIE_WT_SLP_PHYS   0x18003000ULL
+#define WF_ADIE_RF_SPI_PHYS   0x18042000ULL
+#define WF_ADIE_SYSRAM_PHYS   0x18050000ULL
+#define WF_ADIE_SEMA_PHYS     0x18070000ULL
+#define WF_ADIE_SEMA_RFSPI    12U
+#define WF_ADIE_RADIO_OFS     0x3834U
+#define WF_ADIE_SEMA_STA(idx) (0x2000U+((idx)*4U))
+#define WF_ADIE_SEMA_REL(idx) (0x2200U+((idx)*4U))
+#define MT6368_LDO_VCN33_2_VOSEL 0x1DB5U
+#define MT6368_LDO_VCN33_2_CON0  0x1CCEU
+#define MT6368_LDO_VCN33_2_MON   0x1CD2U
+/* MT6363 (SPMI slave 4) RF supplies used by the MT6637 A-die.  xaga's
+ * connsys_adie_probe_mt6637 enables both before any WiFi RF transaction;
+ * without them the firmware boots but scan channel programming stalls. */
+#define MT6363_LDO_VRFIO18_VOSEL 0x1F2CU
+#define MT6363_LDO_VRFIO18_CON0  0x1BCDU
+#define MT6363_LDO_VCN13_VOSEL   0x1B3FU
+#define MT6363_LDO_VCN13_VOCAL   0x1F88U
+#define MT6363_LDO_VCN13_CON0    0x1D07U
+static unsigned wifi_adie_enabled;
+
+static int wifi_rfspi_wait(vm_offset_t rfspi)
+{
+    for (unsigned i=0;i<100;++i) {
+        uint32_t value=wifi_read(rfspi,0);
+        if (value==UINT32_MAX) return 0;
+        if (!(value&(1U<<5))) return 1;
+        delay(50);
+    }
+    return 0;
+}
+
+static int wifi_rfspi_write(vm_offset_t rfspi,uint32_t address,uint32_t value)
+{
+    if (!wifi_rfspi_wait(rfspi)) return 0;
+    wifi_write(rfspi,0x50,0x0000A000U|(address&0x0FFFU));
+    wifi_write(rfspi,0x54,value);
+    delay(1);
+    return wifi_rfspi_wait(rfspi);
+}
+
+/* xaga's shared A-die full init, minus the BT-only VCN33_1/XO_BUF tail.
+ * The MT6637 needs PART1/PART2, WT_SLP sleep-mode-1, the AFE SW patch and the
+ * 26 MHz subsys PLL before the firmware can tune a scan channel.  Pearl had
+ * only the WiFi XO_BUF and RF LDOs, which is enough for PHY calibration but
+ * leaves the radio path idle at CMD_SCAN_REQ_V2. */
+#define WF_ADIE_THERM_PHYS 0x18040000ULL
+#define WF_ADIE_AFE_PHYS   0x18041000ULL
+
+static int wifi_rfspi_read(vm_offset_t rfspi,uint32_t address,uint32_t *value)
+{
+    if (!wifi_rfspi_wait(rfspi)) return 0;
+    wifi_write(rfspi,0x50,0x0000B000U|(address&0x0FFFU));
+    wifi_write(rfspi,0x54,0);
+    delay(1);
+    if (!wifi_rfspi_wait(rfspi)) return 0;
+    *value=wifi_read(rfspi,0x58);
+    return 1;
+}
+
+static void wifi_rfspi_write_range(vm_offset_t rfspi,uint32_t address,
+                                   uint32_t source,uint32_t reg_ofs,
+                                   uint32_t value_ofs,uint32_t width)
+{
+    uint32_t current;
+    if (!width||width>=32||!wifi_rfspi_read(rfspi,address,&current)) return;
+    uint32_t mask=((1U<<width)-1U)<<reg_ofs;
+    uint32_t field=((source>>value_ofs)&((1U<<width)-1U))<<reg_ofs;
+    (void)wifi_rfspi_write(rfspi,address,(current&~mask)|field);
+}
+
+static void wifi_rmw(vm_offset_t base,unsigned off,uint32_t mask,uint32_t value)
+{
+    uint32_t current=wifi_read(base,off);
+    wifi_write(base,off,(current&~mask)|(value&mask));
+}
+
+static int wifi_sema_take(vm_offset_t sem)
+{
+    for (unsigned i=0;i<1000;++i) {
+        uint32_t value=wifi_read(sem,WF_ADIE_SEMA_STA(WF_ADIE_SEMA_RFSPI));
+        if (value==UINT32_MAX) return 0;
+        if (value&1U) return 1;
+        delay(10);
+    }
+    return 0;
+}
+
+static void wifi_sema_give(vm_offset_t sem)
+{
+    wifi_write(sem,WF_ADIE_SEMA_REL(WF_ADIE_SEMA_RFSPI),1U);
+    delay(2);
+}
+
+static int wifi_adie_full_init(vm_offset_t wt,vm_offset_t rf,vm_offset_t sr,
+                               vm_offset_t sem,vm_offset_t therm,vm_offset_t afe)
+{
+    int ok=1;
+    uint32_t adie_id=0;
+    if (!wifi_sema_take(sem)) {
+        pearl_wifi_log("YukinoXNU: WiFi ADIE full RFSPI sema timeout\n");
+        return 0;
+    }
+    /* PART1 */
+    ok&=wifi_rfspi_write(rf,0x064,0x00007700U);
+    ok&=wifi_rfspi_write(rf,0x0BC,0x00000021U);
+    wifi_rmw(rf,0x00C,0x000080FFU,0);
+    wifi_write(therm,0x018,0x50305A00U);
+    (void)wifi_rfspi_read(rf,0x02C,&adie_id);
+    /* A-die efuse -> SYSRAM; failure keeps the firmware defaults. */
+    uint32_t ctrl=0,efuse[4]={0,0,0,0};
+    int efuse_valid=0;
+    if (wifi_rfspi_read(rf,0x108,&ctrl)) {
+        (void)wifi_rfspi_write(rf,0x108,ctrl&~(1U<<30));
+        if (wifi_rfspi_read(rf,0x108,&ctrl)) {
+            (void)wifi_rfspi_write(rf,0x108,(ctrl&~0x43FF00C0U)|0x40000000U);
+            for (int r=0;r<70;++r) {
+                if (!wifi_rfspi_read(rf,0x108,&ctrl)||!(ctrl&(1U<<30))) break;
+                delay(30);
+            }
+            if (wifi_rfspi_read(rf,0x108,&ctrl)&&((ctrl>>29)&1U)) efuse_valid=1;
+        }
+    }
+    if (efuse_valid) {
+        for (unsigned i=0;i<4;++i) (void)wifi_rfspi_read(rf,0x130+i*4,&efuse[i]);
+        wifi_write(sr,0x3804,efuse[0]);wifi_write(sr,0x3808,efuse[1]);
+        wifi_write(sr,0x380C,efuse[2]);wifi_write(sr,0x3810,efuse[3]);
+        if (efuse[1]&(1U<<7)) {
+            wifi_rfspi_write_range(rf,0x034,efuse[1],12,3,4);
+            wifi_rfspi_write_range(rf,0x038,efuse[1],23,0,3);
+        }
+        if (efuse[1]&(1U<<15))
+            wifi_rfspi_write_range(rf,0x038,efuse[1],26,13,2);
+    }
+    /* PART2 */
+    static const struct {uint32_t address,value;} part2[]={
+        {0x380,0x000E8002U},{0x390,0x000E8002U},{0x384,0x00002008U},
+        {0x394,0x00002008U},{0x358,0x000F000BU},{0xDF8,0x000C000CU},
+        {0x304,0x00020003U},{0x308,0x0001000BU},{0x430,0x00010004U},
+        {0x438,0x00020003U},{0xFFC,0x00150008U},{0xB04,0x88000000U},
+        {0xB08,0x00000000U},{0xB18,0x00000000U},{0x070,0x00000005U},
+        {0x160,0x00000035U},{0x00C,0xA6AAAA44U},{0x754,0x000E440AU},
+        {0x758,0x000E401AU},
+    };
+    for (unsigned i=0;i<sizeof(part2)/sizeof(part2[0]);++i)
+        ok&=wifi_rfspi_write(rf,part2[i].address,part2[i].value);
+    if ((adie_id&0xFFFFU)==0x8A01U) {
+        ok&=wifi_rfspi_write(rf,0x344,0x0000E008U);
+        ok&=wifi_rfspi_write(rf,0x374,0x0000E008U);
+    }
+    wifi_sema_give(sem);
+    /* WT_SLP sleep_mode_1 */
+    wifi_rmw(wt,0x004,0x1FU,0x06U);
+    wifi_write(wt,0x010,0x0000A03CU);wifi_write(wt,0x014,0x0000A03CU);
+    wifi_write(wt,0x018,0x0000AB00U);wifi_write(wt,0x01C,0x0000AB00U);
+    wifi_write(wt,0x020,0x0000AB00U);wifi_write(wt,0x024,0x0000A0C8U);
+    wifi_write(wt,0x030,0);wifi_write(wt,0x034,0);
+    wifi_write(wt,0x038,0xC0000000U);wifi_write(wt,0x03C,0xF8000000U);
+    wifi_write(wt,0x040,0xFC000000U);wifi_write(wt,0x044,0);
+    wifi_write(wt,0x050,0x57400000U);wifi_write(wt,0x054,0x57400000U);
+    wifi_write(wt,0x058,0);wifi_write(wt,0x05C,0);
+    wifi_write(wt,0x060,0xC4000000U);wifi_write(wt,0x064,1U);
+    /* AFE SW patch */
+    wifi_write(afe,0x040,0x21D9F417U);wifi_write(afe,0x044,0x0A9100A9U);
+    wifi_write(afe,0x100,0x01D9F417U);wifi_write(afe,0x024,0x58200665U);
+    wifi_write(afe,0x028,0x5504004CU);wifi_write(afe,0x02C,0x8A1E0465U);
+    wifi_write(afe,0x030,0x5504004DU);wifi_write(afe,0x034,0xE0380409U);
+    /* AFE WBG RC/TX calibration */
+    if (wifi_sema_take(sem)) {
+        ok&=wifi_rfspi_write(rf,0x070,0x80000000U);
+        wifi_sema_give(sem);
+    }
+    wifi_write(afe,0x000,wifi_read(afe,0x000)|1U);delay(60);
+    wifi_write(afe,0x000,wifi_read(afe,0x000)&~1U);
+    wifi_rmw(afe,0x058,0x03C00000U,0);wifi_rmw(afe,0x078,0x03C00000U,0);
+    wifi_rmw(afe,0x094,0x03C00000U,0);
+    wifi_write(afe,0x008,wifi_read(afe,0x008)|(1U<<21));delay(30);
+    wifi_write(afe,0x008,wifi_read(afe,0x008)|(1U<<20));delay(60);
+    wifi_write(afe,0x000,wifi_read(afe,0x000)|(1U<<21)|(1U<<20)|(1U<<19));delay(800);
+    wifi_write(afe,0x000,wifi_read(afe,0x000)&~((1U<<21)|(1U<<20)|(1U<<19)));
+    wifi_write(afe,0x008,wifi_read(afe,0x008)&~((1U<<21)|(1U<<20)));
+    wifi_rmw(afe,0x058,0x03C00000U,0x01000000U);
+    wifi_rmw(afe,0x078,0x03C00000U,0x01000000U);
+    wifi_rmw(afe,0x094,0x03C00000U,0x01000000U);
+    if (wifi_sema_take(sem)) {
+        ok&=wifi_rfspi_write(rf,0x070,0x00000005U);
+        wifi_sema_give(sem);
+    }
+    /* subsys PLL 26M */
+    wifi_rmw(afe,0x0F4,0x7FFF7FFFU,0x03140521U);
+    wifi_rmw(afe,0x004,0x000300CFU,0x00030047U);
+    wifi_rmw(afe,0x00C,0x00078000U,0x00068000U);
+    pearl_wifi_log("YukinoXNU: WiFi ADIE full init id=%08x efuse=%d spi=%d\n",
+        adie_id,efuse_valid,ok);
+    return ok;
+}
+
+static int wifi_adie_prep(struct wifi_power *p)
+{
+    if (!wifi_conn_ready(p)) return 0;
+    vm_offset_t wt=ml_io_map(WF_ADIE_WT_SLP_PHYS,4096);
+    vm_offset_t rf=ml_io_map(WF_ADIE_RF_SPI_PHYS,4096);
+    vm_offset_t sr=ml_io_map(WF_ADIE_SYSRAM_PHYS,4096);
+    vm_offset_t sem=ml_io_map(WF_ADIE_SEMA_PHYS,4096);
+    vm_offset_t therm=ml_io_map(WF_ADIE_THERM_PHYS,4096);
+    vm_offset_t afe=ml_io_map(WF_ADIE_AFE_PHYS,4096);
+    if (!wt||!rf||!sr||!sem||!therm||!afe) {
+        pearl_wifi_log("YukinoXNU: WiFi ADIE map failed; no RF writes\n");
+        return 0;
+    }
+    uint32_t radio=wifi_read(sr,WF_ADIE_RADIO_OFS);
+    if (radio==UINT32_MAX) return 0;
+    wifi_write(sr,WF_ADIE_RADIO_OFS,radio|(1U<<3));
+    uint32_t ck=wifi_read(wt,0x120);
+    if (ck==UINT32_MAX) return 0;
+    wifi_write(wt,0x120,ck|1U);
+    for (unsigned i=0;i<100;++i) {
+        ck=wifi_read(wt,0x120);
+        if (ck==UINT32_MAX) return 0;
+        if (!(ck&2U)) break;
+        delay(5);
+    }
+    if (ck&2U) {
+        pearl_wifi_log("YukinoXNU: WiFi ADIE top_ck timeout ck=%08x\n",ck);
+        return 0;
+    }
+    int acquired=0;
+    for (unsigned i=0;i<1000;++i) {
+        uint32_t value=wifi_read(sem,WF_ADIE_SEMA_STA(WF_ADIE_SEMA_RFSPI));
+        if (value==UINT32_MAX) return 0;
+        if (value&1U) { acquired=1; break; }
+        delay(10);
+    }
+    if (!acquired) {
+        pearl_wifi_log("YukinoXNU: WiFi ADIE RFSPI semaphore timeout\n");
+        (void)wifi_rfspi_wait(rf);
+        wifi_write(wt,0x120,wifi_read(wt,0x120)&~1U);
+        return 0;
+    }
+    int spi=wifi_rfspi_write(rf,0xB04,0xFE000000U) &&
+        wifi_rfspi_write(rf,0xB08,0xE0000000U);
+    wifi_write(sem,WF_ADIE_SEMA_REL(WF_ADIE_SEMA_RFSPI),1U);
+    unsigned char rf_vsel=0,rf_con0=0,cn_vsel=0,cn_vocal=0,cn_con0=0;
+    (void)yukino_pmif_read(4,MT6363_LDO_VRFIO18_VOSEL,&rf_vsel);
+    (void)yukino_pmif_read(4,MT6363_LDO_VRFIO18_CON0,&rf_con0);
+    (void)yukino_pmif_read(4,MT6363_LDO_VCN13_VOSEL,&cn_vsel);
+    (void)yukino_pmif_read(4,MT6363_LDO_VCN13_VOCAL,&cn_vocal);
+    (void)yukino_pmif_read(4,MT6363_LDO_VCN13_CON0,&cn_con0);
+    pearl_wifi_log("YukinoXNU: WiFi ADIE mt6363 before vrfio18 vsel=%02x con0=%02x vcn13 vsel=%02x vocal=%02x con0=%02x\n",
+        rf_vsel,rf_con0,cn_vsel,cn_vocal,cn_con0);
+    int rf_ldo=!yukino_pmif_update(4,MT6363_LDO_VRFIO18_VOSEL,0x0F,0x0B) &&
+        !yukino_pmif_update(4,MT6363_LDO_VRFIO18_CON0,0x03,0x01);
+    int cn_ldo=!yukino_pmif_update(4,MT6363_LDO_VCN13_VOSEL,0x0F,0x04) &&
+        !yukino_pmif_update(4,MT6363_LDO_VCN13_VOCAL,0x0F,0x05) &&
+        !yukino_pmif_update(4,MT6363_LDO_VCN13_CON0,0x03,0x01);
+    delay(500);
+    (void)yukino_pmif_read(4,MT6363_LDO_VRFIO18_VOSEL,&rf_vsel);
+    (void)yukino_pmif_read(4,MT6363_LDO_VRFIO18_CON0,&rf_con0);
+    (void)yukino_pmif_read(4,MT6363_LDO_VCN13_VOSEL,&cn_vsel);
+    (void)yukino_pmif_read(4,MT6363_LDO_VCN13_VOCAL,&cn_vocal);
+    (void)yukino_pmif_read(4,MT6363_LDO_VCN13_CON0,&cn_con0);
+    pearl_wifi_log("YukinoXNU: WiFi ADIE mt6363 after vrfio18 vsel=%02x con0=%02x vcn13 vsel=%02x vocal=%02x con0=%02x ldo=%d/%d\n",
+        rf_vsel,rf_con0,cn_vsel,cn_vocal,cn_con0,rf_ldo,cn_ldo);
+    int full=wifi_adie_full_init(wt,rf,sr,sem,therm,afe);
+    /* Re-apply the WiFi XO_BUF after the shared A-die init overwrote it. */
+    if (wifi_sema_take(sem)) {
+        spi&=wifi_rfspi_write(rf,0xB04,0xFE000000U)&&
+             wifi_rfspi_write(rf,0xB08,0xE0000000U);
+        wifi_sema_give(sem);
+    }
+    delay(2);
+    wifi_write(wt,0x120,wifi_read(wt,0x120)&~1U);
+    unsigned char vsel=0,con0=0,mon=0;
+    (void)yukino_pmif_open(0x1c804000,0x1000);
+    (void)yukino_pmif_read(5,MT6368_LDO_VCN33_2_VOSEL,&vsel);
+    (void)yukino_pmif_read(5,MT6368_LDO_VCN33_2_CON0,&con0);
+    (void)yukino_pmif_read(5,MT6368_LDO_VCN33_2_MON,&mon);
+    pearl_wifi_log("YukinoXNU: WiFi ADIE radio=%08x spi=%d vcn33_2 before vsel=%02x con0=%02x mon=%02x\n",
+        radio,spi,vsel,con0,mon);
+    int pmic=!yukino_pmif_update(5,MT6368_LDO_VCN33_2_VOSEL,0x0F,0x0D) &&
+        !yukino_pmif_update(5,MT6368_LDO_VCN33_2_CON0,0x03,0x01);
+    delay(500);
+    (void)yukino_pmif_read(5,MT6368_LDO_VCN33_2_VOSEL,&vsel);
+    (void)yukino_pmif_read(5,MT6368_LDO_VCN33_2_CON0,&con0);
+    (void)yukino_pmif_read(5,MT6368_LDO_VCN33_2_MON,&mon);
+    pearl_wifi_log("YukinoXNU: WiFi ADIE vcn33_2 after vsel=%02x con0=%02x mon=%02x pmic=%d\n",
+        vsel,con0,mon,pmic);
+    return spi&&pmic&&mon&&rf_ldo&&cn_ldo&&full;
 }
 
 /* SOC7 WFSYS digital power test with its CPU held in reset throughout.
@@ -466,6 +761,11 @@ static int wifi_power_run(int enabled,int live)
         pearl_wifi_log("YukinoXNU: WiFi W2 identify=%u; continuing protected shutdown\n",identified);
         pass=identified;
     }
+    if (enabled>=4 && pass && live && wifi_adie_enabled) {
+        if(!wifi_checkpoint("before-adie"))goto cleanup;
+        int adie=wifi_adie_prep(&p);
+        pearl_wifi_log("YukinoXNU: WiFi ADIE prep=%d\n",adie);
+    }
     if (enabled>=4 && pass) {
         if(!wifi_checkpoint("before-wfsys"))goto cleanup;
         pass=wifi_wfsys_probe(&p,enabled,live);
@@ -502,6 +802,8 @@ int pearl_wifi_power_ready(void)
 int pearl_wifi_power_begin_live(void)
 {
     if(live_active)return 0;
+    int adie=0;
+    wifi_adie_enabled=PE_parse_boot_argn("wfadie",&adie,sizeof(adie)) && adie;
     return wifi_power_run(12,1)>0?0:-1;
 }
 int pearl_wifi_power_end_live(void)

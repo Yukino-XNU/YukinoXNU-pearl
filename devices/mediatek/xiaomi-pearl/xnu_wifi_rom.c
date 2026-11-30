@@ -6,6 +6,7 @@
 #include <lk/pearl_wifi_stage.h>
 #include <lk/pearl_wifi_checkpoint.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t,vm_size_t,unsigned int);
 extern void ml_io_unmap(vm_offset_t,vm_size_t);
@@ -21,15 +22,24 @@ int pearl_wifi_start_rom_scan(void *,int (*)(void *));
 int pearl_wifi_start_rom_live(void *,int (*)(void *));
 #define PAGE_BYTES 16384U
 #define WFDMA_MAP_BYTES ((PEARL_WFDMA_LAYOUT_SIZE+PAGE_BYTES-1U)&~(PAGE_BYTES-1U))
-#define LIVE_DMA_MAP_BYTES ((0xa5000U+PAGE_BYTES-1U)&~(PAGE_BYTES-1U))
+#define LIVE_DMA_MAP_BYTES ((PEARL_WFDMA_LIVE_LAYOUT_SIZE+PAGE_BYTES-1U)&~(PAGE_BYTES-1U))
+/* MT6895 conninfra coredump config and connsys_coredump_emi.h. */
+#define WFSYS_DUMP_EMI_OFFSET 0x495400U
+#define WFSYS_DUMP_STATE 0x04U
+#define WFSYS_DUMP_PRINT_COUNT 0x0cU
+#define WFSYS_DUMP_PRINT_OFFSET 0x100U
+#define WFSYS_DUMP_PRINT_LIMIT 0x7f00U
+#define WFSYS_DUMP_PRINT_SAMPLE 384U
+_Static_assert((WFSYS_DUMP_EMI_OFFSET%PAGE_BYTES)+WFSYS_DUMP_PRINT_OFFSET+
+    WFSYS_DUMP_PRINT_SAMPLE<=PAGE_BYTES,"WFSYS dump sample crosses mapping");
 struct rom_context {
     void *owner;
     int (*gate)(void *);
-    struct {lk_u32 pa;vm_offset_t va;} page[12];
+    struct {lk_u32 pa;vm_offset_t va;} page[13];
     unsigned pages;
     int acquire_owner;
     vm_offset_t dma_va;
-    lk_u64 dma_base;
+    lk_u64 dma_base,emi_base;
     lk_u32 dma_size;
     unsigned trace_budget;
 };
@@ -40,6 +50,10 @@ static int ready(void *arg)
     int result=c->gate(c->owner);
     pearl_wifi_progress_mark(PEARL_WIFI_READY_END,(unsigned)result);
     return result;
+}
+static int mcu_monitor_address(lk_u32 address)
+{
+    return address==PEARL_WIFI_MCU_GPR_LOG||address==PEARL_WIFI_MCU_PC_LOG;
 }
 static volatile lk_u32 *reg(struct rom_context *c,lk_u32 address)
 {
@@ -52,11 +66,11 @@ static volatile lk_u32 *reg(struct rom_context *c,lk_u32 address)
     if(page!=0x18000000U&&page!=0x18010000U&&page!=0x18048000U&&
        page!=0x18050000U&&page!=0x18054000U&&page!=0x18060000U&&
        page!=0x18024000U&&page!=0x18400000U&&page!=0x184c0000U&&
-       page!=0x184f0000U&&!dyn_window)return NULL;
+       page!=0x184f0000U&&!dyn_window&&!mcu_monitor_address(address))return NULL;
     unsigned i;
     for(i=0;i<c->pages;++i)if(c->page[i].pa==page)break;
     if(i==c->pages){
-        if(i>=12)return NULL;
+        if(i>=sizeof(c->page)/sizeof(c->page[0]))return NULL;
         vm_offset_t va=ml_io_map_unmappable(page,PAGE_BYTES,VM_WIMG_IO);
         if(!va)return NULL;
         c->page[i].pa=page;c->page[i].va=va;++c->pages;
@@ -91,6 +105,7 @@ static int read_reg(void *arg,lk_u32 a,lk_u32 *v)
 }
 static int write_reg(void *arg,lk_u32 a,lk_u32 v)
 {
+    if(mcu_monitor_address(a))return -1;
     struct rom_context *c=arg;int trace=trace_io(c,"write",a);
     volatile lk_u32 *p=reg(c,a);if(!p)return -1;
     if(trace)pearl_wifi_log("YukinoXNU: WiFi IO gate passed addr=%08x\n",a);
@@ -305,12 +320,61 @@ ownership:
  * wiring stay live.  The context and mappings are static because every
  * runtime register/DMA accessor retains this pointer. */
 static struct rom_context live;
+int pearl_wifi_fw_dump_read(struct pearl_wifi_fw_dump *out)
+{
+    struct rom_context *c=&live;
+    if(!out||!c->dma_va||!c->emi_base||!c->gate(c->owner))return -1;
+    /* emi_base comes from the validated, reserved current-boot WFSYS slab. */
+    lk_u64 page=c->emi_base+(WFSYS_DUMP_EMI_OFFSET&~(PAGE_BYTES-1U));
+    vm_offset_t mapping=ml_io_map_unmappable((vm_offset_t)page,PAGE_BYTES,VM_WIMG_IO);
+    if(!mapping)return -1;
+    if(!c->gate(c->owner)){ml_io_unmap(mapping,PAGE_BYTES);return -1;}
+    volatile const unsigned char *dump=(volatile const unsigned char *)
+        (mapping+(WFSYS_DUMP_EMI_OFFSET%PAGE_BYTES));
+    struct pearl_wifi_fw_dump sample={0};
+    sample.state=*(volatile const lk_u32 *)(dump+WFSYS_DUMP_STATE);
+    sample.print_bytes=*(volatile const lk_u32 *)(dump+WFSYS_DUMP_PRINT_COUNT);
+    if(sample.print_bytes<=WFSYS_DUMP_PRINT_LIMIT){
+        char print[WFSYS_DUMP_PRINT_SAMPLE];
+        unsigned total=sample.print_bytes;
+        unsigned start=total>WFSYS_DUMP_PRINT_SAMPLE?total-WFSYS_DUMP_PRINT_SAMPLE:0;
+        unsigned bytes=total-start;
+        barrier();
+        for(unsigned i=0;i<bytes;++i)print[i]=(char)dump[WFSYS_DUMP_PRINT_OFFSET+start+i];
+        /* Keep a printable tail even when no coredump was latched; this is
+         * the firmware's own log, not interpreted as host control data. */
+        unsigned out=0;
+        for(unsigned i=0;i<bytes&&out+1<sizeof(sample.print_tail);++i){
+            unsigned char ch=(unsigned char)print[i];
+            if(ch=='\n'||ch=='\r'||ch=='\t')ch=' ';
+            if(ch<32||ch>126)ch='.';
+            sample.print_tail[out++]=(char)ch;
+        }
+        sample.print_tail[out]=0;
+        for(unsigned i=0;i<bytes;++i){
+            if(print[i]!='<')continue;
+            if((bytes-i<8||memcmp(print+i,"<ASSERT>",8))&&
+               (bytes-i<11||memcmp(print+i,"<EXCEPTION>",11)))continue;
+            unsigned n=0;
+            for(;i<bytes&&n+1<sizeof(sample.cause);++i,++n){
+                unsigned char ch=(unsigned char)print[i];
+                if(ch<32||ch>126)break;
+                sample.cause[n]=(char)ch;
+            }
+            sample.cause[n]=0;
+            break;
+        }
+    }
+    ml_io_unmap(mapping,PAGE_BYTES);
+    *out=sample;
+    return 0;
+}
 static int n9_live(void *arg)
 {
     struct rom_context *c=arg;char line[256];
     if(!c->gate(c->owner))return -1;
     lk_u64 dma_base;lk_u32 dma_size;
-    if(pearl_wifi_staged_dma(c->owner,&dma_base,&dma_size)||dma_size<0xa5000U){
+    if(pearl_wifi_staged_dma(c->owner,&dma_base,&dma_size)||dma_size<LIVE_DMA_MAP_BYTES){
         pearl_wifi_log("YukinoXNU: WiFi live no validated DMA reservation; no WFDMA access\n");return -1;
     }
     lk_u32 control;int requested=0;
@@ -347,19 +411,26 @@ static int n9_live(void *arg)
             regions[count++]=(struct pearl_wfdma_dyn_region){bytes+r->offset,r->address,r->size};
         }
         int result=0;
+        unsigned dmashdl=0;
+        (void)PE_parse_boot_argn("wf-shdl",&dmashdl,sizeof(dmashdl));
         struct pearl_wfdma_report report={0};
         if(count)result=pearl_wfdma_live_start(&(struct pearl_wfdma_io){c,ready,read_reg,write_reg,
-            dma_read,dma_write,set_remap,wait_us,checkpoint},dma_base,dma_size,regions,count,&report);
+            dma_read,dma_write,set_remap,wait_us,checkpoint},dma_base,c->dma_size,regions,count,
+            dmashdl==1,&report);
         ml_io_unmap(image,source_size);
+        snprintf(line,sizeof(line),"YukinoXNU: WiFi live PHY stage=%u event=%02x status=%02x result=%d\n",
+            report.phy_stage,report.phy_event,report.phy_status,result);
+        pearl_wifi_log("%s",line);(void)pearl_usb_log_checkpoint_line(line);
         if(result==1){
-            snprintf(line,sizeof(line),"YukinoXNU: WiFi live N9 ready glo=%08x TX15=%08x/%u RX0/%u RX2=%08x/%u polls=%u ready=%08x\n",
-                report.global_config,report.tx_base,report.tx_count,(unsigned)0,report.rx_base,report.rx_count,
+            snprintf(line,sizeof(line),"YukinoXNU: WiFi live N9 ready glo=%08x TX15=%08x/%u RX2=%08x/%u polls=%u ready=%08x\n",
+                report.global_config,report.tx_base,report.tx_count,report.rx_base,report.rx_count,
                 report.polls,report.ready_value);
             pearl_wifi_log("%s",line);(void)pearl_usb_log_checkpoint_line(line);
             return 0;
         }
         snprintf(line,sizeof(line),"YukinoXNU: WiFi live N9 start failed result=%d failed=%08x\n",result,report.failed_register);
         pearl_wifi_log("%s",line);(void)pearl_usb_log_checkpoint_line(line);
+        if(result<0)return -2;
     }
 dma_fail:
     c->dma_va=0;ml_io_unmap(dma,LIVE_DMA_MAP_BYTES);
@@ -414,7 +485,7 @@ int pearl_wifi_start_rom_live(void *owner,int (*gate)(void *))
 {
     lk_u64 emi=pearl_wifi_staged_emi_base(owner);
     if(!emi||!gate||!gate(owner))return 0;
-    live=(struct rom_context){.owner=owner,.gate=gate,.acquire_owner=1};
+    live=(struct rom_context){.owner=owner,.gate=gate,.acquire_owner=1,.emi_base=emi};
     struct pearl_wifi_rom_io io={&live,ready,read_reg,write_reg,wait_us,checkpoint,n9_live,1};
     struct pearl_wifi_rom_result r;
     int result=pearl_wifi_rom_probe(&io,emi,&r);

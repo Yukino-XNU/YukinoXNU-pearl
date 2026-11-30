@@ -7,7 +7,8 @@
  *   - downloadImgByDynMemMap: AP2WF remap 0x18400120 + 0x18500000 window;
  *   - wlanRamCodeDynMemMapSendComplete: INIT_CMD_ID_DYN_MEM_MAP_FW_FINISH
  *     (0x41) over the CMD ring, INIT_WIFI_CMD 0xA0, then WLAN ready bit.
- * No FWDL ring, interrupt, RF, PMIC, key or calibration access. */
+ * PHY calibration is issued to firmware over CMD15. This code does not
+ * access RF or PMIC registers directly. */
 #include <lk/pearl_wifi_wfdma.h>
 #include <lk/pearl_wifi_live.h>
 #include <lk/pearl_nv.h>
@@ -21,6 +22,7 @@
 #define TX_RING(n) (0x18024300U + (n) * 0x10U)
 #define RX_RING(n) (0x18024500U + (n) * 0x10U)
 #define TX_EXT(n) (0x18024600U + (n) * 4U)
+#define RX_EXT(n) (0x18024680U + (n) * 4U)
 #define TX_CMD_RING 15U
 #define RX_EVT_RING 2U
 #define TX_EXT_CMD TX_EXT(15)
@@ -53,6 +55,18 @@
  * shift 0. This is not the legacy WCIR bit21 used by older chips. */
 #define WFDMA_READY_REG 0x180600f0U
 #define WFDMA_READY_BITS 0x3U
+/* SOC7_0 WF_HIF_DMASHDL_TOP at chip 0x7c026000, inside the existing
+ * 16 KiB WFDMA/CONN_INFRA AXI mapping. */
+#define DMASHDL_BASE 0x18026000U
+#define DMASHDL_OPTIONAL_CONTROL (DMASHDL_BASE+0x08U)
+#define DMASHDL_PAGE_SETTING (DMASHDL_BASE+0x0cU)
+#define DMASHDL_REFILL_CONTROL (DMASHDL_BASE+0x10U)
+#define DMASHDL_PACKET_MAX_SIZE (DMASHDL_BASE+0x1cU)
+#define DMASHDL_GROUP_CONTROL(n) (DMASHDL_BASE+0x20U+4U*(n))
+#define DMASHDL_QUEUE_MAPPING(n) (DMASHDL_BASE+0x60U+4U*(n))
+#define DMASHDL_PRIORITY_MAPPING(n) (DMASHDL_BASE+0x70U+4U*(n))
+#define DMASHDL_STATUS (DMASHDL_BASE+0x100U)
+#define DMASHDL_GROUP_STATUS(n) (DMASHDL_BASE+0x140U+4U*(n))
 #define AP2WF_REMAP 0x18400120U
 #define TX_DESC_OFF 0x0000U
 #define CMD_PKT_OFF 0x2000U
@@ -93,7 +107,9 @@
 #define DESC_SDLEN_MASK 0x3fffU
 #define TXD_LASTSEC0 (1U << 30)
 struct saved_regs {
-    lk_u32 glo,int_ena,tx[4],rx[4],tx_ext,rx_ext[3];
+    lk_u32 glo,int_ena,tx[4],rx[4],tx_ext,rx_ext[4];
+    lk_u32 rx0[4],rx1[4],rx3[4];
+    int has_live_rings;
 };
 struct context {
     const struct pearl_wfdma_io *io;
@@ -155,24 +171,36 @@ static int layout_valid(lk_u64 base,lk_u32 size)
     return !(base&0x3fffU) && base+size<=0x100000000ULL &&
         base+size>base && size>=PEARL_WFDMA_LAYOUT_SIZE;
 }
-static int snapshot(struct context *c,struct saved_regs *s)
+static int snapshot(struct context *c,struct saved_regs *s,int with_live_rings)
 {
+    s->has_live_rings=with_live_rings;
     if(rd(c,WFDMA_GLO_CFG,&s->glo)||rd(c,WFDMA_INT_ENA,&s->int_ena))return -1;
     for(unsigned i=0;i<4;++i)
         if(rd(c,TX_RING(TX_CMD_RING)+i*4,&s->tx[i])||
-           rd(c,RX_RING(RX_EVT_RING)+i*4,&s->rx[i]))return -1;
+           rd(c,RX_RING(RX_EVT_RING)+i*4,&s->rx[i])||
+           (with_live_rings&&(rd(c,RX_RING(0)+i*4,&s->rx0[i])||
+                             rd(c,RX_RING(1)+i*4,&s->rx1[i])||
+                             rd(c,RX_RING(3)+i*4,&s->rx3[i]))))return -1;
     if(rd(c,TX_EXT_CMD,&s->tx_ext)||rd(c,RX_EXT_EVT,&s->rx_ext[0])||
-       rd(c,RX_EXT_PREFETCH,&s->rx_ext[1])||rd(c,RX_EXT_DATA0,&s->rx_ext[2]))return -1;
+       rd(c,RX_EXT_PREFETCH,&s->rx_ext[1])||rd(c,RX_EXT_DATA0,&s->rx_ext[2])||
+       (with_live_rings&&rd(c,RX_EXT(3),&s->rx_ext[3])))return -1;
     return 0;
 }
 static int restore(struct context *c,const struct saved_regs *s)
 {
     int error=0;
-    for(unsigned i=0;i<4;++i)
+    for(unsigned i=0;i<4;++i){
         if(wr(c,TX_RING(TX_CMD_RING)+i*4,s->tx[i])||
            wr(c,RX_RING(RX_EVT_RING)+i*4,s->rx[i]))error=-1;
+        if(s->has_live_rings){
+            if(wr(c,RX_RING(0)+i*4,s->rx0[i]))error=-1;
+            if(wr(c,RX_RING(1)+i*4,s->rx1[i]))error=-1;
+            if(wr(c,RX_RING(3)+i*4,s->rx3[i]))error=-1;
+        }
+    }
     if(wr(c,TX_EXT_CMD,s->tx_ext)||wr(c,RX_EXT_EVT,s->rx_ext[0])||
        wr(c,RX_EXT_PREFETCH,s->rx_ext[1])||wr(c,RX_EXT_DATA0,s->rx_ext[2]))error=-1;
+    if(s->has_live_rings&&wr(c,RX_EXT(3),s->rx_ext[3]))error=-1;
     if(wr(c,WFDMA_INT_ENA,s->int_ena)||wr(c,WFDMA_GLO_CFG,s->glo))error=-1;
     return error;
 }
@@ -186,7 +214,7 @@ static int shutdown_dma(struct context *c,const struct saved_regs *s)
         if(!(value&(GLO_TX_BUSY|GLO_RX_BUSY)))break;
         wait_ms(c,1);
     }
-    if(value&(GLO_TX_BUSY|GLO_RX_BUSY)){failed(c,WFDMA_GLO_CFG);error=-1;}
+    if(value&(GLO_TX_BUSY|GLO_RX_BUSY)){failed(c,WFDMA_GLO_CFG);return -1;}
     if(wr(c,WFDMA_RST_DTX,0xffffffffU)||wr(c,WFDMA_RST_DRX,0xffffffffU)||
        wr(c,WFDMA_INT_STA,0xffffffffU)||wr(c,WFDMA_INT_ENA,0))error=-1;
     if(restore(c,s))error=-1;
@@ -229,7 +257,7 @@ static int program_rings(struct context *c)
 static int init_dma(struct context *c,struct saved_regs *s)
 {
     lk_u32 value;
-    if(snapshot(c,s))return 1;
+    if(snapshot(c,s,0))return 1;
     if(s->glo&(GLO_TX_EN|GLO_RX_EN|GLO_TX_BUSY|GLO_RX_BUSY)){
         c->report->global_config=s->glo;
         failed(c,WFDMA_GLO_CFG);
@@ -312,21 +340,23 @@ static int dyn_copy(struct context *c,const struct pearl_wfdma_dyn_region *r,
     }
     return error;
 }
-/* TXD-format init command in descriptor slot 0/1: TXD (32B), INIT_WIFI_CMD
- * header (32B, including u2TxByteCount) and up to four payload words. */
-static int send_init_cmd(struct context *c,unsigned slot,lk_u32 cid,
-                         const lk_u32 *payload,unsigned words,lk_u32 seq,
-                         unsigned query)
+/* TXD (32B), INIT_WIFI_CMD (32B, including u2TxByteCount), then payload.
+ * The boot commands fit before the producer index wraps. */
+static int send_init_cmd_at(struct context *c,unsigned slot,lk_u32 packet_off,
+                            lk_u32 cid,const unsigned char *payload,
+                            unsigned length,lk_u32 seq,unsigned query)
 {
-    if(slot>1||words>4)return -1;
-    lk_u32 bytes=TXD_BYTES+TX_HEADER_BYTES+words*4;
-    lk_u32 packet_off=slot?CMD_PKT2_OFF:CMD_PKT_OFF;
+    lk_u32 bytes=TXD_BYTES+TX_HEADER_BYTES+length;
     lk_u32 desc_off=TX_DESC_OFF+slot*16U;
     if((lk_u64)packet_off+bytes>c->dma_size)return -1;
     for(lk_u32 i=0;i<(TXD_BYTES+TX_HEADER_BYTES)/4U;++i)
         if(dwrite(c,packet_off+i*4,0))return -1;
-    for(unsigned i=0;i<words;++i)
-        if(dwrite(c,packet_off+TXD_BYTES+TX_HEADER_BYTES+i*4,payload[i]))return -1;
+    for(unsigned i=0;i<length;i+=4){
+        lk_u32 word=0;
+        for(unsigned j=0;j<4&&i+j<length;++j)
+            word|=(lk_u32)payload[i+j]<<(8*j);
+        if(dwrite(c,packet_off+TXD_BYTES+TX_HEADER_BYTES+i,word))return -1;
+    }
     if(dwrite(c,packet_off+0,bytes|(INIT_PKT_FT_CMD<<23))||
        dwrite(c,packet_off+4,HEADER_FORMAT_COMMAND<<16)||
        /* asicConnac2xFillInitCmdTxdInfo only fills u2TxByteCount; the
@@ -356,12 +386,19 @@ static int send_init_cmd(struct context *c,unsigned slot,lk_u32 cid,
     failed(c,TX_RING(TX_CMD_RING)+12);
     return -1;
 }
+static int send_init_cmd(struct context *c,unsigned slot,lk_u32 cid,
+                         const unsigned char *payload,unsigned length,
+                         lk_u32 seq,unsigned query)
+{
+    return send_init_cmd_at(c,slot,slot?CMD_PKT2_OFF:CMD_PKT_OFF,cid,
+                            payload,length,seq,query);
+}
 static int send_fw_start(struct context *c)
 {
     /* INIT_CMD_WIFI_START payload: u4Override, u4Address. The tailer has no
      * VALID_RAM_ENTRY region, so both stay zero like the shipping driver. */
-    const lk_u32 payload[2]={0,0};
-    return send_init_cmd(c,0,FW_START_CMD,payload,2,1,0);
+    const unsigned char payload[8]={0};
+    return send_init_cmd(c,0,FW_START_CMD,payload,sizeof(payload),1,0);
 }
 static void put16(unsigned char *p,unsigned v)
 {p[0]=(unsigned char)v;p[1]=(unsigned char)(v>>8);}
@@ -444,7 +481,7 @@ static int build_scan_packet(unsigned char *p,unsigned seq)
     unsigned char *q=p+SCAN_CMD_HEADER_BYTES;
     q[0]=(unsigned char)seq; /* ucSeqNum */
     q[1]=0;                  /* BSS0 */
-    q[2]=1;                  /* full scan */
+    q[2]=1;                  /* SCAN_TYPE_ACTIVE_SCAN */
     q[3]=0;                  /* broadcast SSID */
     q[4]=0;                  /* ucSSIDNum */
     q[5]=0;                  /* ucNumProbeReq */
@@ -803,89 +840,298 @@ int pearl_wfdma_scan_test(const struct pearl_wfdma_io *io,lk_u64 dma_base,
 /* ------------------------------------------------------------------ */
 /* Persistent live owner.  The bounded probes above always restore the
  * WFDMA; this path keeps the validated SOC7 profile running for the XNU
- * IO80211 runtime.  Ring 15 is the AP command ring, ring 2 the MCU event
- * ring and ring 0 the band-0 data/management ring. */
+ * IO80211 runtime. Use the four SOC7 RX rings from xaga's scan path
+ * (b730de2, connsys_wf_wfdma_init) in Pearl's validated DMA reservation. */
 #define LIVE_TX_DESC_OFF  0x0000U
 #define LIVE_FW_PKT_OFF   0x2000U
-#define LIVE_RX0_DESC_OFF 0x4000U
-#define LIVE_RX2_DESC_OFF 0x4800U
-#define LIVE_TX_BUF_OFF   0x5000U
-#define LIVE_RX0_BUF_OFF  0x15000U
-#define LIVE_RX2_BUF_OFF  0x95000U
-#define LIVE_RX0_COUNT    128U
-#define LIVE_RX2_COUNT    16U
+#define LIVE_RX_DESC_OFF  0x4000U
+#define LIVE_TX_BUF_OFF   0x6000U
+#define LIVE_RX_BUF_OFF   0x16000U
+#define LIVE_RX_RINGS     4U
+#define LIVE_RX_COUNT     128U
 #define LIVE_TX_SLOTS     16U
 #define LIVE_BUF_SIZE     4096U
-#define LIVE_RX0_EXT      0x00000004U /* prefetch index0 */
-#define LIVE_RX2_EXT      0x00800004U /* prefetch index2 */
 #define LIVE_TX15_EXT     0x02c00004U /* prefetch index11 */
-#define LIVE_RX_GROUP     8U
+/* xaga b730de2 programs TX0 (AP DATA0) alongside TX15.  The scan engine
+ * touches all four RX rings and TX0; a missing TX0 ring leaves the firmware
+ * idle after CMD_SCAN_REQ_V2 even for passive scans. */
+#define LIVE_TX0_DESC_OFF 0x216000U
+#define LIVE_TX0_BUF_OFF  0x218000U
+#define LIVE_TX0_COUNT    128U
+#define LIVE_TX0_SLOTS    64U
+#define LIVE_TX0_BUF_SIZE 2048U
+_Static_assert(LIVE_RX_DESC_OFF+LIVE_RX_RINGS*LIVE_RX_COUNT*16U<=LIVE_TX_BUF_OFF,
+    "live RX descriptors overlap TX buffers");
+_Static_assert(LIVE_TX_BUF_OFF+LIVE_TX_SLOTS*LIVE_BUF_SIZE<=LIVE_RX_BUF_OFF,
+    "live TX and RX buffers overlap");
+_Static_assert(LIVE_RX_BUF_OFF+LIVE_RX_RINGS*LIVE_RX_COUNT*LIVE_BUF_SIZE==
+    LIVE_TX0_DESC_OFF,"live RX buffers must end at the TX0 descriptor block");
+_Static_assert(LIVE_TX0_DESC_OFF+LIVE_TX0_COUNT*16U<=LIVE_TX0_BUF_OFF,
+    "live TX0 descriptors overlap TX0 buffers");
+_Static_assert(LIVE_TX0_BUF_OFF+LIVE_TX0_SLOTS*LIVE_TX0_BUF_SIZE==
+    PEARL_WFDMA_LIVE_LAYOUT_SIZE,"live DMA span must cover TX0 and every RX buffer");
+
+#define PHY_ACTION_CMD 0x08U
+#define PHY_ACTION_EVENT 0x05U
+#define PHY_ACTION_MAGIC 0x556789aaU
+#define PHY_FORCE_CAL_REQ 0x01U
+#define PHY_FORCE_CAL_RSP 0x81U
+#define PHY_TAG_NVRAM 0U
+#define PHY_TAG_CAL 1U
+#define PHY_TAG_COM_FEM 2U
+#define PHY_TAG_LAA 3U
+#define PHY_NVRAM_MAX 512U
+#define PHY_FEM_BYTES 104U /* ID and count (4B each), then 32 pin triples. */
+#define PHY_LAA_BYTES 40U  /* Chip ID and count, then 8 four-byte pins. */
+#define PHY_HEADER_BYTES 8U
+#define PHY_PAYLOAD_MAX (PHY_HEADER_BYTES+8U+4U+PHY_NVRAM_MAX+ \
+                         4U+PHY_FEM_BYTES+4U+PHY_LAA_BYTES)
+
+/* SOC7_0 gen4m hal_dmashdl_soc7_0, with the non-tri-TX queue layout
+ * also used by xaga. Only modify the fields written by the vendor driver. */
+static const struct {
+    lk_u32 address, mask, value;
+} dmashdl_profile[] = {
+    {DMASHDL_PACKET_MAX_SIZE, 0x0fff0fffU, 0x00180001U},
+    {DMASHDL_REFILL_CONTROL,  0xffff0000U, 0xfff00000U},
+    {DMASHDL_GROUP_CONTROL(0),  0x0fff0fffU, 0x02000010U},
+    {DMASHDL_GROUP_CONTROL(1),  0x0fff0fffU, 0x02000010U},
+    {DMASHDL_GROUP_CONTROL(2),  0x0fff0fffU, 0x02000010U},
+    {DMASHDL_GROUP_CONTROL(3),  0x0fff0fffU, 0x01ff0010U},
+    {DMASHDL_GROUP_CONTROL(4),  0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(5),  0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(6),  0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(7),  0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(8),  0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(9),  0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(10), 0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(11), 0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(12), 0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(13), 0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(14), 0x0fff0fffU, 0},
+    {DMASHDL_GROUP_CONTROL(15), 0x0fff0fffU, 0x00300030U},
+    {DMASHDL_QUEUE_MAPPING(0), 0xffffffffU, 0x21112000U},
+    {DMASHDL_QUEUE_MAPPING(1), 0xffffffffU, 0x21112000U},
+    {DMASHDL_QUEUE_MAPPING(2), 0xffffffffU, 0x11111000U},
+    {DMASHDL_QUEUE_MAPPING(3), 0xffffffffU, 0x11111000U},
+    {DMASHDL_PRIORITY_MAPPING(0), 0xffffffffU, 0x76543210U},
+    {DMASHDL_PRIORITY_MAPPING(1), 0xffffffffU, 0xfedcba98U},
+    {DMASHDL_PAGE_SETTING, 0x00010000U, 0},
+    {DMASHDL_OPTIONAL_CONTROL, 0x00ffffffU, 0x00048007U},
+};
+#define DMASHDL_PROFILE_COUNT (sizeof(dmashdl_profile)/sizeof(dmashdl_profile[0]))
 
 struct live_context {
     struct context c;
     struct saved_regs saved;
     struct pearl_wfdma_io io;
     struct pearl_wfdma_report report;
-    lk_u32 rx_cidx[2];
+    lk_u32 rx_cidx[LIVE_RX_RINGS];
+    lk_u32 dmashdl_original[DMASHDL_PROFILE_COUNT];
+    unsigned dmashdl_written;
     unsigned tx_next,tx_pending;
     unsigned started;
 };
 static struct live_context live;
 struct pearl_wfdma_live { unsigned unused; };
 
+static int live_poll_ring(struct context *,unsigned,void *,unsigned,unsigned *);
+static unsigned get16(const unsigned char *p)
+{return p[0]|(unsigned)p[1]<<8;}
+
+/* Stock wlanGetEpaElnaFromNvram passes the 2G/5G/system TLVs, followed
+ * by the 6 GHz common TLV when present, with zero padding to four bytes. */
+static unsigned phy_nvram(unsigned char *out)
+{
+    unsigned bytes=0;
+    const unsigned char *blob=pearl_nv_wifi_blob(&bytes);
+    struct lk_wifi_nvram nv;
+    if(lk_wifi_nvram_open(blob,bytes,&nv)||!nv.enabled||
+       nv.used>256U+nv.declared_size)return 0;
+    unsigned start=0,end=0,common=0,six=0,six_bytes=0;
+    for(unsigned at=256;at<nv.used;){
+        unsigned tag=blob[at],length=3U+get16(blob+at+1);
+        if(tag==7)start=at;
+        if(tag>=7&&tag<=9&&start&&!end)common|=1U<<(tag-7U);
+        if(tag==10)end=at;
+        if(tag==21){six=at;six_bytes=length;}
+        at+=length;
+    }
+    if(common!=7||end<=start||end-start+six_bytes>PHY_NVRAM_MAX)return 0;
+    unsigned length=end-start;
+    for(unsigned i=0;i<length;++i)out[i]=blob[start+i];
+    for(unsigned i=0;i<six_bytes;++i)out[length+i]=blob[six+i];
+    return (length+six_bytes+3U)&~3U;
+}
+
+/* Same-device Android reports FEM ID and pin count zero, LAA chip
+ * 0x6895 and pin count zero. Preserve the vendor fixed-size TLVs. */
+static unsigned build_phy_payload(unsigned char *out,int calibrate)
+{
+    for(unsigned i=0;i<PHY_PAYLOAD_MAX;++i)out[i]=0;
+    unsigned at=PHY_HEADER_BYTES;
+    if(calibrate){
+        put16(out+at,PHY_TAG_CAL);
+        put16(out+at+2,4);
+        out[at+4]=PHY_FORCE_CAL_REQ;
+        at+=8;
+    }
+    unsigned nvram=phy_nvram(out+at+4);
+    if(!nvram)return 0;
+    put16(out+at,PHY_TAG_NVRAM);
+    put16(out+at+2,nvram);
+    at+=4+nvram;
+    put16(out+at,PHY_TAG_COM_FEM);
+    put16(out+at+2,PHY_FEM_BYTES);
+    at+=4+PHY_FEM_BYTES;
+    put16(out+at,PHY_TAG_LAA);
+    put16(out+at+2,PHY_LAA_BYTES);
+    put32(out+at+4,0x6895U);
+    at+=4+PHY_LAA_BYTES;
+    put32(out,PHY_ACTION_MAGIC);
+    out[4]=calibrate?4:3;
+    out[5]=1;
+    put16(out+6,at-PHY_HEADER_BYTES);
+    return at;
+}
+
+/* 0 is an unrelated event; a matching response must be well-formed and
+ * successful. Do not interpret or dereference firmware EMI pointers. */
+static int phy_response(struct pearl_wfdma_report *r,const unsigned char *frame,
+                        unsigned bytes,unsigned seq,int calibrate)
+{
+    if(bytes<RX_EVENT_OFFSET+8||frame[RX_EVENT_OFFSET+4]!=PHY_ACTION_EVENT||
+       frame[RX_EVENT_OFFSET+5]!=seq)return 0;
+    const unsigned char *p=frame+RX_EVENT_OFFSET+8;
+    bytes-=RX_EVENT_OFFSET+8;
+    if(bytes<PHY_HEADER_BYTES||get16(p)!=(PHY_ACTION_MAGIC&0xffffU)||
+       get16(p+2)!=(PHY_ACTION_MAGIC>>16))return -1;
+    unsigned end=PHY_HEADER_BYTES+get16(p+6),at=PHY_HEADER_BYTES;
+    if(end>bytes)return -1;
+    unsigned found=0;
+    for(unsigned n=0;n<p[4];++n){
+        if(end-at<4)return -1;
+        unsigned tag=get16(p+at),len=get16(p+at+2);
+        at+=4;
+        if(len>end-at)return -1;
+        if(tag==(calibrate?PHY_TAG_CAL:PHY_TAG_NVRAM)){
+            if(found||len<16)return -1;
+            found=1;
+            r->phy_event=p[at];
+            r->phy_status=p[at+1];
+        }
+        at+=len;
+    }
+    return found&&at==end&&!r->phy_status&&
+           (!calibrate||r->phy_event==PHY_FORCE_CAL_RSP)?1:-1;
+}
+
+static int live_phy_action(struct context *c,const unsigned char *payload,
+                           unsigned length,unsigned slot,int calibrate)
+{
+    unsigned seq=slot+1;
+    c->report->phy_stage=calibrate?3:1;
+    c->report->phy_event=0;
+    c->report->phy_status=0xff;
+    if(send_init_cmd_at(c,slot,LIVE_FW_PKT_OFF,PHY_ACTION_CMD,payload,length,seq,0))
+        return -1;
+    unsigned char frame[LIVE_BUF_SIZE];
+    for(unsigned i=0;i<5000;++i){
+        unsigned bytes;
+        int result=live_poll_ring(c,RX_EVT_RING,frame,sizeof(frame),&bytes);
+        if(result<0)return -1;
+        if(result){
+            result=phy_response(c->report,frame,bytes,seq,calibrate);
+            if(result<0)return -1;
+            if(result>0){
+                ++c->report->phy_stage;
+                return 0;
+            }
+        }
+        wait_ms(c,1);
+    }
+    return -1;
+}
+
 static int live_layout_valid(lk_u64 base,lk_u32 size)
 {
     return !(base&0x3fffU) && !(base&0xffffffff00000000ULL) &&
-        size>=0xa5000U && base+size<=0x100000000ULL && base+size>base;
+        size>=PEARL_WFDMA_LIVE_LAYOUT_SIZE && base+size<=0x100000000ULL && base+size>base;
+}
+static int live_program_rx_ring(struct context *c,unsigned ring)
+{
+    lk_u32 desc_off=LIVE_RX_DESC_OFF+ring*LIVE_RX_COUNT*16U;
+    lk_u32 buf_off=LIVE_RX_BUF_OFF+ring*LIVE_RX_COUNT*LIVE_BUF_SIZE;
+    for(unsigned i=0;i<LIVE_RX_COUNT;++i){
+        lk_u32 desc=desc_off+i*16U;
+        lk_u32 buffer=(lk_u32)(c->dma_base+buf_off+i*LIVE_BUF_SIZE);
+        if(dwrite(c,desc,buffer)||
+           dwrite(c,desc+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
+           dwrite(c,desc+8,0)||dwrite(c,desc+12,0))return -1;
+    }
+    return wr(c,RX_RING(ring),(lk_u32)(c->dma_base+desc_off))||
+        wr(c,RX_RING(ring)+4,LIVE_RX_COUNT)||
+        wr(c,RX_RING(ring)+8,LIVE_RX_COUNT-1U)||wr(c,RX_RING(ring)+12,0)||
+        wr(c,RX_EXT(ring),0x00400000U*ring+4U)?-1:0;
 }
 static int live_program_rings(struct context *c)
 {
     lk_u64 base=c->dma_base;
     lk_u32 tx_desc=(lk_u32)(base+LIVE_TX_DESC_OFF);
-    lk_u32 rx0_desc=(lk_u32)(base+LIVE_RX0_DESC_OFF);
-    lk_u32 rx2_desc=(lk_u32)(base+LIVE_RX2_DESC_OFF);
     for(lk_u32 i=0;i<PEARL_WFDMA_TX_RING_SIZE*4U;++i)
         if(dwrite(c,LIVE_TX_DESC_OFF+i*4,0))return -1;
-    for(lk_u32 i=0;i<LIVE_RX0_COUNT*4U;++i)
-        if(dwrite(c,LIVE_RX0_DESC_OFF+i*4,0))return -1;
-    for(lk_u32 i=0;i<LIVE_RX2_COUNT*4U;++i)
-        if(dwrite(c,LIVE_RX2_DESC_OFF+i*4,0))return -1;
     for(lk_u32 i=0;i<LIVE_TX_SLOTS*LIVE_BUF_SIZE/4U;++i)
         if(dwrite(c,LIVE_TX_BUF_OFF+i*4,0))return -1;
-    for(unsigned i=0;i<LIVE_RX0_COUNT;++i){
-        lk_u32 buffer=(lk_u32)(base+LIVE_RX0_BUF_OFF+i*LIVE_BUF_SIZE);
-        if(dwrite(c,LIVE_RX0_DESC_OFF+i*16+0,buffer)||
-           dwrite(c,LIVE_RX0_DESC_OFF+i*16+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
-           dwrite(c,LIVE_RX0_DESC_OFF+i*16+8,0)||
-           dwrite(c,LIVE_RX0_DESC_OFF+i*16+12,0))return -1;
-    }
-    for(unsigned i=0;i<LIVE_RX2_COUNT;++i){
-        lk_u32 buffer=(lk_u32)(base+LIVE_RX2_BUF_OFF+i*LIVE_BUF_SIZE);
-        if(dwrite(c,LIVE_RX2_DESC_OFF+i*16+0,buffer)||
-           dwrite(c,LIVE_RX2_DESC_OFF+i*16+4,LIVE_BUF_SIZE<<DESC_SDLEN0_SHIFT)||
-           dwrite(c,LIVE_RX2_DESC_OFF+i*16+8,0)||
-           dwrite(c,LIVE_RX2_DESC_OFF+i*16+12,0))return -1;
-    }
     if(wr(c,TX_RING(TX_CMD_RING)+0,tx_desc)||
        wr(c,TX_RING(TX_CMD_RING)+4,PEARL_WFDMA_TX_RING_SIZE)||
        wr(c,TX_RING(TX_CMD_RING)+8,0)||
-       wr(c,TX_RING(TX_CMD_RING)+12,0))return -1;
-    if(wr(c,RX_RING(0)+0,rx0_desc)||wr(c,RX_RING(0)+4,LIVE_RX0_COUNT)||
-       wr(c,RX_RING(0)+8,LIVE_RX0_COUNT-1)||wr(c,RX_RING(0)+12,0))return -1;
-    if(wr(c,RX_RING(RX_EVT_RING)+0,rx2_desc)||
-       wr(c,RX_RING(RX_EVT_RING)+4,LIVE_RX2_COUNT)||
-       wr(c,RX_RING(RX_EVT_RING)+8,LIVE_RX2_COUNT-1)||
-       wr(c,RX_RING(RX_EVT_RING)+12,0))return -1;
-    if(wr(c,TX_EXT_CMD,LIVE_TX15_EXT)||
-       wr(c,RX_EXT_EVT,LIVE_RX0_EXT)||
-       wr(c,RX_EXT_PREFETCH,0x00400004U)||
-       wr(c,RX_EXT_DATA0,LIVE_RX2_EXT))return -1;
+       wr(c,TX_RING(TX_CMD_RING)+12,0)||wr(c,TX_EXT_CMD,LIVE_TX15_EXT))return -1;
+    /* TX0: xaga zeroes the ring and buffers, then lets the firmware own the
+     * producer index.  It is the data/probe-request path. */
+    for(lk_u32 i=0;i<LIVE_TX0_COUNT*4U;++i)
+        if(dwrite(c,LIVE_TX0_DESC_OFF+i*4,0))return -1;
+    for(lk_u32 i=0;i<LIVE_TX0_SLOTS*LIVE_TX0_BUF_SIZE/4U;++i)
+        if(dwrite(c,LIVE_TX0_BUF_OFF+i*4,0))return -1;
+    if(wr(c,TX_RING(0)+0,(lk_u32)(base+LIVE_TX0_DESC_OFF))||
+       wr(c,TX_RING(0)+4,LIVE_TX0_COUNT)||
+       wr(c,TX_RING(0)+8,0)||wr(c,TX_RING(0)+12,0))return -1;
+    for(unsigned ring=0;ring<LIVE_RX_RINGS;++ring)
+        if(live_program_rx_ring(c,ring))return -1;
     return 0;
 }
-static int live_init_dma(struct context *c,struct saved_regs *s)
+static int live_program_dmashdl(struct context *c)
+{
+    for(unsigned i=0;i<DMASHDL_PROFILE_COUNT;++i){
+        lk_u32 address=dmashdl_profile[i].address;
+        if(rd(c,address,&live.dmashdl_original[i]))return -1;
+    }
+    for(unsigned i=0;i<DMASHDL_PROFILE_COUNT;++i){
+        lk_u32 address=dmashdl_profile[i].address,mask=dmashdl_profile[i].mask;
+        lk_u32 requested=dmashdl_profile[i].value,actual;
+        lk_u32 value=(live.dmashdl_original[i]&~mask)|requested;
+        live.dmashdl_written=i+1; /* A failed MMIO write may have reached the device. */
+        if(wr(c,address,value)||rd(c,address,&actual))return -1;
+        if((actual&mask)!=requested){failed(c,address);return -1;}
+    }
+    return 0;
+}
+static int live_shutdown_dma(void)
+{
+    struct context *c=&live.c;
+    if(shutdown_dma(c,&live.saved))return -1;
+    int error=0;
+    for(unsigned n=live.dmashdl_written;n>0;--n){
+        unsigned i=n-1;
+        if(wr(c,dmashdl_profile[i].address,live.dmashdl_original[i]))error=-1;
+    }
+    if(error)c->report->restored=0;
+    else live.dmashdl_written=0;
+    return error;
+}
+static int live_init_dma(struct context *c,struct saved_regs *s,int use_soc7_dmashdl)
 {
     lk_u32 value;
-    if(snapshot(c,s))return 1;
+    if(snapshot(c,s,1))return 1;
     if(s->glo&(GLO_TX_EN|GLO_RX_EN|GLO_TX_BUSY|GLO_RX_BUSY)){
         c->report->global_config=s->glo;
         failed(c,WFDMA_GLO_CFG);
@@ -893,6 +1139,8 @@ static int live_init_dma(struct context *c,struct saved_regs *s)
     }
     if(wr(c,WFDMA_RST_DTX,0xffffffffU)||wr(c,WFDMA_RST_DRX,0xffffffffU))return -1;
     if(!checkpoint(c,"wfdma-live-before-rings")||live_program_rings(c))return -1;
+    if(use_soc7_dmashdl&&
+       (!checkpoint(c,"wfdma-live-dmashdl-profile")||live_program_dmashdl(c)))return -1;
     if(wr(c,WFDMA_INT_ENA,0)||wr(c,WFDMA_INT_STA,0xffffffffU))return -1;
     if(wr(c,WFDMA_GLO_CFG,(s->glo&~(GLO_CHAIN|GLO_OMIT_RX_INFO))|
            GLO_PDMA_BT_SIZE|GLO_TX_WB_DDONE|GLO_FIFO_LITTLE_ENDIAN|
@@ -911,27 +1159,40 @@ static int live_init_dma(struct context *c,struct saved_regs *s)
 int pearl_wfdma_live_start(const struct pearl_wfdma_io *io,lk_u64 dma_base,
                            lk_u32 dma_size,
                            const struct pearl_wfdma_dyn_region *regions,
-                           unsigned count,struct pearl_wfdma_report *report)
+                           unsigned count,int use_soc7_dmashdl,
+                           struct pearl_wfdma_report *report)
 {
     if(!report)return -1;
     *report=(struct pearl_wfdma_report){0};
+    report->phy_status=0xff;
     if(live.started)return -1;
     if(!io||!io->ready||!io->read32||!io->write32||!io->read_dma||
        !io->write_dma||!io->checkpoint||!regions||
        !live_layout_valid(dma_base,dma_size))return 0;
+    unsigned char phy_setup[PHY_PAYLOAD_MAX],phy_cal[PHY_PAYLOAD_MAX];
+    unsigned setup_bytes=build_phy_payload(phy_setup,0);
+    unsigned cal_bytes=build_phy_payload(phy_cal,1);
+    if(!setup_bytes||!cal_bytes)return 0;
     live=(struct live_context){0};
+    live.report.phy_status=0xff;
     live.io=*io;
     live.c=(struct context){&live.io,&live.report,dma_base,dma_size,0};
-    live.rx_cidx[0]=LIVE_RX0_COUNT-1;
-    live.rx_cidx[1]=LIVE_RX2_COUNT-1;
-    int state=live_init_dma(&live.c,&live.saved);
+    for(unsigned ring=0;ring<LIVE_RX_RINGS;++ring)
+        live.rx_cidx[ring]=LIVE_RX_COUNT-1U;
+    int state=live_init_dma(&live.c,&live.saved,use_soc7_dmashdl);
     if(state>0){*report=live.report;return 0;}
     int error=state? -1:0;
     if(!error&&read_rings(&live.c))error=-1;
+    if(!error&&!checkpoint(&live.c,"wfdma-live-phy-config"))error=-1;
+    if(!error)error=live_phy_action(&live.c,phy_setup,setup_bytes,0,0);
+    if(!error&&!checkpoint(&live.c,"wfdma-live-phy-calibrate"))error=-1;
+    if(!error)error=live_phy_action(&live.c,phy_cal,cal_bytes,1,1);
     if(!error&&!checkpoint(&live.c,"wfdma-live-dyn-map"))error=-1;
     if(!error&&dyn_copy(&live.c,regions,count))error=-1;
     if(!error&&!checkpoint(&live.c,"wfdma-live-fw-start"))error=-1;
-    if(!error)error=send_fw_start(&live.c);
+    const unsigned char fw_start[8]={0};
+    if(!error)error=send_init_cmd_at(&live.c,2,LIVE_FW_PKT_OFF,FW_START_CMD,
+                                    fw_start,sizeof(fw_start),3,0);
     lk_u32 value;
     if(!error){
         for(live.report.polls=0;live.report.polls<3000;++live.report.polls){
@@ -940,18 +1201,18 @@ int pearl_wfdma_live_start(const struct pearl_wfdma_io *io,lk_u64 dma_base,
             if((value&WFDMA_READY_BITS)==WFDMA_READY_BITS){live.report.ready=1;break;}
             wait_ms(&live.c,1);
         }
-        if(!live.report.ready)failed(&live.c,WFDMA_READY_REG);
+        if(!live.report.ready){failed(&live.c,WFDMA_READY_REG);error=-1;}
     }
     if(!error){
         wait_ms(&live.c,20);
-        live.tx_next=1; /* Firmware START consumed descriptor zero. */
+        live.tx_next=3; /* PHY config, PHY calibration and FW_START. */
         live.started=1;
         *report=live.report;
         return 1;
     }
-    int restored=shutdown_dma(&live.c,&live.saved);
+    int cleanup=live_shutdown_dma();
     *report=live.report;
-    return restored?0:-1;
+    return cleanup?-1:0;
 }
 struct pearl_wfdma_live *pearl_wfdma_live_get(void)
 {
@@ -1019,16 +1280,17 @@ int pearl_wfdma_live_send(struct pearl_wfdma_live *owner,const void *packet,
 static int live_poll_ring(struct context *c,unsigned ring,void *out,
                           unsigned capacity,unsigned *bytes)
 {
-    unsigned desc_off=ring ? LIVE_RX2_DESC_OFF:LIVE_RX0_DESC_OFF;
-    unsigned buf_off=ring ? LIVE_RX2_BUF_OFF:LIVE_RX0_BUF_OFF;
-    unsigned count=ring ? LIVE_RX2_COUNT:LIVE_RX0_COUNT;
-    lk_u32 *saved_cidx=&live.rx_cidx[ring ? 1:0];
-    lk_u32 didx,producer=RX_RING(ring ? RX_EVT_RING:0)+12;
+    unsigned desc_off=LIVE_RX_DESC_OFF+ring*LIVE_RX_COUNT*16U;
+    unsigned buf_off=LIVE_RX_BUF_OFF+ring*LIVE_RX_COUNT*LIVE_BUF_SIZE;
+    lk_u32 *saved_cidx=&live.rx_cidx[ring];
+    /* The hardware publishes DIDX as the next free descriptor; read only the
+     * descriptors the firmware has actually produced. */
+    lk_u32 didx,producer=RX_RING(ring)+12;
     if(rd(c,producer,&didx))return -1;
-    if(didx>=count){failed(c,producer);return -1;}
-    lk_u32 pending=(didx+count-1U-*saved_cidx)%count;
+    if(didx>=LIVE_RX_COUNT){failed(c,producer);return -1;}
+    lk_u32 pending=(didx+LIVE_RX_COUNT-1U-*saved_cidx)%LIVE_RX_COUNT;
     if(!pending)return 0;
-    lk_u32 cidx=(*saved_cidx+1U)%count;
+    lk_u32 cidx=(*saved_cidx+1U)%LIVE_RX_COUNT;
     unsigned desc=desc_off+cidx*16U;
     lk_u32 buffer,flags;
     if(dread(c,desc,&buffer)||dread(c,desc+4,&flags))return -1;
@@ -1040,7 +1302,7 @@ static int live_poll_ring(struct context *c,unsigned ring,void *out,
         return -1;
     }
     lk_u32 offset=buffer-(lk_u32)c->dma_base;
-    if(offset<buf_off||offset>=buf_off+count*LIVE_BUF_SIZE){
+    if(offset!=buf_off+cidx*LIVE_BUF_SIZE){
         failed(c,buffer);return -1;
     }
     for(unsigned i=0;i<length;i+=4){
@@ -1055,7 +1317,7 @@ static int live_poll_ring(struct context *c,unsigned ring,void *out,
     /* Recycle every consumed descriptor. A short event batch must not leave
      * its final buffers withheld indefinitely while firmware waits for space. */
     c->report->rx_cidx=cidx;
-    if(wr(c,RX_RING(ring ? RX_EVT_RING:0)+8,cidx))return -1;
+    if(wr(c,RX_RING(ring)+8,cidx))return -1;
     *bytes=length;
     return 1;
 }
@@ -1068,10 +1330,10 @@ int pearl_wfdma_live_poll(struct pearl_wfdma_live *owner,void *out,
     /* Refresh the HIF wake/driver-own handshake before reading RX registers,
      * including when the last cached ownership state was already driver-own. */
     if(live_driver_own(&live.c,1))return -1;
-    int e=live_poll_ring(&live.c,0,out,capacity,bytes);
-    if(e){*ring=0;return e;}
-    e=live_poll_ring(&live.c,2,out,capacity,bytes);
-    if(e){*ring=2;return e;}
+    for(unsigned index=0;index<LIVE_RX_RINGS;++index){
+        int e=live_poll_ring(&live.c,index,out,capacity,bytes);
+        if(e){*ring=index;return e;}
+    }
     return 0;
 }
 void pearl_wfdma_live_trace_begin(struct pearl_wfdma_live *owner)
@@ -1098,12 +1360,56 @@ int pearl_wfdma_live_status(struct pearl_wfdma_live *owner,struct pearl_wfdma_li
         rd(c,WFDMA_GLO_CFG,&s->global)||
         rd(c,TX_RING(TX_CMD_RING)+8,&s->tx_cidx)||rd(c,TX_RING(TX_CMD_RING)+12,&s->tx_didx)||
         rd(c,RX_RING(0)+8,&s->rx0_cidx)||rd(c,RX_RING(0)+12,&s->rx0_didx)||
-        rd(c,RX_RING(2)+8,&s->rx2_cidx)||rd(c,RX_RING(2)+12,&s->rx2_didx)?-1:0;
+        rd(c,RX_RING(1)+8,&s->rx1_cidx)||rd(c,RX_RING(1)+12,&s->rx1_didx)||
+        rd(c,RX_RING(2)+8,&s->rx2_cidx)||rd(c,RX_RING(2)+12,&s->rx2_didx)||
+        rd(c,RX_RING(3)+8,&s->rx3_cidx)||rd(c,RX_RING(3)+12,&s->rx3_didx)?-1:0;
 }
-void pearl_wfdma_live_stop(struct pearl_wfdma_live *owner)
+int pearl_wfdma_live_dmashdl_status(struct pearl_wfdma_live *owner,
+                                   struct pearl_wfdma_dmashdl_status *s)
 {
-    (void)owner;
-    if(!live.started)return;
-    (void)shutdown_dma(&live.c,&live.saved);
+    if(!live.started||owner!=(struct pearl_wfdma_live *)&live||!s)return -1;
+    *s=(struct pearl_wfdma_dmashdl_status){0};
+    struct context *c=&live.c;
+    lk_u32 sync,failed_register=c->report->failed_register;
+    /* Wake the HIF as for an RX poll and sample only after N9 is ready.
+     * Optional telemetry must preserve the first WFDMA failure address. */
+    int error=live_driver_own(c,1)||rd(c,WFDMA_READY_REG,&sync)||
+        (sync&WFDMA_READY_BITS)!=WFDMA_READY_BITS||
+        rd(c,DMASHDL_STATUS,&s->page_status)||
+        rd(c,DMASHDL_REFILL_CONTROL,&s->refill)||
+        rd(c,DMASHDL_PACKET_MAX_SIZE,&s->packet_max)||
+        rd(c,DMASHDL_GROUP_STATUS(0),&s->group0)||
+        rd(c,DMASHDL_GROUP_STATUS(15),&s->group15)||
+        rd(c,DMASHDL_GROUP_CONTROL(0),&s->quota0)||
+        rd(c,DMASHDL_GROUP_CONTROL(15),&s->quota15);
+    c->report->failed_register=failed_register;
+    return error?-1:0;
+}
+int pearl_wfdma_live_mcu_status(struct pearl_wfdma_live *owner,
+                               struct pearl_wfdma_mcu_status *s)
+{
+    if(!live.started||owner!=(struct pearl_wfdma_live *)&live||!s)return -1;
+    struct context *c=&live.c;
+    lk_u32 ownership,sync,failed_register=c->report->failed_register;
+    struct pearl_wfdma_mcu_status sample;
+    /* SOC7_0 WFSYS CPU PCR registers are read-only. Skip sampling when
+     * firmware owns the HIF or N9 is not ready. */
+    int error=rd(c,0x18060010U,&ownership)||(ownership&4U)||
+        rd(c,WFDMA_READY_REG,&sync)||(sync&WFDMA_READY_BITS)!=WFDMA_READY_BITS;
+    for(unsigned i=0;!error&&i<PEARL_WIFI_MCU_SAMPLES;++i){
+        if(i)wait_ms(c,1);
+        error=rd(c,PEARL_WIFI_MCU_PC_LOG,&sample.pc[i])||
+            rd(c,PEARL_WIFI_MCU_GPR_LOG,&sample.gpr[i]);
+    }
+    c->report->failed_register=failed_register;
+    if(error)return -1;
+    *s=sample;
+    return 0;
+}
+int pearl_wfdma_live_stop(struct pearl_wfdma_live *owner)
+{
+    if(!live.started)return 0;
+    if(owner!=(struct pearl_wfdma_live *)&live||live_shutdown_dma())return -1;
     live.started=0;
+    return 0;
 }
