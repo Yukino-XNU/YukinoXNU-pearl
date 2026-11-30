@@ -1,0 +1,31 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -41,6 +41,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/stat.h>
++#include <sys/sysctl.h>
+ // The headers here are the iPhoneOS 16.5 SDK's (the upstream frontend is built with a newer one): the two names it uses that this one lacks.
+ typedef MTLArgumentAccess MTLBindingAccess;
+ static const MTLLanguageVersion MTLLanguageVersion3_1 = (MTLLanguageVersion)((3 << 16) | 1);
+@@ -49,12 +50,16 @@
+ 
+ // libSystem's sys_dcache_flush only cleans (the Mali here is not cache-coherent with the CPU and the GPU's writes must not be shadowed by stale
+ // lines: measured on the board, a surface the CPU had written and "flushed" read back stale after the GPU wrote it): clean AND invalidate to the
+-// point of coherency, DC CIVAC by line (EL0 may: SCTLR_EL1.UCI; the line size from CTR_EL0, readable through UCT).
++// point of coherency, DC CIVAC by line.
++// XNU enables SCTLR_EL1.UCI but not UCT, so EL0 may execute DC CIVAC yet may
++// not read CTR_EL0; the read is an undef instruction, not a recoverable fault.
++// Ask the kernel for the architectural line size instead (xaga GPU-PORT-GUIDE).
+ // Defined here with libSystem's name: the bridge's own references (its self-test, the surface flushes) resolve to this one in the linked image.
+ extern "C" void sys_dcache_flush(void *start, size_t length) {
+- uint64_t ctr;
+- __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+- const size_t line = 4u << ((ctr >> 16) & 0xf);
++ size_t line = 64;
++ size_t line_size = 0;
++ if (sysctlbyname("hw.cachelinesize", NULL, &line_size, NULL, 0) == 0 && line_size >= 16 && line_size <= 256)
++  line = line_size;
+  // Only the writable pages of the range: DC CIVAC on a page that is unmapped or mapped read-only (an IOSurface another process made, mapped coherent and read-only,
+  // which SpringBoard draws from while it makes the snapshots of the apps) is a data abort in this task, and the signal 11 ended SpringBoard over and over right
+  // after it started (the second start of a Data volume that had no snapshots). Such a page holds no stale line to clean.

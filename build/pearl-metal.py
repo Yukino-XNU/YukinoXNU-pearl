@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Build the pinned Pearl Metal runtime; outputs stay local, no device publication."""
-import argparse,hashlib,io,json,os,shutil,subprocess,tarfile
+import argparse,hashlib,io,json,os,shutil,subprocess,tarfile,tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 RUNTIME='720ef1ce9ae2a2068999a8675717418b9416283e'
@@ -71,11 +71,26 @@ def main():
  if args.bridge_only:return
  bundle=work/'NativeMaliMetal.bundle';bundle.mkdir(exist_ok=True)
  frontend=frozen/'metal-plugin/frontend'
- run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',ROOT/'build/pearl-metal/CoreImageCompat.mm',frontend/'NativeBridgeMetalFrontend.mm','-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'NativeMaliMetal'])
+ frontend_patch=ROOT/'build/pearl-metal/0001-sync-host-alpha-textures.patch'
+ frontend_cache_patch=ROOT/'build/pearl-metal/0002-userspace-cache-line-size.patch'
+ frontend_source=work/'NativeBridgeMetalFrontend.mm'
+ with tempfile.TemporaryDirectory(dir=work) as tmp:
+  # EL0 cannot read CTR_EL0 on this XNU (SCTLR_EL1.UCT is clear). Apply the
+  # cache-line-size fix first, then the surface-sync patch, so both hunks land
+  # on the same pinned upstream file.
+  cache_staged=Path(tmp)/('cache-'+frontend_source.name)
+  run(['patch','--batch','--fuzz=0','-o',cache_staged,frontend/frontend_source.name,frontend_cache_patch])
+  staged=Path(tmp)/frontend_source.name
+  run(['patch','--batch','--fuzz=0','-o',staged,cache_staged,frontend_patch])
+  staged.replace(frontend_source)
+ run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',ROOT/'build/pearl-metal/CoreImageCompat.mm',frontend_source,'-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'NativeMaliMetal'])
  import plistlib
  (bundle/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.pearl.NativeMaliMetal','CFBundleExecutable':'NativeMaliMetal','CFBundlePackageType':'BNDL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','NSPrincipalClass':'NativeMaliMetalDevice','MinimumOSVersion':'16.0'}))
  record['plugin']={str(p.relative_to(bundle)):{'bytes':p.stat().st_size,'sha256':digest(p)} for p in sorted(bundle.iterdir())}
  record['plugin_adapter_sha256']=digest(ROOT/'build/pearl-metal/Plugin.mm')
+ record['frontend_patch_sha256']=digest(frontend_patch)
+ record['frontend_cache_patch_sha256']=digest(frontend_cache_patch)
+ record['frontend_source_sha256']=digest(frontend_source)
  record['coreimage_adapter_sha256']=digest(ROOT/'build/pearl-metal/CoreImageCompat.mm')
  record['metal_options_sha256']=digest(ROOT/'build/pearl-metal/options.h')
  record['plugin_phase_header_sha256']=digest(ROOT/'build/pearl-metal/phase.h')
