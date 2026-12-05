@@ -1,6 +1,6 @@
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -835,8 +835,8 @@
+@@ -835,13 +835,20 @@
   */
  bool yukino_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode, unsigned reason_namespace, uint64_t reason_code);
  
@@ -9,9 +9,24 @@
 +static bool
 +yukino_user_log(const char *kind, const char *name, int pid, int sig, uint64_t code, uint64_t subcode, unsigned reason_namespace, uint64_t reason_code)
  {
- 	int enabled=0;static unsigned reports,ui_reports;
+-	int enabled=0;static unsigned reports,ui_reports;
++	int enabled=0;
++	static unsigned reports, ui_reports, poster_reports, migration_reports;
  	if(!PE_parse_boot_argn("yukino-crash-log",&enabled,sizeof(enabled)) || enabled!=1)return false;
-@@ -852,10 +852,11 @@
+-	int ui=!strcmp(name,"SpringBoard") || !strcmp(name,"backboardd");
+-	if(__atomic_fetch_add(ui ? &ui_reports:&reports,1,__ATOMIC_RELAXED)>=(ui ? 32U:16U))return false;
++	int ui = !strcmp(name, "SpringBoard") || !strcmp(name, "backboardd");
++	/* Keep wallpaper-editor traps visible after unrelated service churn. */
++	unsigned *budget = ui ? &ui_reports : &reports;
++	if (!strcmp(name, "PosterBoard"))
++		budget = &poster_reports;
++	else if (!strcmp(name, "com.apple.datami") || !strcmp(name, "datamigrator"))
++		budget = &migration_reports;
++	if (__atomic_fetch_add(budget, 1, __ATOMIC_RELAXED) >= (ui ? 32U : 16U)) return false;
+ 	thread_t thread = current_thread();
+ 	task_t task = current_task();
+ 	arm_saved_state_t *ss = find_user_regs(thread);
+@@ -852,10 +859,11 @@
  		slide = sr->sr_slide;
  		vm_shared_region_deallocate(sr);
  	}
@@ -26,7 +41,7 @@
  		extern void yukino_ui_crash(const char *,int,int,uint64_t,uint64_t,uint64_t,uint64_t,
  		    uint64_t,uint64_t,uint64_t,unsigned,uint64_t);
  		yukino_ui_crash(name,pid,sig,code,subcode,slide,mh,valid ? get_saved_state_pc(ss):0,
-@@ -865,12 +866,12 @@
+@@ -865,12 +873,12 @@
  		return true;
  	}
  	uint64_t fp = get_saved_state_fp(ss);
@@ -41,7 +56,7 @@
  	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
  		uint64_t frame[2];
  		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
-@@ -884,6 +885,20 @@
+@@ -884,6 +892,20 @@
  	}
  	printf("%s\n", line);
  	return true;
@@ -147,3 +162,34 @@
  	if (kern_result == KERN_SUCCESS && !truncated_timeout) {
  		return 0;
  	} else if (kern_result == KERN_SUCCESS && truncated_timeout) {
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -4785,6 +4785,28 @@
+ 	}
+ #endif /* CONFIG_SECLUDED_MEMORY */
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	/* Report only registry files already opened by LaunchServices. */
++	if (p != PROC_NULL && !strcmp(p->p_comm, "lsd") && vnode_vtype(vp) == VREG) {
++		const char *name = vnode_getname(vp);
++		const char *suffix = name ? strrchr(name, '.') : NULL;
++		bool registry_store = suffix && !strcmp(suffix, ".csstore");
++		if (name) {
++			vnode_putname(name);
++		}
++		int trace = 0;
++		static unsigned registry_open_reports;
++		if (registry_store && PE_parse_boot_argn("yukino-crash-log", &trace, sizeof(trace)) &&
++		    trace == 1 && __atomic_fetch_add(&registry_open_reports, 1, __ATOMIC_RELAXED) < 16U) {
++			char path[MAXPATHLEN];
++			int length = sizeof(path);
++			if (vn_getpath(vp, path, &length) == 0) {
++				printf("PearlRegistry: opened pid=%d path=%s\n", proc_getpid(p), path);
++			}
++		}
++	}
++#endif
++
+ 	vnode_put(vp);
+ 
+ 	/*

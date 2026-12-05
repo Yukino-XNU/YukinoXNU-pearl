@@ -1,17 +1,19 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -2139,6 +2139,10 @@
+@@ -2139,6 +2139,12 @@
  	int i;
  	int itercount = 0;
  	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
 +#if defined(YUKINO_EXPERIMENTAL_CLANG)
 +	const char *pearl_exec_target = NULL;
 +	static unsigned pearl_exec_reports;
++	static unsigned pearl_weather_exec_reports;
++	unsigned *pearl_exec_budget = &pearl_exec_reports;
 +#endif
  
  	/*
  	 * For exec, the translock needs to be taken on old proc and not
-@@ -2157,6 +2161,26 @@
+@@ -2157,6 +2163,31 @@
  	if (error) {
  		goto bad_notrans;
  	}
@@ -26,9 +28,14 @@
 +		pearl_exec_target = "pearl-system-apps";
 +	} else if (!strcmp(excpath, "/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/com.apple.datamigrator")) {
 +		pearl_exec_target = "com.apple.datamigrator";
++	} else if (!strcmp(excpath, "/Applications/Weather.app/PlugIns/WeatherPoster.appex/WeatherPoster") ||
++	    !strcmp(excpath, "/System/Library/AppPlaceholders/Weather.app/PlugIns/WeatherPoster.appex/WeatherPoster")) {
++		pearl_exec_target = "WeatherPoster";
++		pearl_exec_budget = &pearl_weather_exec_reports;
 +	}
 +	if (pearl_exec_target != NULL) {
-+		if (__atomic_fetch_add(&pearl_exec_reports, 1, __ATOMIC_RELAXED) < 64) {
++		const unsigned limit = pearl_exec_budget == &pearl_weather_exec_reports ? 16 : 64;
++		if (__atomic_fetch_add(pearl_exec_budget, 1, __ATOMIC_RELAXED) < limit) {
 +			printf("PearlExec: image begin target=%s pid=%d\n", pearl_exec_target, proc_getpid(p));
 +		} else {
 +			pearl_exec_target = NULL;
@@ -38,7 +45,7 @@
  
  	/* Use excpath, which contains the copyin-ed exec path */
  	DTRACE_PROC1(exec, uintptr_t, excpath);
-@@ -2304,6 +2328,11 @@
+@@ -2304,6 +2335,11 @@
  	proc_transend(p, 0);
  
  bad_notrans:
@@ -50,7 +57,7 @@
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -4593,6 +4622,17 @@
+@@ -4593,6 +4629,17 @@
  		psignal_with_reason(p, SIGKILL, exec_failure_reason);
  		exec_failure_reason = NULL;
  	}

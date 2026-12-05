@@ -486,7 +486,8 @@ struct usb_softc {
 	uint8_t line_coding[7];
 	uint32_t line_coding_valid;
 	uint64_t log_pos;
-	uint64_t log_file_pos;
+	uint64_t log_file_pos;   /* console ring cursor */
+	uint64_t log_file_off;   /* append offset in the HFS file */
 	uint64_t raw_committed;
 	uint64_t raw_write_pos;
 	uint32_t raw_valid;
@@ -561,6 +562,8 @@ static int apple_version_done;
 #define APPLE_LOCKDOWN_PORT 62078
 #define APPLE_AFC_PORT 62079
 #define APPLE_AFC2_PORT 62080
+#define APPLE_SSH_PORT 22
+#define APPLE_SSH_BANNER "SSH-2.0-PearlUSB\r\n"
 #define AFC_MARKER_PATH "/iTunes_Control/iTunes/i4tools2.acc"
 static const char afc_marker_data[] = "i4tools\n";
 #define AFC_HEADER_SIZE 40
@@ -574,6 +577,7 @@ struct apple_conn {
     uint16_t synack_muxrx;
     uint8_t active;
     uint8_t synack_wait;
+    uint8_t ssh_banner_sent;
     uint8_t afc_rx[AFC_RX_BUF_SIZE];
     uint32_t afc_rx_len;
 };
@@ -2931,7 +2935,7 @@ static int
 apple_service_port(uint16_t dport)
 {
     return dport == APPLE_LOCKDOWN_PORT || dport == APPLE_AFC_PORT ||
-        dport == APPLE_AFC2_PORT;
+        dport == APPLE_AFC2_PORT || dport == APPLE_SSH_PORT;
 }
 
 static void
@@ -3014,17 +3018,34 @@ apple_rx(const uint8_t *data, uint32_t len)
                             printf("PEARL APPLE: tcp data len=%u head=%02x%02x%02x%02x\n",
                                 pl, payload[0], n > 1 ? payload[1] : 0,
                                 n > 2 ? payload[2] : 0, n > 3 ? payload[3] : 0);
-                            if (dport == APPLE_LOCKDOWN_PORT)
+                            if (dport == APPLE_LOCKDOWN_PORT) {
                                 apple_lockdown_reply(c, payload, pl, seq, pl,
                                     mux_rx);
-                            else
+                            } else if (dport == APPLE_SSH_PORT) {
+                                if (c) {
+                                    c->host_seq = seq + pl;
+                                    if (!c->ssh_banner_sent) {
+                                        static const char banner[] = APPLE_SSH_BANNER;
+                                        apple_send_tcp(c->sport, c->dport,
+                                            &c->mux_tx, 0x18, c->dev_seq,
+                                            seq + pl, (const uint8_t *)banner,
+                                            sizeof(banner) - 1, mux_rx);
+                                        c->dev_seq += sizeof(banner) - 1;
+                                        c->ssh_banner_sent = 1;
+                                        printf("PEARL APPLE: ssh banner sent sport=%u len=%u\n",
+                                            c->sport, pl);
+                                    }
+                                }
+                            } else {
                                 afc_rx(c, payload, pl, seq, pl, mux_rx);
+                            }
                         }
                         if ((flags & 0x01) && c) {
                             apple_send_tcp(c->sport, c->dport, &c->mux_tx,
                                 0x11, c->dev_seq, seq + pl + 1, NULL, 0,
                                 mux_rx);
-                            c->dev_seq++;
+                            if (dport != APPLE_SSH_PORT)
+                                c->dev_seq++;
                             apple_conn_reset(c);
                         }
                     }
@@ -3421,6 +3442,28 @@ shell_chmod(const char *path, unsigned mode)
     VATTR_SET(&va, va_uid, 0);
     VATTR_SET(&va, va_gid, 0);
     error = vnode_setattr(vp, &va, ctx);
+    vnode_put(vp);
+    return error;
+}
+
+/* Recovery helper: give a restored system database the mobile owner and the
+ * 0660 mode its daemon expects. The shell otherwise owns uploads as root. */
+static int
+shell_own_mobile(const char *path)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int error = vnode_lookup(path, 0, &vp, ctx);
+    if (error)
+        return error;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_SET(&va, va_uid, 501);
+    VATTR_SET(&va, va_gid, 501);
+    VATTR_SET(&va, va_mode, 0660);
+    error = vnode_setattr(vp, &va, ctx);
+    if (!error)
+        error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
     vnode_put(vp);
     return error;
 }
@@ -4042,7 +4085,7 @@ shell_execute(char *line)
     if (!*line)
         return 0;
     if (!strcmp(line, "help")) {
-        shell_puts("PEARL shell: help echo cat put putbatch quiet loud trace mv mkdir rm chmod sync usbstat\n");
+        shell_puts("PEARL shell: help echo cat put putbatch quiet loud trace mv mkdir rm chmod own sync usbstat\n");
         return 0;
     }
 #if MACH_KDP && CONFIG_KDP_INTERACTIVE_DEBUGGING
@@ -4154,6 +4197,14 @@ shell_execute(char *line)
         while (*path == ' ')
             path++;
         int error = shell_chmod(path, (unsigned)shell_parse_uint(mode_s, 8));
+        shell_printf(error ? "ERR %d\n" : "OK\n", error);
+        return error;
+    }
+    if (!strncmp(line, "own ", 4)) {
+        const char *path = line + 4;
+        while (*path == ' ')
+            path++;
+        int error = shell_own_mobile(path);
         shell_printf(error ? "ERR %d\n" : "OK\n", error);
         return error;
     }
@@ -4328,10 +4379,19 @@ usb_log_file_open(void)
 		return;
 	for (unsigned i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
 		vnode_t vp = NULL;
-		errno_t error = vnode_open(paths[i], O_WRONLY | O_APPEND | O_CREAT,
+		errno_t error = vnode_open(paths[i], O_WRONLY | O_CREAT,
 		    0644, 0, &vp, ctx);
 		if (error == 0 && vp) {
+			struct vnode_attr va;
+			VATTR_INIT(&va);
+			VATTR_WANTED(&va, va_data_size);
+			if (vnode_getattr(vp, &va, ctx) != 0 ||
+			    !VATTR_IS_SUPPORTED(&va, va_data_size) || va.va_data_size < 0) {
+				(void)vnode_close(vp, FWRITE, ctx);
+				continue;
+			}
 			usb.log_vp = vp;
+			usb.log_file_off = (uint64_t)va.va_data_size;
 			static const char banner[] = "\n===== YukinoXNU boot =====\n";
 			usb_log_file_write(banner, sizeof(banner) - 1);
 			printf("PEARL USB: persistent console log at %s\n", paths[i]);
@@ -4353,7 +4413,7 @@ usb_log_file_write(const char *data, uint32_t len)
 
 	if (!usb.log_vp || !len)
 		return;
-	uio = uio_create(1, usb.log_file_pos, UIO_SYSSPACE, UIO_WRITE);
+	uio = uio_create(1, usb.log_file_off, UIO_SYSSPACE, UIO_WRITE);
 	if (!uio)
 		return;
 	if (uio_addiov(uio, (user_addr_t)(uintptr_t)data, len) != 0) {
@@ -4363,7 +4423,7 @@ usb_log_file_write(const char *data, uint32_t len)
 	ctx = vfs_context_current();
 	if (VNOP_WRITE(usb.log_vp, uio, 0, ctx) == 0) {
 		resid = uio_resid(uio);
-		usb.log_file_pos += len - (uint32_t)resid;
+		usb.log_file_off += len - (uint32_t)resid;
 	}
 	uio_free(uio);
 }
@@ -4944,4 +5004,3 @@ pearl_usb_probe(void)
 		yukino_ui_wifi("USB poll thread failed");
 	}
 }
-

@@ -7,6 +7,7 @@
 #define PEARL_DYLD_INTERPOSE (1U << 6)
 #define PEARL_DYLD_UI_FLAGS (PEARL_DYLD_PATH_ENV | PEARL_DYLD_INTERPOSE)
 #define PEARL_POSTER_DIAGNOSTIC_LIBRARY "/usr/lib/pearl/libpearl-wallpaper-live61.dylib"
+#define PEARL_WALLPAPER_DIAGNOSTIC_LIBRARY "/usr/lib/pearl/libpearl-wallpaper-diag.dylib"
 
 enum pearl_dyld_reason {
     PEARL_DYLD_ALLOWED, PEARL_DYLD_NOT_IOS, PEARL_DYLD_DISABLED,
@@ -49,10 +50,13 @@ static inline int pearl_dyld_program(const char *path)
         "/usr/sbin/mediaserverd",
         "/Applications/PosterBoard.app/PosterBoard",
         "/Applications/PaperBoard.app/PaperBoard",
-        "/System/Library/CoreServices/SpringBoard.app/SpringBoard"
+        "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+        "/usr/libexec/sharingd",
+        "/usr/libexec/atc",
+        "/Applications/Preferences.app/Preferences"
     };
     if(!path)return -1;
-    for(unsigned i=0;i<4;++i){
+    for(unsigned i=0;i<7;++i){
         const char *a=path,*b=names[i];
         while(*a && *a==*b){++a;++b;}
         if(!*a && !*b)return (int)i;

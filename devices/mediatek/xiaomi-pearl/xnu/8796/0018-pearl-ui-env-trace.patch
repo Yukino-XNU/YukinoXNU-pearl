@@ -8,7 +8,7 @@
  #include <sys/filedesc.h>
  #include <sys/kernel.h>
  #include <sys/proc_internal.h>
-@@ -5817,6 +5818,60 @@
+@@ -5817,6 +5818,92 @@
  	}
  #endif
  
@@ -20,11 +20,13 @@
 +		static const char *const programs[] = {
 +			"/usr/sbin/mediaserverd", "/Applications/PosterBoard.app/PosterBoard",
 +			"/Applications/PaperBoard.app/PaperBoard",
-+			"/System/Library/CoreServices/SpringBoard.app/SpringBoard"
++			"/System/Library/CoreServices/SpringBoard.app/SpringBoard",
++			"/usr/libexec/sharingd", "/usr/libexec/atc",
++			"/Applications/Preferences.app/Preferences", "/usr/libexec/lsd-noinject"
 +		};
-+		static unsigned reports[4];
++		static unsigned reports[8];
 +		const char *path = imgp->ip_strings + strlen(EXECUTABLE_KEY);
-+		for (unsigned i = 0; i < 4; ++i) {
++		for (unsigned i = 0; i < 8; ++i) {
 +			if (strcmp(path, programs[i])) continue;
 +			static const char key[] = "DYLD_INSERT_LIBRARIES=";
 +			const char *env = imgp->ip_endargv;
@@ -34,12 +36,17 @@
 +			bool present = env < imgp->ip_strendp;
 +			int requested = 0;
 +			PE_parse_boot_argn("pearl-ui-inject", &requested, sizeof(requested));
++			/* Mode 2 includes the read-only SpringBoard probe. */
++			bool inject = requested == 1 || requested == 2;
++			static const char statusbar[] = "/usr/lib/pearl/libpearl-statusbar.dylib";
 +			const char *setting = i == 3 ?
 +				"DYLD_INSERT_LIBRARIES=/usr/lib/pearl/libpearl-statusbar.dylib" :
-+				"DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY;
++				(i >= 4 ?
++					"DYLD_INSERT_LIBRARIES=" PEARL_WALLPAPER_DIAGNOSTIC_LIBRARY :
++					"DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY);
 +			const char *library = i == 3 ?
-+				"/usr/lib/pearl/libpearl-statusbar.dylib" : PEARL_POSTER_DIAGNOSTIC_LIBRARY;
-+			bool expected = present && pearl_dyld_insert_contains(env, library);
++				statusbar : (i >= 4 ? PEARL_WALLPAPER_DIAGNOSTIC_LIBRARY :
++					PEARL_POSTER_DIAGNOSTIC_LIBRARY);
 +			/* A missing optional dylib must not make a signed UI process fail
 +			 * to exec after the scoped dyld policy begins honoring insertions. */
 +			vnode_t library_vnode = NULL;
@@ -48,8 +55,33 @@
 +				library_file = vnode_vtype(library_vnode) == VREG;
 +				vnode_put(library_vnode);
 +			}
++			/* The lab probe is optional too. Never add a missing second
++			 * library to the insert list of either wallpaper process. */
++			static const char with_probe[] = "DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY
++			    ":" PEARL_WALLPAPER_DIAGNOSTIC_LIBRARY;
++			if (!present && inject && library_file && (i == 1 || i == 2) &&
++			    imgp->ip_argspace >= (int)sizeof(with_probe)+3*new_ptr_size-1 &&
++			    !vnode_lookup(PEARL_WALLPAPER_DIAGNOSTIC_LIBRARY,
++			        VNODE_LOOKUP_NOFOLLOW, &library_vnode, vfs_context_current())) {
++				if (vnode_vtype(library_vnode) == VREG)
++					setting = with_probe;
++				vnode_put(library_vnode);
++			}
++			/* Read the active wallpaper from the original SpringBoard
++			 * context only on explicitly requested lab boots. Keep any
++			 * existing status-bar configuration and exec env intact. */
++			if (i == 3 && !present && requested == 2 && !library_file &&
++			    !vnode_lookup(PEARL_POSTER_DIAGNOSTIC_LIBRARY,
++			        VNODE_LOOKUP_NOFOLLOW, &library_vnode, vfs_context_current())) {
++				if ((library_file = vnode_vtype(library_vnode) == VREG)) {
++					library = PEARL_POSTER_DIAGNOSTIC_LIBRARY;
++					setting = "DYLD_INSERT_LIBRARIES=" PEARL_POSTER_DIAGNOSTIC_LIBRARY;
++				}
++				vnode_put(library_vnode);
++			}
++			bool expected = present && pearl_dyld_insert_contains(env, library);
 +			bool added = false;
-+			if (!present && requested == 1 && library_file &&
++			if (!present && inject && library_file &&
 +			    imgp->ip_argspace >= (int)strlen(setting)+1+3*new_ptr_size-1) {
 +				error = exec_add_user_string(imgp, CAST_USER_ADDR_T(setting), UIO_SYSSPACE, TRUE);
 +				if (error) goto bad;

@@ -20,6 +20,7 @@ extern void ml_io_unmap(vm_offset_t, vm_size_t);
 static const unsigned domain_offsets[] = { 0x3c10U, 0x3d30U, 0x3e50U };
 
 void pearl_cpufreq_probe(void);
+void pearl_cpufreq_lock_max(void);
 
 static void
 log_domain(unsigned domain, const volatile uint32_t *registers)
@@ -69,6 +70,67 @@ log_domain(unsigned domain, const volatile uint32_t *registers)
             "%s%u", i ? " " : "", table[i]);
     }
     printf("PearlCPUFreq: domain=%u opp-count=%u lut-mhz=%s\n", domain, count, frequencies);
+}
+
+/* Test-only policy: lock every CPUFreq domain at its highest LUT OPP.
+ * Dynamic scaling/thermal policy is intentionally left for a later driver. */
+void
+pearl_cpufreq_lock_max(void)
+{
+    vm_offset_t page = io_map(CPUFREQ_PAGE, CPUFREQ_PAGE_SIZE, VM_WIMG_IO,
+        VM_PROT_READ | VM_PROT_WRITE, true);
+    if (!page) {
+        printf("PearlCPUFreqLock: controller mapping failed\n");
+        return;
+    }
+    for (unsigned domain = 0; domain < sizeof(domain_offsets) / sizeof(domain_offsets[0]); ++domain) {
+        const volatile uint32_t *r = (const volatile uint32_t *)(page + domain_offsets[domain]);
+        uint32_t enabled = r[CPUFREQ_ENABLE / sizeof(*r)];
+        uint32_t status = r[CPUFREQ_STATUS / sizeof(*r)];
+        unsigned count = 0;
+        for (; count < CPUFREQ_LUT_ROWS; ++count) {
+            uint32_t row = r[count];
+            unsigned mhz = row & CPUFREQ_LUT_FREQ_MASK;
+            if (row == UINT32_MAX || !mhz) break;
+            if (count && mhz == (r[count - 1] & CPUFREQ_LUT_FREQ_MASK)) break;
+        }
+        if (!count) {
+            printf("PearlCPUFreqLock: domain=%u LUT unavailable enable=%08x status=%08x\n",
+                domain, enabled, status);
+            continue;
+        }
+        /* LUT row 0 is the highest OPP on this cpufreq-hw. */
+        unsigned max_opp = 0;
+        unsigned max_mhz = r[max_opp] & CPUFREQ_LUT_FREQ_MASK;
+        uint32_t before = r[CPUFREQ_REQUEST / sizeof(*r)];
+        if ((enabled & status & 1U) == 0) {
+            /* The big clusters are left disabled by the boot chain. Try to
+             * enable the cpufreq-hw domain before requesting its top OPP. */
+            uint32_t want = enabled | 1U;
+            ((volatile uint32_t *)r)[CPUFREQ_ENABLE / sizeof(*r)] = want;
+            __asm__ volatile("dsb sy" ::: "memory");
+            enabled = r[CPUFREQ_ENABLE / sizeof(*r)];
+            status = r[CPUFREQ_STATUS / sizeof(*r)];
+            printf("PearlCPUFreqLock: domain=%u enable write %08x -> enable=%08x status=%08x\n",
+                domain, want, enabled, status);
+        }
+        if ((enabled & status & 1U) == 0) {
+            printf("PearlCPUFreqLock: domain=%u disabled after enable enable=%08x status=%08x request=%u max=%u\n",
+                domain, enabled, status, before, max_opp);
+            continue;
+        }
+        if (before == max_opp) {
+            printf("PearlCPUFreqLock: domain=%u already max request=%u mhz=%u\n",
+                domain, before, max_mhz);
+            continue;
+        }
+        ((volatile uint32_t *)r)[CPUFREQ_REQUEST / sizeof(*r)] = max_opp;
+        __asm__ volatile("dsb sy" ::: "memory");
+        uint32_t after = r[CPUFREQ_REQUEST / sizeof(*r)];
+        printf("PearlCPUFreqLock: domain=%u request %u -> %u max-opp=%u max-mhz=%u readback=%u\n",
+            domain, before, max_opp, max_opp, max_mhz, after);
+    }
+    ml_io_unmap(page, CPUFREQ_PAGE_SIZE);
 }
 
 void

@@ -6,6 +6,7 @@
 #include <lk/xnu_trace.h>
 #include <lk/ios_identity.h>
 #include <lk/log.h>
+#include <lk/pearl_gpu_memory.h>
 
 _Static_assert(sizeof(struct lk_xnu_boot_args) <= LK_XNU_ADT_OFFSET, "boot_args before ADT");
 _Static_assert(LK_XNU_TRACE_OFFSET >= sizeof(struct lk_xnu_boot_args) &&
@@ -50,6 +51,13 @@ static int argument(const char *command,const char *wanted)
     return 0;
 }
 static int ios_mode(const char *command){return argument(command,"yukino-ios-userland=1");}
+static int gpu_arena_required(const char *command)
+{
+    /* The driver defaults mali_low to one. Keep that default coupled to the
+     * reservation even when a payload omits the older gpu_low switch. */
+    return argument(command,"gpu_low=1") ||
+        (argument(command,"mali_gpu=1") && !argument(command,"mali_low=0"));
+}
 enum {
     TREE_STAGE_GENERIC,
     TREE_STAGE_ROOT,
@@ -110,6 +118,12 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         lk_adt_property(&w, "dram-size", &env->actual_ram, sizeof(env->actual_ram)) ||
         lk_adt_property(&w, "psci-method", &method, sizeof(method)) ||
         (env->random_seed && lk_adt_property(&w, "random-seed", env->random_seed, 64))) return -1;
+    if (gpu_arena_required(command)) {
+        unsigned char arena[16];
+        put64(arena, PEARL_GPU_MEMORY_BASE);
+        put64(arena + 8, PEARL_GPU_MEMORY_BYTES);
+        if (lk_adt_property(&w, PEARL_GPU_MEMORY_PROPERTY, arena, sizeof(arena))) return -1;
+    }
     tree_stage = TREE_STAGE_IOS_ASMB;
     if(ios_mode(command)){
         lk_u32 scale=3;
@@ -324,8 +338,19 @@ void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
     if(env->actual_ram>~(lk_u64)0-dram_base){blocked(boot,LK_XNU_INVALID,"Hardware RAM size overflow");return;}
     lk_u64 hardware_end=dram_base+env->actual_ram;
     lk_u64 base, window = 0;
+    /* The Pearl Mali driver keeps its GPU-visible, uncached arena at
+     * 0x330000000..0x33c000000 (192 MiB). Reserve it from LK and stop
+     * XNU's memSize below it, so the VM never hands those pages to userland. */
+    const lk_u64 gpu_low_base = PEARL_GPU_MEMORY_BASE;
+    const lk_u64 gpu_low_end  = PEARL_GPU_MEMORY_END;
+    int gpu_low = gpu_arena_required(payload.command_line);
+    if (gpu_low &&
+        lk_memory_claim(map, (struct lk_memory_range){gpu_low_base, gpu_low_end - gpu_low_base})) {
+        blocked(boot, LK_XNU_NO_MEMORY, "GPU low window is not a free RAM range"); return;
+    }
+    lk_u64 xnu_limit = gpu_low ? gpu_low_base : hardware_end;
     lk_u64 minimum_window = (image.size + tail + 16 * 1024 * 1024 + LK_XNU_BASE_ALIGN - 1) & ~(LK_XNU_BASE_ALIGN - 1);
-    if (lk_memory_find(map, minimum_window, LK_XNU_BASE_ALIGN, LK_XNU_BASE_ALIGN, hardware_end, &base)) {
+    if (lk_memory_find(map, minimum_window, LK_XNU_BASE_ALIGN, LK_XNU_BASE_ALIGN, xnu_limit, &base)) {
         blocked(boot, LK_XNU_NO_MEMORY, "No safe RAM range for XNU and boot data"); return;
     }
     /* Default profiles use one contiguous range. Sparse profiles describe
@@ -342,6 +367,7 @@ void lk_xnu_prepare(struct lk_memory_map *map, struct lk_memory_range source,
         }
     }
     if(window>hardware_end-base)window=hardware_end-base;
+    if(gpu_low && window>xnu_limit-base)window=xnu_limit-base;
     if (window > ~(lk_u64)0 - image.virtual_base) window = ~(lk_u64)0 - image.virtual_base;
     window &= ~(LK_XNU_BASE_ALIGN - 1);
     if (window < image.size + tail) { blocked(boot, LK_XNU_NO_MEMORY, "XNU virtual memory window overflow"); return; }

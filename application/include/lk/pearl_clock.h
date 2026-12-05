@@ -2,18 +2,14 @@
 #pragma once
 #include <lk/types.h>
 
-/* MT6895 register facts from Pearl's captured gpufreq / dvfsrc DT nodes.
+/* MT6895 register facts from Pearl's captured gpufreq DT node.
  * One 4 KiB page contains both advertised 0x400-byte PLL windows. */
 #define PEARL_CLOCK_PLL_BASE 0x13fa0000UL
 #define PEARL_CLOCK_PLL_BYTES 0x1000U
-#define PEARL_CLOCK_GPU_CON0 0x000U
+#define PEARL_CLOCK_GPU_CON0 0x008U
 #define PEARL_CLOCK_GPU_CON1 0x00cU
-#define PEARL_CLOCK_STACK_CON0 0xc00U
+#define PEARL_CLOCK_STACK_CON0 0xc08U
 #define PEARL_CLOCK_STACK_CON1 0xc0cU
-#define PEARL_CLOCK_DVFSRC_BASE 0x1c00f000UL
-#define PEARL_CLOCK_DVFSRC_BYTES 0x1000U
-/* MT6895 uses the mt6983 register layout, not the older 0xd44 layout. */
-#define PEARL_CLOCK_DVFSRC_CURRENT 0x5f0U
 
 /* Configured PLL output, not a frequency-meter reading. The caller must
  * retain raw control/mux words and check power before interpreting it. */

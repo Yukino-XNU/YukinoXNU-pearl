@@ -1125,6 +1125,21 @@ bsd_init(void)
 	if (pearl_boot_progress) pearl_boot_progress(80);
 }
 
+static int
+pearl_no_init_requested(void)
+{
+	int requested = 0;
+	if (PE_parse_boot_argn("yukino-no-init", &requested,
+	    sizeof(requested)) && requested == 1)
+		return 1;
+	vnode_t vp = NULLVP;
+	if (vnode_lookup("/private/var/tmp/pearl-no-init", 0, &vp,
+	    vfs_context_current()) != 0)
+		return 0;
+	vnode_put(vp);
+	return 1;
+}
+
 void
 bsdinit_task(void)
 {
@@ -1163,7 +1178,11 @@ bsdinit_task(void)
 	bsd_init_kprintf("bsd_do_post - done");
 
 	if (pearl_boot_progress) pearl_boot_progress(100);
-	load_init_program(p);
+	if (pearl_no_init_requested()) {
+		bsd_init_kprintf("pearl: no-init marker present; launchd skipped\n");
+	} else {
+		load_init_program(p);
+	}
 	lock_trace = 1;
 }
 

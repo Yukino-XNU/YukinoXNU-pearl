@@ -36,9 +36,8 @@ int main(void){
  assert(!pearl_clock_pll_khz(0));assert(!pearl_clock_pll_khz(UINT32_MAX));
  assert(!pearl_clock_pll_khz(1));assert(!pearl_clock_pll_khz(0x3fffff));
  /* Reads remain inside the two DT-advertised 0x400-byte windows. */
- assert(PEARL_CLOCK_GPU_CON1+4<=0x400);
- assert(PEARL_CLOCK_STACK_CON0>=0xc00&&PEARL_CLOCK_STACK_CON1+4<=0x1000);
- assert(PEARL_CLOCK_DVFSRC_CURRENT==0x5f0);
+  assert(PEARL_CLOCK_GPU_CON1+4<=0x400);
+  assert(PEARL_CLOCK_STACK_CON0>=0xc00&&PEARL_CLOCK_STACK_CON1+4<=0x1000);
 }
 ''')
 
@@ -62,20 +61,19 @@ static int gpu_powered(struct eb_probe *p){(void)p;++checks;return powered&&(!lo
 static uint64_t mach_absolute_time(void){return now;}
 static void clock_interval_to_deadline(unsigned n,unsigned units,uint64_t *out){assert(n==2000&&units==1);*out=now+n;}
 static vm_offset_t ml_io_map(vm_offset_t p,size_t n){
- ++maps;assert(n==4096);assert(p==PEARL_CLOCK_PLL_BASE||p==PEARL_CLOCK_DVFSRC_BASE);
+  ++maps;assert(n==4096&&p==PEARL_CLOCK_PLL_BASE);
  if(failed_map&&p==PEARL_CLOCK_PLL_BASE)return 0;
  return p;
 }
 static uint32_t rd(vm_offset_t p,unsigned offset){
  ++reads;
  if(p==PEARL_CLOCK_PLL_BASE){
-  assert(offset==0||offset==12||offset==0xc00||offset==0xc0c);
+   assert(offset==8||offset==12||offset==0xc08||offset==0xc0c);
   if(offset==12)return 0x82000000U|2394585U;
   if(offset==0xc0c)return 0x83000000U|1764431U;
   return 1;
  }
- if(p==PEARL_CLOCK_DVFSRC_BASE){assert(offset==0x5f0);return 26;}
- assert(p==0x10000000UL&&(offset==0x50||offset==0x60));return 0;
+  assert(p==0x10000000UL&&(offset==0x50||offset==0x60||offset==0x1f0));return 0;
 }
 static int log_line(const char *format,...){(void)format;++logs;return 0;}
 #define printf log_line
@@ -89,13 +87,13 @@ int main(void){
  assert(!p.clock_busy);
  p.clock_busy=1;observe_clocks(&p);assert(!maps&&!reads);p.clock_busy=0;
  reset();p.uncertain=0;p.clock_top=0x10000000UL;observe_clocks(&p);
- assert(maps==2&&reads==7&&logs==1&&p.clock_samples==1&&p.clock_next==2000);
+  assert(maps==1&&reads==7&&logs==1&&p.clock_samples==1&&p.clock_next==2000);
  assert(!p.clock_busy);
  unsigned before=reads;now=1999;observe_clocks(&p);assert(reads==before&&logs==1);
- now=2000;observe_clocks(&p);assert(maps==2&&logs==2);
+  now=2000;observe_clocks(&p);assert(maps==1&&logs==2);
  p.clock_samples=256;now=4000;observe_clocks(&p);assert(logs==2);
  reset();p=(struct eb_probe){.clock_trace=1};failed_map=1;observe_clocks(&p);
- assert(maps==2&&!reads&&!logs);failed_map=0;now=2000;observe_clocks(&p);assert(maps==3&&logs==1);
+  assert(maps==1&&!reads&&!logs);failed_map=0;now=2000;observe_clocks(&p);assert(maps==2&&logs==1);
  for(unsigned drop=2;drop<=4;++drop){
   reset();p=(struct eb_probe){.clock_trace=1};lost_at=drop;observe_clocks(&p);assert(!logs);
   assert(!p.clock_busy);

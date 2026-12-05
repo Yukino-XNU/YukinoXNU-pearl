@@ -28,6 +28,7 @@
 #include <arm64/proc_reg.h>
 #include <pexpert/arm/protos.h>
 #include <kern/sched_prim.h>
+#include <lk/xnu_console.h>
 #include "pearl_apple_logo.h"
 #if HIBERNATION
 #include <machine/pal_hibernate.h>
@@ -745,6 +746,11 @@ fbcon_newline(void)
 static void
 fbcon_init(void)
 {
+	/* AppleCLCD owns these pixels after the first desktop frame.  Match
+	 * vcputc_options: keep USB logging, and allow text again for a panic. */
+	if (yukino_console_graphics_active() && !panic_active()) {
+		return;
+	}
 	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
 	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
 	fbcon_col = fbcon_row = 0;
@@ -765,7 +771,8 @@ fbcon_transmit_ready(void)
 static void
 fbcon_transmit_data(uint8_t c)
 {
-	if (!fbcon_base || fbcon_quiet) {
+	if (!fbcon_base || fbcon_quiet ||
+	    (yukino_console_graphics_active() && !panic_active())) {
 		return;
 	}
 	if (c == '\r') {

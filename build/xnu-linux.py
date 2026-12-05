@@ -134,9 +134,18 @@ def hid_patches():
     return sorted((ROOT / "platform/common/iohid/1915.140.3").glob("*.patch"))
 
 
+PEARL_HFSX = False
+
+
+def overlay_files(overlay, omit_pearl_diagnostics=False):
+    diagnostics = overlay / "libkern/yukino"
+    return sorted(path for path in overlay.rglob("*") if path.is_file() and not (
+        omit_pearl_diagnostics and path.parent == diagnostics and
+        path.name.startswith("pearl_") and path.suffix == ".inc"))
+
+
 def board_overlay_sources():
-    overlay = selected_device().parent / "xnu/source"
-    return sorted(path for path in overlay.rglob("*") if path.is_file())
+    return overlay_files(selected_device().parent / "xnu/source", PEARL_HFSX)
 
 
 def build_fingerprint():
@@ -153,6 +162,8 @@ def build_fingerprint():
     files += bootstrap_sources()
     files += board_overlay_sources()
     value = hashlib.sha256()
+    if PEARL_HFSX:
+        value.update(b"pearl-hfsx\0")
     for path in files:
         value.update(str(path.relative_to(ROOT)).encode() + b"\0")
         value.update(path.read_bytes())
@@ -272,7 +283,8 @@ def bootstrap(manifest, jobs):
 def prepare_source():
     run([sys.executable, ROOT / "build/fetch-xnu.py"], "xnu-source")
     patches = patch_series()
-    fingerprint = hashlib.sha256((ROOT / "xnu/source.json").read_bytes() +
+    fingerprint = hashlib.sha256((b"pearl-hfsx\0" if PEARL_HFSX else b"") +
+                                 (ROOT / "xnu/source.json").read_bytes() +
                                  json.dumps(native_configuration(str(selected_device())), sort_keys=True).encode() +
                                  b"".join(str(path.relative_to(ROOT)).encode() + b"\0" + path.read_bytes()
                                           for path in patches)).hexdigest()
@@ -303,6 +315,25 @@ def prepare_source():
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.exists() or target.read_bytes() != path.read_bytes():
                 shutil.copy2(path, target)
+            # Native sources may include headers that live beside them in the
+            # device tree; stage those quoted includes next to the source so the
+            # flat libkern/yukino layout still resolves them.
+            pending = [path]
+            seen_headers = set()
+            while pending:
+                current = pending.pop()
+                for line in current.read_text(errors="ignore").splitlines():
+                    stripped = line.strip()
+                    if not stripped.startswith('#include "'):
+                        continue
+                    name = stripped.split('"', 2)[1]
+                    if name in seen_headers:
+                        continue
+                    sibling = path.parent / name
+                    if sibling.is_file():
+                        seen_headers.add(name)
+                        shutil.copy2(sibling, target.parent / name)
+                        pending.append(sibling)
     # Register only after the final device overlay, which can replace files.arm64.
     for executable in (ROOT / "build/linux").glob("*.py"):
         executable.chmod(0o755)
@@ -402,12 +433,8 @@ def apply_source_overlay(source, device_config=None):
             values[match[1]] = match[2]
     overlays = (ROOT / "platform" / values["SOC_VENDOR"] / values["SOC"] / "xnu/source",
                 config.parent / "xnu/source")
-    for overlay in overlays:
-        if not overlay.is_dir():
-            continue
-        for path in sorted(overlay.rglob("*")):
-            if not path.is_file():
-                continue
+    for index, overlay in enumerate(overlays):
+        for path in overlay_files(overlay, PEARL_HFSX and index == 1):
             target = source / path.relative_to(overlay)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
@@ -567,6 +594,7 @@ def finish(kernel, manifest, fingerprint):
          "--report", OUT / "payload.json"], "pack-xnu")
     patches = patch_series()
     receipt = {"success": True, "profile": manifest["profile"], "loader_inspection": layout,
+               "pearl_hfsx_profile": PEARL_HFSX,
                "xnu_source": json.loads((ROOT / "xnu/source.json").read_text()),
                "manifest_sha256": digest(MANIFEST),
                "build_fingerprint": fingerprint,
@@ -586,15 +614,20 @@ def finish(kernel, manifest, fingerprint):
 
 
 def main():
-    global DEVICE_CONFIG, OUT
+    global DEVICE_CONFIG, OUT, PEARL_HFSX
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("tools", "headers", "kernel"))
     parser.add_argument("--jobs", type=int, default=min(os.cpu_count() or 1, 12))
     parser.add_argument("--device-config", type=Path, default=DEVICE_CONFIG,
                         help="device.mk selecting native sources and overlays; auto-selects only if exactly one native product exists")
     parser.add_argument("--out", type=Path, help="isolated build output directory under out/")
+    parser.add_argument("--pearl-hfsx", action="store_true",
+                        help="omit Pearl's generated legacy wallpaper and GPU update overlays")
     args = parser.parse_args()
     DEVICE_CONFIG = (args.device_config or selected_device()).resolve()
+    if args.pearl_hfsx and DEVICE_CONFIG.parent.name != "xiaomi-pearl":
+        parser.error("--pearl-hfsx requires the Xiaomi Pearl device")
+    PEARL_HFSX = args.pearl_hfsx
     if args.stage != "tools":
         native_configuration(str(DEVICE_CONFIG))
     OUT = (args.out or ROOT / "out" / DEVICE_CONFIG.parent.name / "xnu/linux").resolve()

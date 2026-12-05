@@ -68,12 +68,15 @@ int main(void){
  for(unsigned i=0;i<4;++i){
   v.path=paths[i];p.csflags=CS_VALID|CS_PLATFORM_BINARY;
   assert(!query(&p,0,90)&&flags==0x42);assert(!query(&p,2,90)&&flags==0x42);
-  p.csflags=0x22000301; /* live60: valid code without platform identity */
-  assert(!(p.csflags&CS_PLATFORM_BINARY));assert(!query(&p,0,90)&&flags==0x42);
-  p.csflags=CS_VALID;assert(!query(&p,2,90)&&flags==0x42);
+   p.csflags=0x22000301; /* live60: valid code without platform identity */
+   assert(!(p.csflags&CS_PLATFORM_BINARY));assert(!query(&p,0,90)&&flags==0x42);
+   p.csflags=CS_VALID;assert(!query(&p,2,90)&&flags==0x42);
+   enabled=2;assert(!query(&p,0,90)&&flags==0x42&&p.csflags==CS_VALID);
+   assert(!query(&p,4,90)&&!flags);enabled=1;
  }
  unsigned prior=p.csflags;
- enabled=0;assert(!query(&p,0,90)&&!flags);enabled=1;
+ enabled=0;assert(!query(&p,0,90)&&!flags);
+ enabled=3;assert(!query(&p,0,90)&&!flags);enabled=1;
  ios=0;assert(!query(&p,0,90)&&!flags);ios=1;
  for(unsigned f=0;f<8;++f){p.csflags=f;assert(!query(&p,0,90)&&flags==((f&CS_VALID)?0x42:0));}
  p.csflags=CS_PLATFORM_BINARY;assert(!query(&p,0,90)&&!flags);p.csflags=prior;

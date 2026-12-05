@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,6 +7,10 @@
 #include <lk/memu.h>
 #include <lk/xnu_abi.h>
 #include <lk/adt.h>
+#include <lk/pearl_gpu_memory.h>
+#include <sys/mman.h>
+
+static int sparse_fixture;
 
 static void put32(unsigned char *p, lk_u32 v)
 {
@@ -202,6 +207,57 @@ static void loading(void)
     free(arena);
 }
 
+static void gpu_carveout(void)
+{
+    /* Real Pearl physical addresses, with only the small loader destination
+     * mapped in this process. The rest is interval metadata, not host RAM. */
+    const size_t extent = 64 * 1024 * 1024;
+    unsigned char *arena = mmap((void *)0x50000000UL, extent,
+        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    assert(arena != MAP_FAILED);
+    unsigned char *source = arena + 32 * 1024 * 1024;
+    const char *commands[] = {"mali_gpu=1", "mali_gpu=1 gpu_low=1",
+        "mali_gpu=1 mali_low=0", "mali_gpu=0", "nomali_gpu=1", "gpu_low=1"};
+    const int expected[] = {1, 1, 0, 0, 0, 1};
+    sparse_fixture = 1;
+    for (unsigned i = 0; i < sizeof(expected) / sizeof(expected[0]); ++i) {
+        memset(source, 0, 96); kernel(source + 96);
+        const lk_u64 bytes = 1120 + strlen(commands[i]) + 1;
+        memcpy(source, "YUKXNU01", 8); put32(source + 8, 1); put32(source + 12, 96);
+        put64(source + 16, bytes); put64(source + 24, 96); put64(source + 32, 1024);
+        put64(source + 56, 1120); put64(source + 64, strlen(commands[i]) + 1);
+        memcpy(source + 1120, commands[i], strlen(commands[i]) + 1);
+        struct lk_memory_map map = {.banks = {{0x40000000, 0x300000000}}, .bank_count = 1,
+            .reserved = {{0x40000000, 0x10000000}, {(lk_uptr)source, bytes}}, .reserved_count = 2};
+        assert(!lk_memory_finalize(&map));
+        const struct lk_xnu_environment env = {.actual_ram = 0x300000000};
+        struct lk_xnu_boot boot;
+        lk_xnu_prepare(&map, (struct lk_memory_range){(lk_uptr)source, bytes}, &env, &boot);
+        assert(boot.status == LK_XNU_HANDOFF_MISSING);
+        const void *value; lk_u32 size;
+        int absent = lk_adt_lookup((const void *)(lk_uptr)boot.adt, boot.adt_size,
+            "/chosen", PEARL_GPU_MEMORY_PROPERTY, &value, &size);
+        assert(!!absent == !expected[i]);
+        if (expected[i]) {
+            lk_u64 reservation[2]; assert(size == sizeof(reservation));
+            memcpy(reservation, value, size);
+            assert(reservation[0] == PEARL_GPU_MEMORY_BASE && reservation[1] == PEARL_GPU_MEMORY_BYTES);
+            assert(boot.physical_base + boot.memory_size <= PEARL_GPU_MEMORY_BASE);
+        }
+        assert(!lk_adt_lookup((const void *)(lk_uptr)boot.adt, boot.adt_size,
+            "/yukino-memory", "usable-ranges", &value, &size));
+        unsigned overlaps = 0;
+        for (unsigned at = 0; at < size; at += 16) {
+            lk_u64 range[2]; memcpy(range, (const unsigned char *)value + at, sizeof(range));
+            if (range[0] < PEARL_GPU_MEMORY_END && range[0] + range[1] > PEARL_GPU_MEMORY_BASE) ++overlaps;
+        }
+        assert(!!overlaps == !expected[i]);
+    }
+    sparse_fixture = 0;
+    assert(!munmap(arena, extent));
+    puts("Pearl GPU: implicit/default reservation, opt-out, exact tokens and native ADT RAM exclusion passed");
+}
+
 static void dummy(void *context) { (void)context; assert(!"menu must not call boot while preparing/stepping"); }
 static void menu(void)
 {
@@ -227,7 +283,7 @@ volatile struct lk_smp_cpu lk_smp_cpus[LK_SMP_MAX_CPUS];
 void lk_platform_xnu_profile(struct lk_xnu_profile *profile)
 {
     *profile = (struct lk_xnu_profile){.model = "Host fixture", .compatible = "yukino,fixture",
-        .unavailable = "Host fixture platform port missing"};
+        .unavailable = "Host fixture platform port missing", .sparse_memory = sparse_fixture};
 }
 int lk_xnu_arch_check(void) { assert(!"unavailable platform must not arm entry"); return -1; }
 lk_u64 lk_xnu_arch_affinity(void) { return 0; }
@@ -242,6 +298,6 @@ int main(int argc, char **argv)
         return 0;
     }
     assert(argc == 1);
-    parser(); claims(); loading(); menu();
+    parser(); claims(); loading(); gpu_carveout(); menu();
     puts("XNU: bounds, unsupported fixups, atomic claims, BSS, pre-menu load and guarded selection passed");
 }
