@@ -139,6 +139,7 @@ def gui_restore(nodes, build, host_uuid):
     work.mkdir(parents=True,exist_ok=True)
     for name,uid,gid,mode in (
             ('/private/var/containers/Bundle',33,33,0o755),
+            ('/private/var/containers/Bundle/Application',33,33,0o755),
             ('/private/var/containers/Data/System',0,0,0o755),
             ('/private/var/containers/Shared/SystemGroup',0,0,0o755),
             ('/private/var/containers/Temp',0,0,0o755),
@@ -188,7 +189,38 @@ def desktop_state(nodes, work):
     return list(nodes)
 
 
-def assemble(mounts, boot_identity, gui=False, desktop=False, build=None, host_uuid=None):
+def add_bootstrap_prefix(nodes, prefix):
+    """Install a clean, prepared Procursus tree and expose Sileo as a system app."""
+    items, _ = hfs.entries(prefix, root_owned=True)
+    source = {item[4]: item for item in items}
+    sileo_path = '/Applications/Sileo.app'
+    info = source.get(sileo_path+'/Info.plist')
+    if not info or info[0] != 2:
+        raise ValueError('bootstrap must include a real Sileo.app/Info.plist')
+    plist = plistlib.loads(Path(info[5]).read_bytes())
+    if plist.get('CFBundleIdentifier') != 'org.coolstar.SileoStore' or plist.get('CFBundleExecutable') != 'Sileo':
+        raise ValueError('unexpected Sileo bundle identity')
+    for path in ('/usr/bin/bash', '/usr/bin/apt-get', '/usr/bin/dpkg', '/usr/bin/uicache', sileo_path+'/Sileo'):
+        entry = source.get(path)
+        if not entry or entry[0] != 2 or not entry[3] & 0o111:
+            raise ValueError('missing executable in bootstrap: '+path)
+
+    overlay = {}
+    for kind, uid, gid, mode, path, payload, mtime in items:
+        if path == '/var/mobile' or path.startswith('/var/mobile/'):
+            uid = gid = 501
+        target = '/private/var/jb'+(path if path != '/' else '')
+        overlay[target] = (kind, uid, gid, mode, target, payload, mtime)
+        if path == sileo_path or path.startswith(sileo_path+'/'):
+            overlay[path] = (kind, uid, gid, mode, path, payload, mtime)
+    overlap = nodes.keys() & overlay.keys()
+    if overlap:
+        raise ValueError('bootstrap would overwrite an existing image path: '+min(overlap))
+    nodes.update(overlay)
+
+
+def assemble(mounts, boot_identity, gui=False, desktop=False, build=None, host_uuid=None,
+             bootstrap_prefix=None):
     nodes = {}
     for role, prefix in [('OS', ''), ('SystemOS', '/private/preboot/Cryptexes/OS'),
                          ('AppOS', '/private/preboot/Cryptexes/App')]:
@@ -265,6 +297,8 @@ def assemble(mounts, boot_identity, gui=False, desktop=False, build=None, host_u
         target='/Applications/'+rel
         if target not in nodes:
             nodes[target]=(*item[:4], target, *item[5:])
+    if bootstrap_prefix is not None:
+        add_bootstrap_prefix(nodes, bootstrap_prefix)
     for name in list(nodes):
         parent = Path(name).parent.as_posix()
         while parent != '/':
@@ -289,6 +323,8 @@ def main():
     parser.add_argument('--plan-only', action='store_true', help='validate all source entries without creating the image')
     parser.add_argument('--gui', action='store_true', help='prepare restore-created GUI directories and CPU-renderer settings')
     parser.add_argument('--desktop', action='store_true', help='bake development Setup completion preferences into the fresh image')
+    parser.add_argument('--bootstrap-prefix', type=Path,
+                        help='clean Procursus prefix tree containing Sileo.app; installed under /private/var/jb')
     args = parser.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     pin = json.loads((ROOT/'ipsw/source.json').read_text())
@@ -314,12 +350,15 @@ def main():
                     raise ValueError('APFS read-only mount failed: '+role)
                 points[role] = point
             boot_hashes = bootstrap_check(points)
-            items, data, aliases = assemble(points, boot_identity,args.gui,args.desktop,pin['build'],host_uuid)
+            items, data, aliases = assemble(points, boot_identity, args.gui, args.desktop,
+                                            pin['build'], host_uuid, args.bootstrap_prefix)
             provenance = {'firmware': pin, 'components': report['components'],
                           'local_boot_identity_sha384': boot_identity,
                           'cryptex_aliases': aliases, 'bootstrap_cdhashes': boot_hashes,
-                          'apple_binaries_modified': False,
-                          'gui_restore_state': args.gui,
+                           'apple_binaries_modified': False,
+                           'gui_restore_state': args.gui,
+                           'development_desktop_state': args.desktop,
+                           'procursus_prefix_packaged': args.bootstrap_prefix is not None,
                           'migration_platform_uuid': host_uuid if args.gui else None,
                           'metadata_limits': ['hardlinks expanded', 'no extended attributes or file flags'],
                           'phone_storage_driver_ready': False, 'apple_launchd_started': False}
@@ -330,7 +369,13 @@ def main():
                 hfs.create_items(items, data, args.output, args.size_mib, provenance, journaled=True)
                 command = ['python3', str(ROOT/'build/check-ios-root.py'), str(args.output),
                            '--report', str(args.output)+'.preflight.json']
-                subprocess.run(command+(['--gui','--migration-ready'] if args.gui else []), check=True)
+                if args.gui:
+                    command += ['--gui', '--migration-ready']
+                if args.desktop:
+                    command.append('--desktop')
+                if args.bootstrap_prefix is not None:
+                    command += ['--camera', '--bootstrap']
+                subprocess.run(command, check=True)
         finally:
             for point in reversed(mounted):
                 subprocess.run(['fusermount3', '-u', str(point)], check=True)

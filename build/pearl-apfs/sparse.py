@@ -130,7 +130,7 @@ def main():
         flush_raw()
         flush_fill()
         if digest.hexdigest() != args.sha256 or done != before.st_size:
-            raise ValueError('source differs from verified APFS image')
+            raise ValueError('source differs from verified disk image')
         after = args.source.stat()
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != \
            (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
@@ -142,7 +142,7 @@ def main():
         os.fsync(destination.fileno())
     actual, size, checked_chunks = expanded_hash(output)
     if actual != args.sha256 or size != before.st_size or checked_chunks != chunks:
-        raise ValueError('sparse reconstruction does not match verified APFS bytes')
+        raise ValueError('sparse reconstruction does not match verified disk image bytes')
     output.rename(args.output)
     record = {'source': str(args.source.resolve()), 'sparse_image': str(args.output.resolve()),
               'expanded_bytes': size, 'expanded_sha256': actual, 'expanded_crc32': crc,

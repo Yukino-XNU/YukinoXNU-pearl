@@ -213,8 +213,21 @@ out/tests/pearl_nv_test: build/tests/pearl_nv_test.c application/wifi/pearl_nv.c
 
 test: out/tests/ext4_test out/tests/wifi_nvram_test out/tests/pearl_nv_test
 
-out/tests/wifi_ios_test: build/tests/wifi_ios_test.c application/wifi/ios.c application/include/lk/wifi_ios.h
+out/tests/wifi_ios_test: build/tests/wifi_ios_test.c application/wifi/ios.c application/include/lk/wifi_ios.h application/include/lk/wifi_scan.h
 	@mkdir -p $(@D)
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined $(APP_INCLUDE_FLAGS) $(filter %.c,$^) -o $@
 
 test: out/tests/wifi_ios_test
+
+.PHONY: test-pearl-wifi-station
+test-pearl-wifi-station:
+	python3 build/tests/test_pearl_wifi_station.py
+	python3 build/tests/test_pearl_wifi_live_wire.py
+	python3 build/tests/test_pearl_wfdma_live_tx.py
+	python3 build/tests/test_pearl_wifi_scan_publish.py
+
+.PHONY: test-pearl-bluetooth
+test-pearl-bluetooth:
+	python3 build/prepare-pearl-bluetooth.py
+	python3 build/tests/test_pearl_bluetooth.py
+	python3 build/tests/test_pearl_conn_adie.py

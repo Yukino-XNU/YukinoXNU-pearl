@@ -49,8 +49,8 @@ def main():
         'usr/share/pearl/var_seed.tar', 'usr/share/pearl/apfs-rebuild.json',
         'usr/lib/libpearl-tiny.dylib', 'usr/lib/libpearl-panvk.dylib',
         'usr/lib/pearl/libpearl-statusbar.dylib',
-        'System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal',
-        'System/Library/Extensions/NativeMaliMetal.bundle/Info.plist',
+        'System/Library/Extensions/PearlMetal.bundle/PearlMetal',
+        'System/Library/Extensions/PearlMetal.bundle/Info.plist',
         'Applications/PearlGPUTest.app/Info.plist']
     for path in paths:
         check_file(path)

@@ -559,7 +559,7 @@ def assemble(work, assets, registrar_bundle=None, varstore_bundle=None, statusba
                       ('libvulkan_panfrost.dylib', 'usr/lib/libpearl-panvk.dylib')):
         add_file(nodes, dest, gpu/src, expected_sha256=gpu_manifest['files'][src]['sha256'])
     copy_local_tree(nodes, gpu/'PearlGPUTest.app', 'Applications/PearlGPUTest.app')
-    copy_local_tree(nodes, assets/'NativeMaliMetal.bundle', 'System/Library/Extensions/NativeMaliMetal.bundle')
+    copy_local_tree(nodes, assets/'PearlMetal.bundle', 'System/Library/Extensions/PearlMetal.bundle')
     # Retain the previously approved installer bytes and history as inert audit material. Its mutable
     # RootVFS deploy path must never be a startup job against this immutable APFS root.
     for name in ('gpu-test', 'manifest.json', 'app-registration.plist', 'app-entitlements.plist'):

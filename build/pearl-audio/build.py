@@ -22,17 +22,23 @@ PLUGIN_TYPE_UUID = '443ABAB8-E7B3-491A-B985-BEB9187030DB'  # kAudioServerPlugInT
 
 def info_plist():
     return plistlib.dumps({
-        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleDevelopmentRegion': 'English',
         'CFBundleExecutable': 'PearlAudio',
         'CFBundleIdentifier': 'org.pearl.audio.PearlAudio',
         'CFBundleInfoDictionaryVersion': '6.0',
         'CFBundleName': 'PearlAudio',
         'CFBundlePackageType': 'BNDL',
         'CFBundleShortVersionString': '1.0',
+        'CFBundleSignature': '????',
+        'CFBundleSupportedPlatforms': ['iPhoneOS'],
         'CFBundleVersion': '1',
         'CFPlugInFactories': {FACTORY_UUID: 'PearlAudioFactory'},
         'CFPlugInTypes': {PLUGIN_TYPE_UUID: [FACTORY_UUID]},
+        'DTPlatformName': 'iphoneos',
+        'DTSDKName': 'iphoneos16.5',
         'MinimumOSVersion': '16.0',
+        'UIDeviceFamily': [1],
+        'UIRequiredDeviceCapabilities': ['arm64'],
     }, fmt=plistlib.FMT_BINARY)
 
 

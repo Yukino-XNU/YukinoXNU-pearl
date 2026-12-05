@@ -59,6 +59,13 @@ static void say(const char *fmt, ...)
         (void)write(fd, line, (size_t)n);
         close(fd);
     }
+    int lf = open("/private/var/tmp/PearlAudio.log",
+                  O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (lf >= 0) {
+        (void)write(lf, "PearlAudio: ", 12);
+        (void)write(lf, line, (size_t)n);
+        close(lf);
+    }
 }
 
 static void fourcc(UInt32 v, char out[5])

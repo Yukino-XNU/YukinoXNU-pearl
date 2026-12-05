@@ -139,6 +139,10 @@ int main(int argc, char **argv)
             .fileMode=(uint16_t)(mode | (kind==1 ? S_IFDIR : kind==2 ? S_IFREG : S_IFLNK))};
         if (record->recordType == kHFSPlusFolderRecord && kind == 1) {
             HFSPlusCatalogFolder *folder=(void *)record;
+            /* mkfs leaves the root record's flag clear. libhfs maintains
+             * folderCount for this record as well as the folders it creates. */
+            if (!strcmp(path, "/") && volume->volumeHeader->signature == 0x4858)
+                folder->flags |= kHFSHasFolderCountMask;
             folder->permissions=info;
             folder->contentModDate=mtime;
             folder->attributeModDate=mtime;

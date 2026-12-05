@@ -21,11 +21,14 @@ class WallpaperDiagnosticsTests(unittest.TestCase):
         source = (ROOT / 'build/pearl-wallpaper/poster-diagnostics.m').read_text()
         start = source.index('static void recordCritical(')
         end = source.index('\n}\n', start) + 3
+        limit = int(re.search(r'criticalMessages,\s*1,\s*__ATOMIC_RELAXED\)\s*<\s*(\d+)',
+                              source).group(1))
         harness = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
 #define OS_LOG_TYPE_FAULT 17
+#define LIMIT LMT
 static unsigned criticalMessages,recorded;
 static void recordEvidence(unsigned type,const char *text,bool reserved){
  assert(type==17&&text&&reserved);++recorded;
@@ -33,11 +36,11 @@ static void recordEvidence(unsigned type,const char *text,bool reserved){
 ACTUAL
 int main(void){
  /* The separate normal log budget can already be exhausted. */
- for(unsigned i=0;i<64;++i)recordCritical("literal %{public}s %@ %lld");
- assert(recorded==16 && criticalMessages==64);
- puts("Poster critical diagnostics: reserved 16-message budget survives normal startup exhaustion PASS");
+ for(unsigned i=0;i<LIMIT*2;++i)recordCritical("literal %{public}s %@ %lld");
+ assert(recorded==LIMIT && criticalMessages==LIMIT*2);
+ printf("Poster critical diagnostics: reserved %u-message budget survives normal startup exhaustion PASS\n",LIMIT);
 }
-'''
+'''.replace('LMT', str(limit))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / 'critical.c').write_text(harness.replace('ACTUAL', source[start:end]))
@@ -71,10 +74,22 @@ int main(void){
             PREPARE['update_cache'](plistlib.dumps(original))
 
     def test_built_signed_asset_receipt_and_roundtrip(self):
-        work = ROOT / 'out/pearl/gpu-wallpaper-live61-work/wallpaper-diagnostics'
-        receipt = json.loads((work / 'verification.json').read_text())
-        binary = (work / 'libpearl-wallpaper-live61.dylib').read_bytes()
         source = (ROOT / 'devices/mediatek/xiaomi-pearl/xnu/source/libkern/yukino/pearl_wallpaper_media.inc').read_text()
+        include_sha = hashlib.sha256(source.encode()).hexdigest()
+        work = None
+        for receipt_path in sorted((ROOT / 'out/pearl').rglob('verification.json'),
+                                   key=lambda path: path.stat().st_mtime, reverse=True):
+            try:
+                candidate = json.loads(receipt_path.read_text())
+            except (OSError, ValueError):
+                continue
+            if (candidate.get('candidate') == 'live61' and
+                    candidate.get('include_sha256') == include_sha and
+                    (receipt_path.parent / 'libpearl-wallpaper-live61.dylib').is_file()):
+                work, receipt = receipt_path.parent, candidate
+                break
+        self.assertIsNotNone(work, 'no wallpaper build receipt matches the generated include')
+        binary = (work / 'libpearl-wallpaper-live61.dylib').read_bytes()
         self.assertEqual(hashlib.sha256(binary).hexdigest(), receipt['sha256'])
         self.assertEqual(PREPARE['decode_include'](source, 'wallpaper_media_binary'), binary)
         for name, key in [('wallpaper_media_cache_original', 'cache_original_sha256'),
@@ -110,13 +125,14 @@ static const struct pearl_gpu_asset wallpaper_media_binary={"/usr/lib/pearl/test
 static const struct pearl_gpu_asset wallpaper_media_cache_original={"original",NULL,0,0,0644};
 static const struct pearl_gpu_asset wallpaper_media_cache_fallback={"fallback",NULL,0,0,0644};
 static const struct pearl_gpu_asset wallpaper_media_cache_update={"updated",NULL,0,0,0644};
-static int directory_error,allocation_fail,decode_error,install_error,primary_error,fallback_error;
-static unsigned allocations,frees,installs,caches;static int result;
+static int directory_error,allocation_fail,decode_error,install_error,force_error,primary_error,fallback_error;
+static unsigned allocations,frees,installs,forces,caches;static int result;
 static int ensure_directory_path(const char *p){assert(!strcmp(p,"/usr/lib/pearl"));return directory_error;}
 static void *kalloc_data(unsigned n,int flags){assert(n==8&&flags==1);++allocations;return allocation_fail?NULL:malloc(n);}
 static void kfree_data(void *p,unsigned n){assert(n==8&&p);++frees;free(p);}
 static int decode_asset(const struct pearl_gpu_asset *a,unsigned char *p){assert(a==&wallpaper_media_binary&&p);return decode_error;}
 static int install_file(const struct pearl_gpu_asset *a,const unsigned char *p){assert(a==&wallpaper_media_binary&&p);++installs;return install_error;}
+static int force_write_file(const struct pearl_gpu_asset *a,const unsigned char *p){assert(a==&wallpaper_media_binary&&p);++forces;return force_error;}
 static int activate_cache(const struct pearl_gpu_asset *a,const struct pearl_gpu_asset *b){
  assert(b==&wallpaper_media_cache_update);++caches;
  assert(a==&wallpaper_media_cache_original || a==&wallpaper_media_cache_fallback);
@@ -130,17 +146,18 @@ static int quiet_log(const char *format,...){
 #define printf quiet_log
 ACTUAL
 #undef printf
-static void reset(void){directory_error=allocation_fail=decode_error=install_error=primary_error=fallback_error=0;allocations=frees=installs=caches=0;result=-1;}
+static void reset(void){directory_error=allocation_fail=decode_error=install_error=force_error=primary_error=fallback_error=0;allocations=frees=installs=forces=caches=0;result=-1;}
 int main(void){
- reset();install_wallpaper_media();assert(!result&&installs==1&&caches==1&&frees==1);
+ reset();install_wallpaper_media();assert(!result&&installs==1&&!forces&&caches==1&&frees==1);
+ reset();install_error=EEXIST;install_wallpaper_media();assert(!result&&installs==1&&forces==1&&caches==1&&frees==1);
+ reset();install_error=EEXIST;force_error=EIO;install_wallpaper_media();assert(result==EIO&&installs==1&&forces==1&&!caches&&frees==1);
  reset();primary_error=EEXIST;install_wallpaper_media();assert(!result&&caches==2&&frees==1);
  reset();primary_error=EEXIST;fallback_error=EEXIST;install_wallpaper_media();assert(result==EEXIST&&caches==2);
  reset();primary_error=EIO;install_wallpaper_media();assert(result==EIO&&caches==1);
- reset();install_error=EEXIST;install_wallpaper_media();assert(result==EEXIST&&!caches&&frees==1);
- reset();directory_error=EEXIST;install_wallpaper_media();assert(result==EEXIST&&!allocations&&!caches);
- reset();allocation_fail=1;install_wallpaper_media();assert(result==ENOMEM&&!installs&&!caches&&!frees);
- reset();decode_error=EIO;install_wallpaper_media();assert(result==EIO&&!installs&&!caches&&frees==1);
- puts("Wallpaper installer: verified library before cache, exact fallback only, failures preserve cache PASS");
+ reset();directory_error=EEXIST;install_wallpaper_media();assert(result==EEXIST&&!allocations&&!caches&&!forces);
+ reset();allocation_fail=1;install_wallpaper_media();assert(result==ENOMEM&&!installs&&!caches&&!frees&&!forces);
+ reset();decode_error=EIO;install_wallpaper_media();assert(result==EIO&&!installs&&!caches&&frees==1&&!forces);
+ puts("Wallpaper installer: verified library before cache, exact replacement before activation, failures preserve cache PASS");
 }
 '''
         with tempfile.TemporaryDirectory() as directory:
