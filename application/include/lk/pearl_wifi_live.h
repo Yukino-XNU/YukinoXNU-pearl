@@ -21,6 +21,10 @@ struct pearl_wfdma_live *pearl_wfdma_live_get(void);
  * Return 0 only after DMA consumes it. slot may be NULL. */
 int pearl_wfdma_live_send(struct pearl_wfdma_live *,const void *,unsigned,
                           unsigned *slot);
+/* TX0 cut-through payloads stay pinned until the matching RX3 MSDU report,
+ * independently of the TX0 descriptor's DMA-done bit. -16 is backpressure. */
+int pearl_wfdma_live_data(struct pearl_wfdma_live *,const void *,unsigned,int);
+int pearl_wfdma_live_tx_complete(struct pearl_wfdma_live *,const void *,unsigned);
 /* Copy one completed RX packet. Rings 0/1 carry data, 2 carries events and
  * management frames, and 3 carries TX completion notifications.
  * 1=packet copied, 0=no packet, <0=descriptor/DMA error. */

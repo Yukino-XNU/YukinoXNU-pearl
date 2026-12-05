@@ -11,7 +11,7 @@ typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 static const uint32_t bases[]={0x18000000,0x18010000,0x18048000,0x18050000,
     0x18054000,0x18060000,0x18400000,0x184c0000,0x184f0000,0x18500000,
-    0x18504000};
+    0x18504000,0x18020000,0x8e994000};
 #define BASE_COUNT (sizeof(bases)/sizeof(*bases))
 static uint32_t pages[BASE_COUNT][4096],original[BASE_COUNT][4096],dma_page[4096];
 static unsigned events,fail_event,gate_calls,lose_at,waits,checkpoints,fail_checkpoint;
@@ -124,8 +124,9 @@ int pearl_wfdma_scan_test(const struct pearl_wfdma_io *io,lk_u64 base,
 {(void)io;(void)base;(void)size;(void)regions;(void)count;(void)report;return 0;}
 int pearl_wfdma_live_start(const struct pearl_wfdma_io *io,lk_u64 base,
                           lk_u32 size,const struct pearl_wfdma_dyn_region *regions,
-                          unsigned count,struct pearl_wfdma_report *report)
-{(void)io;(void)base;(void)size;(void)regions;(void)count;(void)report;return 0;}
+                          unsigned count,int use_soc7_dmashdl,
+                          struct pearl_wfdma_report *report)
+{(void)io;(void)base;(void)size;(void)regions;(void)count;(void)use_soc7_dmashdl;(void)report;return 0;}
 void pearl_wifi_power_trace_begin(void){}
 int pearl_usb_log_checkpoint_line(const char *line){
     if(strstr(line,"result="))return 0;
@@ -145,6 +146,30 @@ int main(void){
     assert(!reg(&window,0x184ffffc)&&!reg(&window,0x18041000)&&map_calls==2);
     while(window.pages){--window.pages;ml_io_unmap(window.page[window.pages].va,16384);}
     assert(!live_maps);
+    reset_model();window=(struct rom_context){.owner=(void *)0x1234,.gate=cb_ready};
+    uint32_t sample;
+    assert(!read_reg(&window,0x18023610U,&sample)&&sample==0xa4000020U);
+    assert(!read_reg(&window,0x18023608U,&sample)&&sample==0xa4000020U);
+    assert(read_reg(&window,0x18023604U,&sample)<0&&window.pages==1);
+    assert(write_reg(&window,0x18023610U,0)<0&&*ptr(0x18023610U)==0xa4000020U);
+    assert(write_reg(&window,0x18023608U,0)<0&&*ptr(0x18023608U)==0xa4000020U);
+    ml_io_unmap(window.page[0].va,16384);
+    assert(!live_maps);
+    reset_model();
+    live=(struct rom_context){.owner=(void *)0x1234,.gate=cb_ready,.dma_va=1,.emi_base=0x8e500000};
+    *ptr(0x8e995404)=2;
+    const char fw_print[]="prior debug text\n<ASSERT> scan.c #21\nprivate trailing text";
+    memcpy(ptr(0x8e995500),fw_print,sizeof(fw_print));
+    *ptr(0x8e99540c)=sizeof(fw_print)-1;
+    struct pearl_wifi_fw_dump dump;
+    assert(!pearl_wifi_fw_dump_read(&dump)&&!live_maps);
+    assert(dump.state==2&&dump.print_bytes==sizeof(fw_print)-1);
+    assert(!strcmp(dump.cause,"<ASSERT> scan.c #21"));
+    *ptr(0x8e99540c)=0xffffffff;
+    assert(!pearl_wifi_fw_dump_read(&dump)&&!live_maps&&!dump.cause[0]);
+    gate_calls=0;lose_at=2;
+    assert(pearl_wifi_fw_dump_read(&dump)<0&&!live_maps);
+    live=(struct rom_context){0};
     reset_model();window=(struct rom_context){.owner=(void *)0x1234,.gate=cb_ready};
     lose_at=2;assert(write_reg(&window,0x18504000,1)<0&&window.pages==1&&map_calls==1);
     assert(*ptr(0x18504000)==0xa4000020); /* gate closes after mapping, before write */

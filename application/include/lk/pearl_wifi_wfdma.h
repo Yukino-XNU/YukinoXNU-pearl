@@ -50,6 +50,9 @@ struct pearl_wfdma_report {
     /* Stage 11: one normal-space SCAN_REQ and the matching RX event. */
     lk_u32 scan_seq,scan_event[8];unsigned scan_sent,scan_done,scan_event_seen;
     unsigned nvram_fragments,basic_config,bss_info,bss_active;
+    /* Live PHY_ACTION stages: 1/2=config submitted/acknowledged,
+     * 3/4=calibration submitted/acknowledged. Status 0xff means no reply. */
+    unsigned phy_stage,phy_event,phy_status;
 };
 /* Programs host DMA0, copies the plain non-EMI N9 regions through the AP2WF
  * dyn window, sends INIT_CMD_ID_DYN_MEM_MAP_FW_FINISH and waits for the WLAN

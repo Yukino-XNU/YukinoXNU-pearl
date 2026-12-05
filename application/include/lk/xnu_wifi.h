@@ -14,6 +14,7 @@ struct lk_wifi_probe {
     unsigned control_ready,device_active,control_sequence;
     unsigned scan_active,scan_sequence,scan_channels,scan_received,scan_done;
     unsigned scan_raw,scan_rejected,scan_firmware_beacons,scan_firmware_state;
+    unsigned scan_dualband; /* Host scan profile, not a firmware capability tag. */
     int scan_error;
     lk_u32 command_status;
     void *cancel_context;

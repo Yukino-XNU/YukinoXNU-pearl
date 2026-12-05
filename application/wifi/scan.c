@@ -85,15 +85,18 @@ int lk_wifi_scan_frame(const void *bytes,unsigned size,struct lk_wifi_bss *out)
 }
 int lk_wifi_scan_ios(const struct lk_wifi_bss *b,void *bytes,unsigned capacity,unsigned *used)
 {
-    if(!b || !bytes || !used || capacity<LK_WIFI_SCAN_IOS_BYTES || b->channel<1 || b->channel>14 ||
+    if(!b || !bytes || !used || capacity<LK_WIFI_SCAN_IOS_BYTES || !lk_wifi_scan_band(b->channel) ||
        b->ssid_bytes>32 || b->rate_count>15 || b->ie_bytes>1024)return 22;
     unsigned char *p=bytes;for(unsigned i=0;i<LK_WIFI_SCAN_IOS_BYTES;++i)p[i]=0;
-    put32(p,1);put32(p+4,1);put32(p+8,b->channel);put32(p+12,8); /* 2GHz */
+    put32(p,1);put32(p+4,1);put32(p+8,b->channel);
+    put32(p+12,lk_wifi_scan_band(b->channel)==2?16U:8U); /* Apple80211 band flags. */
     put16(p+18,(unsigned)-127);put16(p+22,(unsigned)b->rssi);
     put16(p+24,b->interval);put16(p+26,b->capability);
     for(unsigned i=0;i<6;++i)p[28+i]=b->bssid[i];
     p[34]=(unsigned char)b->rate_count;
-    for(unsigned i=0;i<b->rate_count;++i)put32(p+36+4*i,b->rates[i]);
+    /* BSS Supported Rates are in 500kbit/s units; iOS asr_rates uses
+     * integer Mbit/s (including 5 for the 5.5Mbit/s CCK entry). */
+    for(unsigned i=0;i<b->rate_count;++i)put32(p+36+4*i,b->rates[i]/2U);
     p[96]=(unsigned char)b->ssid_bytes;for(unsigned i=0;i<b->ssid_bytes;++i)p[97+i]=b->ssid[i];
     put16(p+138,b->ie_bytes);for(unsigned i=0;i<b->ie_bytes;++i)p[140+i]=b->ies[i];
     *used=LK_WIFI_SCAN_IOS_BYTES;return 0;

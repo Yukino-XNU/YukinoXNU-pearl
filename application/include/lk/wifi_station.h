@@ -41,6 +41,7 @@ struct lk_wifi_station_status {
     unsigned rx_management_status,rx_reject_code;
     lk_u32 rx_reject_rxd[4];
     unsigned voluntary;
+    unsigned wlan_ap,wlan_bmc;
     unsigned tx,rx,rejected,data_tx;
     unsigned char bssid[6],ssid[32];unsigned ssid_bytes;
 };
@@ -66,6 +67,7 @@ struct lk_wifi_station {
     unsigned saved_bytes,saved_management;
     unsigned char saved[512];
     lk_u64 deadline,now,rx_pn[2][17];
+    unsigned soc7;
 };
 /* The iOS16 association structure differs from desktop Airport headers. */
 int lk_wifi_ios_join(const void *,unsigned,struct lk_wifi_join *);
@@ -75,6 +77,12 @@ int lk_wifi_station_link_event(const struct lk_wifi_station_status *,void *,unsi
 void lk_wifi_secret_clear(void *,unsigned);
 int lk_wifi_station_begin(struct lk_wifi_station *,const struct lk_wifi_station_io *,
                           const unsigned char *,const struct lk_wifi_join *,const struct lk_wifi_bss *,lk_u64);
+int lk_wifi_station_begin_soc7(struct lk_wifi_station *,const struct lk_wifi_station_io *,
+                          const unsigned char *,const struct lk_wifi_join *,const struct lk_wifi_bss *,lk_u64);
+/* Legacy SOC7 configuration commands are fire-and-forget in gen4m. This
+ * advances configuration only; channel grants, AP replies and WPA MICs
+ * still come from the radio. Never interpret it as a firmware ACK. */
+int lk_wifi_station_control_sent(struct lk_wifi_station *,unsigned);
 void lk_wifi_station_tick(struct lk_wifi_station *,lk_u64);
 int lk_wifi_station_event(struct lk_wifi_station *,const void *,unsigned,lk_u64);
 int lk_wifi_station_receive(struct lk_wifi_station *,const void *,unsigned,lk_u64);
@@ -87,6 +95,7 @@ struct lk_wifi_rx_packet {const unsigned char *data;unsigned bytes,ethernet,ciph
 /* RX errors: -1 bounded layout/type, -2 integrity/fragment/length,
  * -3 cipher-length or translation status on data/protected management. */
 int lk_wifi_station_rx_packet(const void *,unsigned,struct lk_wifi_rx_packet *);
+int lk_wifi_station_receive_parsed(struct lk_wifi_station *,const struct lk_wifi_rx_packet *,lk_u64);
 void lk_wifi_wpa_hmac(const void *,unsigned,const void *,unsigned,unsigned char *);
 void lk_wifi_wpa_ptk(const unsigned char *,const unsigned char *,const unsigned char *,
                     const unsigned char *,const unsigned char *,unsigned char *);

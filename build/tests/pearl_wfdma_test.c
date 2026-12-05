@@ -6,8 +6,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <lk/pearl_nv.h>
 #include <lk/pearl_wifi_wfdma.h>
 #include <lk/wifi.h>
+
+const void *pearl_nv_wifi_blob(unsigned *bytes)
+{
+    *bytes=0;
+    return NULL;
+}
 
 #define DMA_BASE 0xbd000000ULL
 #define DMA_SIZE 0x1400000U

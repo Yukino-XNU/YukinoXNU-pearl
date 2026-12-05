@@ -63,14 +63,17 @@ static struct {
     char name[16];
     unsigned logged[2][8];
     bool scan_pending,scan_busy;
-    unsigned scan_count,scan_cursor,scan_generation,ssid_bytes;
+    unsigned scan_count,scan_cursor,scan_generation,ssid_bytes,scan_result_logs;
     unsigned char ssid[32],bssid[6],channels[32];
     lk_wifi_bss bss[LK_WIFI_SCAN_MAX];
+    unsigned known_count;
+    lk_wifi_bss known[LK_WIFI_SCAN_MAX];
     lk_wifi_network_status status;
     lk_wifi_station_status station;
     bool join_pending,disconnect_pending;
     lk_wifi_join join;lk_wifi_bss join_ap;
     unsigned tx_head,tx_tail,tx_count;
+    unsigned output_logs,input_logs,media_logs;
     struct {unsigned size;unsigned char data[LK_WIFI_STATION_FRAME];} tx[64];
 } net;
 /* Requests include a 5456-byte scan buffer. Keep it off the 16KB kernel
@@ -126,9 +129,21 @@ static errno_t output(ifnet_t interface,mbuf_t packet)
     else if(bytes<14 || bytes>1514)e=EMSGSIZE;
     else if(net.tx_count==64)e=ENOBUFS;
     else {auto &slot=net.tx[net.tx_tail];e=mbuf_copydata(packet,0,bytes,slot.data);
-        if(!e){slot.size=bytes;net.tx_tail=(net.tx_tail+1)%64;++net.tx_count;}}
+        if(!e){
+            if(net.output_logs<12){
+                unsigned et=((unsigned)slot.data[12]<<8)|slot.data[13];
+                ++net.output_logs;
+                IOLog("YukinoXNU: WiFi en0 output bytes=%u et=%04x q=%u\n",bytes,et,net.tx_count+1);
+            }
+            slot.size=bytes;net.tx_tail=(net.tx_tail+1)%64;++net.tx_count;
+        }}
     IOLockUnlock(net.lock);
-    if(!e)bpf_tap_out(interface,DLT_EN10MB,packet,NULL,0);
+    if(!e){
+        bpf_tap_out(interface,DLT_EN10MB,packet,NULL,0);
+        ifnet_stat_increment_out(interface,1,bytes,0);
+    }else{
+        ifnet_stat_increment_out(interface,0,0,1);
+    }
     mbuf_freem(packet);return e;
 }
 static void detached(ifnet_t interface){ifnet_release(interface);}
@@ -147,8 +162,14 @@ static errno_t media(void *data,unsigned size)
         if(address>=MACH_VM_MAX_ADDRESS || count>MACH_VM_MAX_ADDRESS-address)error=EFAULT;
         else {const unsigned word=0x80;error=copyout(&word,(user_addr_t)address,count);}
     }
-    if(!error && net.lock){IOLockLock(net.lock);bool up=net.station.phase==LK_WIFI_STA_RUN;IOLockUnlock(net.lock);
-        ((unsigned char *)data)[20]=up ? 3:1;}
+    if(!error && net.lock){
+        IOLockLock(net.lock);bool up=net.station.phase==LK_WIFI_STA_RUN;
+        unsigned mlogs=net.media_logs;if(up && mlogs<4)++net.media_logs;
+        IOLockUnlock(net.lock);
+        /* struct ifmediareq: ifm_mask is at +20, ifm_status is at +24. */
+        ((unsigned char *)data)[24]=up ? 3:1;
+        if(up && mlogs<4)IOLog("YukinoXNU: WiFi en0 media status=%u\n",((unsigned char *)data)[24]);
+    }
     if(net.lock){IOLockLock(net.lock);++net.status.media;IOLockUnlock(net.lock);}
     return error;
 }
@@ -164,7 +185,18 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
         }
         return 0;
     }
-    if(cmd==SIOCSIFADDR)return ifnet_set_flags(interface,IFF_UP,IFF_UP);
+    if(cmd==SIOCSIFADDR){
+        IOLog("YukinoXNU: WiFi en0 SIOCSIFADDR\n");
+        return ifnet_set_flags(interface,IFF_UP,IFF_UP);
+    }
+    if(cmd==SIOCADDMULTI || cmd==SIOCDELMULTI)return 0;
+    if(cmd==SIOCGIFDEVMTU){
+        struct ifreq *ifr=(struct ifreq *)data;
+        ifr->ifr_devmtu.ifdm_current=ifnet_mtu(interface);
+        ifr->ifr_devmtu.ifdm_max=ETHERMTU;
+        ifr->ifr_devmtu.ifdm_min=576;
+        return 0;
+    }
     if(cmd==SIOCSIFMTU){unsigned mtu=((ifreq *)data)->ifr_mtu;
         return mtu>=576 && mtu<=1500 ? ifnet_set_mtu(interface,mtu):EINVAL;}
     if(cmd!=LK_WIFI_IOS_GET && cmd!=LK_WIFI_IOS_SET)return EOPNOTSUPP;
@@ -172,6 +204,28 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
     if(cmd==LK_WIFI_IOS_SET && r.type==22 && !strncmp(r.name,net.name,sizeof(r.name))){
         IOLockLock(net.lock);net.disconnect_pending=true;net.join_pending=false;lk_wifi_secret_clear(&net.join,sizeof(net.join));
         IOLockUnlock(net.lock);return result(r.type,true,0);
+    }
+    if(cmd==LK_WIFI_IOS_GET && !strncmp(r.name,net.name,sizeof(r.name)) && !r.data && !r.length &&
+       (r.type==13 || r.type==15 || r.type==21 || r.type==50)){
+        IOLockLock(net.lock);
+        if(!net.alive){IOLockUnlock(net.lock);return result(r.type,false,ENXIO);}
+        lk_wifi_ios_state state=net.state;
+        lk_wifi_station_status station=net.station;
+        bool scanning=net.scan_busy;
+        unsigned bit=r.type&255;
+        bool log=!(net.logged[0][bit/32]&(1U<<(bit%32)));
+        if(log)net.logged[0][bit/32]|=1U<<(bit%32);
+        IOLockUnlock(net.lock);
+        unsigned char scalar[8]={};unsigned used=0;
+        int error=lk_wifi_ios_query(&state,&station,r.type,scalar,sizeof(scalar),&used);
+        unsigned value=0;
+        if(!error && used>=8){
+            value=get32(scalar+4);
+            if(r.type==13 && !value && scanning)value=1;
+            ((lk_wifi_ios_request *)data)->value=value;
+        }
+        if(log || (r.type==21 && value))IOLog("YukinoXNU: Apple80211 GET scalar type=%u value=%u rc=%d\n",r.type,value,error);
+        return result(r.type,false,error);
     }
     if(strncmp(r.name,net.name,sizeof(r.name)) || !r.data || !r.length || r.length>LK_WIFI_IOS_DATA_MAX ||
        r.data>=MACH_VM_MAX_ADDRESS || r.length>MACH_VM_MAX_ADDRESS-r.data)return result(r.type,cmd==LK_WIFI_IOS_SET,EINVAL);
@@ -189,6 +243,9 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
         if(r.type==11){
             IOLockLock(net.lock);
             unsigned generation=net.scan_generation,cursor=net.scan_cursor;
+            unsigned count=net.scan_count,busy=net.scan_busy;
+            bool trace=net.scan_result_logs<24;
+            if(trace)++net.scan_result_logs;
             /* Original20H392 treats BSD EIO(5) as end-of-list, not ENOENT.
              * Keep actual scan failures distinguishable from that sentinel. */
             error=net.scan_busy ? EBUSY:net.status.scan_error ? ETIMEDOUT:
@@ -201,6 +258,21 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
                 if(!error){if(generation==net.scan_generation && cursor==net.scan_cursor)++net.scan_cursor;else error=EBUSY;}
                 IOLockUnlock(net.lock);}
             if(!error)((lk_wifi_ios_request *)data)->length=used;
+            if(trace)IOLog("YukinoXNU: Apple80211 scan read gen=%u cursor=%u/%u busy=%u length=%u used=%u value=%u ch=%u rssi=%d ie=%u rc=%d\n",
+                generation,cursor,count,busy,r.length,used,r.value,
+                !error?get32(buffer+8):0,!error?(int)(short)(buffer[22]|unsigned(buffer[23])<<8):0,
+                !error?(unsigned)(buffer[138]|unsigned(buffer[139])<<8):0,error);
+            return result(r.type,false,error);
+        }
+        if(r.type==103){
+            IOLockLock(net.lock);
+            bool associated=net.station.phase==LK_WIFI_STA_RUN;
+            lk_wifi_bss ap=net.join_ap;
+            IOLockUnlock(net.lock);
+            error=associated ? lk_wifi_scan_ios(&ap,buffer,r.length,&used):ENXIO;
+            if(!error)error=copyout(buffer,(user_addr_t)r.data,used);
+            if(!error)((lk_wifi_ios_request *)data)->length=used;
+            if(log)IOLog("YukinoXNU: Apple80211 GET type=103 length=%u used=%u rc=%d\n",r.length,used,error);
             return result(r.type,false,error);
         }
         IOLockLock(net.lock);lk_wifi_station_status station=net.station;IOLockUnlock(net.lock);
@@ -218,12 +290,17 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
                 else if(net.scan_busy || net.pending || net.inflight || net.join_pending ||
                     (net.station.phase!=LK_WIFI_STA_DOWN && net.station.phase!=LK_WIFI_STA_FAILED && net.station.phase!=LK_WIFI_STA_RUN))error=EBUSY;
                 else {
-                    unsigned any=0;for(unsigned i=0;i<6;++i)any|=join.bssid[i];int best=-1;
+                    unsigned any=0;for(unsigned i=0;i<6;++i)any|=join.bssid[i];int best=-1;bool from_known=false;
                     for(unsigned i=0;i<net.scan_count;++i){const auto &b=net.bss[i];
                         if(b.ssid_bytes==join.ssid_bytes && !memcmp(b.ssid,join.ssid,join.ssid_bytes) &&
                            (!any || !memcmp(b.bssid,join.bssid,6)) && (best<0 || b.rssi>net.bss[best].rssi))best=(int)i;}
+                    if(best<0){
+                        for(unsigned i=0;i<net.known_count;++i){const auto &b=net.known[i];
+                            if(b.ssid_bytes==join.ssid_bytes && !memcmp(b.ssid,join.ssid,join.ssid_bytes) &&
+                               (!any || !memcmp(b.bssid,join.bssid,6)) && (best<0 || b.rssi>net.known[best].rssi)){best=(int)i;from_known=true;}}
+                    }
                     if(best<0)error=ENOENT;
-                    else {net.join=join;net.join_ap=net.bss[best];net.join_pending=true;}
+                    else {net.join=join;net.join_ap=from_known ? net.known[best]:net.bss[best];net.join_pending=true;}
                 }
                 IOLockUnlock(net.lock);
             }
@@ -249,7 +326,7 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
                 ++net.status.scans;net.status.results=0;net.status.scan_error=0;
             }
             IOLockUnlock(net.lock);
-            IOLog("YukinoXNU: Apple80211 scan request length=%u channels1..11 rc=%d\n",r.length,error);
+            IOLog("YukinoXNU: Apple80211 scan request length=%u channel_filter=%u rc=%d\n",r.length,get32(buffer+68),error);
             return result(r.type,true,error);
         }
         if(r.type!=19)return result(r.type,true,EOPNOTSUPP);
@@ -261,7 +338,7 @@ static errno_t ioctl(ifnet_t interface,unsigned long cmd,void *data)
         if(!net.alive)error=ENXIO;
         else if(net.pending || net.inflight)error=EBUSY;
         else if(net.state.enabled!=enabled){
-            if(!enabled){net.join_pending=false;net.tx_count=0;lk_wifi_secret_clear(&net.join,sizeof(net.join));}
+            if(!enabled){net.join_pending=false;net.tx_count=0;net.known_count=0;lk_wifi_secret_clear(&net.join,sizeof(net.join));}
             net.pending=true;net.requested=enabled;unsigned generation=++net.generation;
             uint64_t deadline;clock_interval_to_deadline(4,kSecondScale,&deadline);
             while(net.alive && net.completed!=generation){
@@ -310,6 +387,7 @@ extern "C" int yukino_wifi_network_start(void *provider,const struct lk_wifi_pro
     if(net.lock)return EBUSY;
     net.lock=IOLockAlloc();if(!net.lock)return ENOMEM;
     memcpy(net.mac,p->nvram.mac,6);memcpy(net.state.country,p->nvram.country,2);net.state.enabled=net.state.station=1;
+    net.state.scan_dualband=p->scan_dualband;
     net.status.stage=1;
     int error=allocate("en",0,net.mac,&net.interface);if(error)return failed(error);
     net.status.stage=2;error=attach(net.interface,net.mac);
@@ -397,7 +475,7 @@ extern "C" void yukino_wifi_network_station(const struct lk_wifi_station_status 
         net.status.rx_auth=s->rx_auth;net.status.rx_rejected=s->rejected;
         net.status.rx_packets=s->rx_packets;net.status.rx_reject_code=s->rx_reject_code;
         net.status.rx_address_mismatch=s->rx_address_mismatch;}
-    if(!up)net.tx_head=net.tx_tail=net.tx_count=0;
+    if(!up){net.tx_head=net.tx_tail=net.tx_count=0;net.output_logs=0;net.input_logs=0;net.media_logs=0;}
     bool alive=net.alive;IOLockUnlock(net.lock);
     IOLog("YukinoXNU: WiFi station phase=%u result=%u rc=%d channel=%u AID=%u TX=%u RX=%u rejected=%u\n",
         s->phase,s->result,s->error,s->channel,s->aid,s->tx,s->rx,s->rejected);
@@ -412,7 +490,7 @@ extern "C" void yukino_wifi_network_station(const struct lk_wifi_station_status 
             s->tx_done,s->tx_pid,s->tx_status,s->tx_retries,s->tx_rate);
     if(s->phase==LK_WIFI_STA_FAILED)
         IOLog("YukinoXNU: WiFi RX packets=%u auth=%u address_mismatch=%u rejected=%u AP_WLAN=%u BMC_WLAN=%u\n",
-            s->rx_packets,s->rx_auth,s->rx_address_mismatch,s->rejected,LK_WIFI_WLAN_AP,LK_WIFI_WLAN_BMC);
+            s->rx_packets,s->rx_auth,s->rx_address_mismatch,s->rejected,s->wlan_ap,s->wlan_bmc);
     if(s->phase==LK_WIFI_STA_FAILED)
         IOLog("YukinoXNU: WiFi RX management_status=%u last_drop=%u RXD=%08x %08x %08x %08x\n",
             s->rx_management_status,s->rx_reject_code,s->rx_reject_rxd[0],s->rx_reject_rxd[1],
@@ -438,11 +516,19 @@ extern "C" void yukino_wifi_network_station(const struct lk_wifi_station_status 
 extern "C" void yukino_wifi_network_input(const void *data,unsigned bytes)
 {
     if(!net.lock || !data || bytes<14 || bytes>1514)return;
-    ifnet_t interface=NULL;IOLockLock(net.lock);
-    if(net.alive && net.station.phase==LK_WIFI_STA_RUN && !ifnet_reference(net.interface))interface=net.interface;
+    ifnet_t interface=NULL;bool log_in=false;IOLockLock(net.lock);
+    if(net.alive && net.station.phase==LK_WIFI_STA_RUN && !ifnet_reference(net.interface)){
+        interface=net.interface;
+        if(net.input_logs<12){++net.input_logs;log_in=true;}
+    }
     IOLockUnlock(net.lock);if(!interface)return;
+    if(log_in){
+        const unsigned char *p=(const unsigned char *)data;
+        IOLog("YukinoXNU: WiFi en0 input bytes=%u et=%04x\n",bytes,((unsigned)p[12]<<8)|p[13]);
+    }
+    unsigned int chunks=1;
     mbuf_t m=NULL;
-    if(!mbuf_allocpacket(MBUF_DONTWAIT,bytes,NULL,&m)){
+    if(!mbuf_allocpacket(MBUF_DONTWAIT,bytes,&chunks,&m)){
         if(mbuf_copyback(m,0,bytes,data,MBUF_DONTWAIT)){mbuf_freem(m);}
         else {bpf_tap_in(interface,DLT_EN10MB,m,NULL,0);
             mbuf_pkthdr_setrcvif(m,interface);mbuf_pkthdr_setheader(m,mbuf_data(m));
@@ -455,6 +541,15 @@ extern "C" void yukino_wifi_network_scan_bss(const struct lk_wifi_bss *b)
 {
     if(!b || !net.lock)return;
     IOLockLock(net.lock);
+    if(net.alive && b->channel<256){
+        unsigned k=0;while(k<net.known_count && memcmp(net.known[k].bssid,b->bssid,6))++k;
+        if(k<LK_WIFI_SCAN_MAX){net.known[k]=*b;if(k==net.known_count)++net.known_count;}
+        else {
+            unsigned weak=0;
+            for(unsigned i=1;i<net.known_count;++i)if(net.known[i].rssi<net.known[weak].rssi)weak=i;
+            if(b->rssi>=net.known[weak].rssi)net.known[weak]=*b;
+        }
+    }
     unsigned match=0;for(unsigned i=0;i<6;++i)if(net.bssid[i]!=0 && net.bssid[i]!=255)match=1;
     if(net.alive && net.scan_busy && b->channel<256 && (net.channels[b->channel/8]&(1U<<(b->channel%8))) &&
        (!net.ssid_bytes || (b->ssid_bytes==net.ssid_bytes && !memcmp(b->ssid,net.ssid,net.ssid_bytes))) &&

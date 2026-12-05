@@ -14,7 +14,11 @@
 #include <lk/xnu_irq.h>
 #include <lk/pearl_wifi_checkpoint.h>
 #include <lk/pearl_cdc_control.h>
+#include <lk/pearl_wifi_station.h>
 #include <libkern/libkern.h>
+#include <mach/mach_time.h>
+#include <kern/clock.h>
+#include <sys/random.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 
@@ -50,7 +54,9 @@ static unsigned char command_sequence;
 static unsigned scan_sequence=0x6f;
 static unsigned scan_polls;
 static unsigned scan_frames;
-static unsigned logged_events,logged_frames,logged_fw;
+static unsigned scan_band_frames[3],scan_privacy_frames[2];
+static unsigned scan_rx2_data,scan_rx2_software;
+static unsigned logged_events,logged_frames,logged_fw,logged_rx_rejects;
 static int scan_capability_pending=-1;
 static unsigned scan_capability_probed;
 static unsigned domain_v2;
@@ -60,6 +66,29 @@ static unsigned scan_mcu_diagnostics;
 static unsigned use_xaga_scan_setup;
 static unsigned use_pearl_bss_indices;
 static unsigned use_xaga_minimal;
+static unsigned use_runtime_nvram;
+struct scan_firmware_stats {
+    unsigned valid,channels[3],beacons[3],mdrdy[3],time_raw[3],reported_beacons[3];
+};
+static struct scan_firmware_stats scan_firmware;
+static struct lk_wifi_station station;
+static unsigned station_submitted,station_rx_drops,station_logged_events,station_mgmt_logs;
+static unsigned station_data_tx_logs,station_data_rx_logs,station_tx_free_logs;
+static int station_cleanup_error;
+static lk_u64 station_time(void)
+{
+    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000;
+}
+static int station_active(void)
+{return station.status.phase>LK_WIFI_STA_DOWN && station.status.phase<LK_WIFI_STA_RUN;}
+static int station_command(void *,const struct lk_wifi_station *,unsigned,unsigned);
+static int station_frame(void *,const void *,unsigned,int,int);
+static int station_random(void *context,void *p,unsigned n)
+{(void)context;read_random(p,n);return 0;}
+static void station_status(void *context,const struct lk_wifi_station_status *s)
+{(void)context;yukino_wifi_network_station(s);}
+static void station_input(void *context,const void *p,unsigned n)
+{(void)context;yukino_wifi_network_input(p,n);}
 
 static unsigned u16(const unsigned char *p){return p[0]|(unsigned)p[1]<<8;}
 static unsigned u32(const unsigned char *p){return u16(p)|u16(p+2)<<16;}
@@ -375,6 +404,23 @@ static int mask_poll_irqs(void)
     }
     return 0;
 }
+static int submit_runtime_nvram(struct lk_wifi_probe *s,const void *blob,unsigned bytes,
+                                 const struct lk_wifi_nvram *nv,unsigned char *seq)
+{
+    if(!nv->enabled)return -4;
+    unsigned char packet[64U+LK_WIFI_NVRAM_FRAGMENT];
+    for(unsigned i=0;i<nv->tags;++i){
+        unsigned used=0,sequence=(*seq)++;
+        (void)normal_header(packet,sizeof(packet),0x48,sequence,1);
+        if(lk_wifi_nvram_fragment(blob,bytes,i,packet+64,LK_WIFI_NVRAM_FRAGMENT,&used))return -1;
+        int error=send_packet(packet,sizeof(packet));
+        pearl_wifi_log("YukinoXNU: WiFi factory NVRAM fragment=%u/%u seq=%u used=%u DMA_rc=%d\n",
+            i+1,nv->tags,sequence,used,error);
+        if(error)return error;
+        ++s->nvram_submitted;delay(1000);
+    }
+    return 0;
+}
 static int configure_runtime(struct lk_wifi_probe *s)
 {
     s->nvram_submitted=0;
@@ -394,15 +440,18 @@ static int configure_runtime(struct lk_wifi_probe *s)
     int error=send_packet(packet,64U+12U);
     if(error)return error;
     if(use_xaga_minimal){
-        /* xaga b730de2 first-scan order: BASIC_CONFIG, DOMAIN_INFO,
-         * BSS_ACTIVATE, scan.  No country-power, NVRAM-fragment or PS
-         * commands are sent; their 1.5 KiB payloads are the main difference
-         * from the sequence that currently traps the firmware. */
+        /* Preserve the bounded xaga first-scan order. wfnv adds only the
+         * device's factory NVRAM fragments after DOMAIN and before BSS;
+         * it does not enable the other full-configuration commands. */
         delay(20000);
         unsigned domain_bytes=build_domain(packet,seq++,s->nvram.country);
         error=send_packet(packet,domain_bytes);
         if(error)return error;
         delay(20000);
+        if(use_runtime_nvram){
+            error=submit_runtime_nvram(s,blob,blob_bytes,&nv,&seq);
+            if(error)return error;
+        }
         build_bss_activate(packet,seq++,s->nvram.mac,1);
         error=send_packet(packet,64U+12U);
         if(error)return error;
@@ -420,16 +469,8 @@ static int configure_runtime(struct lk_wifi_probe *s)
     error=send_country_power_limits(packet,&seq,s->nvram.country);
     if(error)return error;
     /* wlanLoadManufactureData sends the regulatory commands before NVRAM. */
-    for(unsigned i=0;i<nv.tags;++i){
-        unsigned used=0;
-        (void)normal_header(packet,sizeof(packet),0x48,seq++,1);
-        if(lk_wifi_nvram_fragment(blob,blob_bytes,i,packet+64,
-                                  LK_WIFI_NVRAM_FRAGMENT,&used))return -1;
-        error=send_packet(packet,sizeof(packet));
-        if(error)return error;
-        ++s->nvram_submitted;
-        delay(1000);
-    }
+    error=submit_runtime_nvram(s,blob,blob_bytes,&nv,&seq);
+    if(error)return error;
 
     if(use_xaga_scan_setup){
         /* The full reset (PM_BSS_ABORT + remove STA records) trapped the
@@ -490,6 +531,9 @@ int yukino_wifi_board_probe(struct lk_wifi_probe *s,const struct lk_wifi_bundle 
     (void)PE_parse_boot_argn("wfbss",&use_pearl_bss_indices,sizeof(use_pearl_bss_indices));
     use_xaga_minimal=0;
     (void)PE_parse_boot_argn("wfxagamini",&use_xaga_minimal,sizeof(use_xaga_minimal));
+    use_runtime_nvram=0;
+    (void)PE_parse_boot_argn("wfnv",&use_runtime_nvram,sizeof(use_runtime_nvram));
+    if(use_runtime_nvram>1)return -1;
     if(use_xaga_minimal){
         use_xaga_scan_setup=1;
         use_pearl_bss_indices=0;
@@ -541,6 +585,7 @@ int yukino_wifi_board_probe(struct lk_wifi_probe *s,const struct lk_wifi_bundle 
     scan_capability_probed=0;
     scan_capability_pending=-1;
     s->runtime_ready=1;s->device_active=1;s->control_ready=1;s->stage=200;
+    s->scan_dualband=!domain_v2&&!scan_2g_only&&!scan_passive_channel;
     pearl_wifi_log("YukinoXNU: WiFi live ready MAC=%02x:%02x:%02x:%02x:%02x:%02x country=%c%c nvram=%u\n",
         s->nvram.mac[0],s->nvram.mac[1],s->nvram.mac[2],s->nvram.mac[3],s->nvram.mac[4],s->nvram.mac[5],
         s->nvram.country[0]?s->nvram.country[0]:'0',s->nvram.country[1]?s->nvram.country[1]:'0',
@@ -554,12 +599,14 @@ int yukino_wifi_board_stop(void)
         return -1;
     }
     radio=0;
+    lk_wifi_secret_clear(&station,sizeof(station));station_submitted=0;station_cleanup_error=0;
     int error=pearl_wifi_power_end_live();
     owner_probe=0;pearl_cdc_guard_stop();return error;
 }
 int yukino_wifi_runtime_enable(struct lk_wifi_probe *s,unsigned active)
 {
     if(!s||!radio||active>1)return -1;
+    if(!active)yukino_wifi_runtime_disconnect();
     unsigned char packet[128];
     /* CMD_ID_NIC_POWER_CTRL mode 1 shuts N9 down; it is not an enable bit.
      * Keep the runtime/DMA owner alive and toggle the BSS activation only. */
@@ -623,6 +670,7 @@ static void scan_mcu_snapshot(unsigned seq,const char *phase)
 int yukino_wifi_runtime_scan(struct lk_wifi_probe *s)
 {
     if(!s||!radio||!s->control_ready||!s->device_active||s->scan_active)return -1;
+    if(station_active() || station.status.phase==LK_WIFI_STA_RUN)return -16;
     /* The hardware watchdog is a last-resort bus-hang recovery, not a scan
      * deadline.  Give the firmware time to answer; the scan timeout below
      * completes the request normally and stops the guard well before this. */
@@ -646,6 +694,9 @@ int yukino_wifi_runtime_scan(struct lk_wifi_probe *s)
         s->scan_active=1;s->scan_done=0;s->scan_sequence=seq;s->scan_received=0;s->scan_channels=0;
         s->scan_raw=s->scan_rejected=0;s->scan_error=0;
         scan_polls=0;scan_frames=0;
+        memset(scan_band_frames,0,sizeof(scan_band_frames));memset(scan_privacy_frames,0,sizeof(scan_privacy_frames));
+        scan_rx2_data=scan_rx2_software=0;
+        memset(&scan_firmware,0,sizeof(scan_firmware));
     }
     pearl_wifi_log("YukinoXNU: WiFi scan submit seq=%u mode=%s rc=%d\n",
         seq,scan_uses_active_probe(s->nvram.country)?"active":"passive",e);
@@ -660,9 +711,23 @@ int yukino_wifi_runtime_scan(struct lk_wifi_probe *s)
     }
     return e;
 }
+static int scan_frame_rejected(const unsigned char *buf,unsigned bytes,
+                               unsigned off,const char *reason)
+{
+    if(logged_rx_rejects<16){
+        ++logged_rx_rejects;
+        unsigned d0=0,d1=0,d2=0,d3=0,fc=0xffff;
+        if(bytes>=16){d0=u32(buf);d1=u32(buf+4);d2=u32(buf+8);d3=u32(buf+12);}
+        if(off && off<=bytes && bytes-off>=2)fc=u16(buf+off);
+        /* Descriptor metadata only: never dump nearby SSIDs or addresses. */
+        pearl_wifi_log("YukinoXNU: WiFi scan RX rejected reason=%s bytes=%u off=%u fc=%04x RXD=%08x/%08x/%08x/%08x\n",
+            reason,bytes,off,fc,d0,d1,d2,d3);
+    }
+    return -1;
+}
 static int parse_frame(const unsigned char *buf,unsigned bytes)
 {
-    if(bytes<32)return -1;
+    if(bytes<32)return scan_frame_rejected(buf,bytes,0,"short-rxd");
     unsigned d0=buf[0]|(unsigned)buf[1]<<8|(unsigned)buf[2]<<16|(unsigned)buf[3]<<24;
     unsigned d1=buf[4]|(unsigned)buf[5]<<8|(unsigned)buf[6]<<16|(unsigned)buf[7]<<24;
     unsigned d2=buf[8]|(unsigned)buf[9]<<8|(unsigned)buf[10]<<16|(unsigned)buf[11]<<24;
@@ -670,50 +735,84 @@ static int parse_frame(const unsigned char *buf,unsigned bytes)
     unsigned total=d0&0xffff;
     unsigned pkt=(d0>>27)&0x1f;
     unsigned sw=(d0>>16)&RX_SW_TYPE_MASK;
-    if(total<24||total>bytes)return -1;
-    if(pkt!=2&&sw!=RX_SW_FRAME)return -1;
-    if(d1&(0x0b800000U))return -2; /* FCS/ICV/CLM/cipher mismatch */
+    if(total<24||total>bytes)return scan_frame_rejected(buf,bytes,0,"length");
+    if(pkt!=2&&sw!=RX_SW_FRAME)return scan_frame_rejected(buf,bytes,0,"packet-type");
+    /* nic_rxd_v2_sanity_check treats FCS/ICV/MIC as integrity failures.
+     * CLM is a cipher-length status, not an FCS failure. It may accompany
+     * raw unprotected management with no cipher header. Accept it only
+     * after the strict Beacon/Probe Response checks below. */
+    if((d1&0x0e000000U)||(d2&0x01800000U))return scan_frame_rejected(buf,bytes,0,"rx-error");
     unsigned groups=(d1>>11)&0x1f;
-    unsigned off=24;
+    unsigned off=24,rxv3=0;
     if(groups&8)off+=16;
     if(groups&1)off+=16;
     if(groups&2)off+=8;
-    if(groups&4)off+=8;
+    if(groups&4){rxv3=off;off+=8;}
     if(groups&16)off+=72;
-    off+=(d2>>14)&3;
-    if(off+36>total)return -1;
+    /* CONNAC2X encodes header padding in two-byte units, not bytes. */
+    off+=((d2>>14)&3)*2U;
+    if(off+36>total)return scan_frame_rejected(buf,bytes,off,"layout");
     const unsigned char *f=buf+off;unsigned n=total-off;
     unsigned fc=u16(f);
     if((fc&0x00fc)!=0x0080U&&(fc&0x00fc)!=0x0050U)return 1;
-    if((fc&0x4703U)||u16(f+22)&15)return -1;
-    unsigned any=0;for(unsigned i=16;i<22;++i)any|=f[i];if(!any)return -1;
+    if((fc&0x4703U)||u16(f+22)&15)return scan_frame_rejected(buf,bytes,off,"frame-flags");
+    if((d1&0x001f0000U)||(d2&(1U<<13)))return scan_frame_rejected(buf,bytes,off,"cipher-or-translation");
+    unsigned any=0;for(unsigned i=16;i<22;++i)any|=f[i];if(!any)return scan_frame_rejected(buf,bytes,off,"bssid");
     struct lk_wifi_bss b={0};
     b.interval=(unsigned short)u16(f+32);b.capability=(unsigned short)u16(f+34);
     for(unsigned i=0;i<6;++i)b.bssid[i]=f[16+i];
-    unsigned at=36,ssid=0;b.rssi=-95;
+    /* SOC7 CONNAC2X group3 RXV[1] contains RCPI0/1, in half-dB
+     * units above -110dBm. Stock scan.c uses RCPI_MODE_MAX. Missing or
+     * invalid measurements must not invent a usable signal strength. */
+    unsigned rcpi0=255,rcpi1=255,rcpi=0;
+    if(rxv3){
+        rcpi0=buf[rxv3+4];rcpi1=buf[rxv3+5];
+        if(rcpi0<=220)rcpi=rcpi0;
+        if(rcpi1<=220&&rcpi1>rcpi)rcpi=rcpi1;
+    }
+    unsigned at=36,ssid=0;b.rssi=(int)(rcpi>>1)-110;
     while(at+2<=n){
         unsigned id=f[at],len=f[at+1];
-        if(len>n-at-2)return -1;
+        if(len>n-at-2)return scan_frame_rejected(buf,bytes,off,"ie-length");
         const unsigned char *v=f+at+2;
-        if(id==0){if(ssid++||len>32)return -1;b.ssid_bytes=len;memcpy(b.ssid,v,len);}
+        if(id==0){if(ssid++||len>32)return scan_frame_rejected(buf,bytes,off,"ssid-length");b.ssid_bytes=len;memcpy(b.ssid,v,len);}
         if(id==3&&len==1)b.channel=v[0];
         if((id==1||id==50))for(unsigned i=0;i<len&&b.rate_count<15;++i)b.rates[b.rate_count++]=v[i]&127;
         if(len+2<=LK_WIFI_SCAN_IE_MAX-b.ie_bytes){memcpy(b.ies+b.ie_bytes,f+at,len+2);b.ie_bytes+=len+2;}
         at+=len+2;
     }
-    if(!ssid||!b.channel){
-        unsigned ch=(d3>>8)&255;
-        if(!b.channel&&ch>=1&&ch<=14)b.channel=ch;
-    }
-    if(!b.channel||b.channel>14)return -1;
+    /* 5GHz beacons need not carry a DS Parameter Set. SOC7 RXD DW3
+     * bits15:8 contain the receive channel (149/161 on the real device). */
+    if(!b.channel)b.channel=(d3>>8)&255;
+    unsigned band=lk_wifi_scan_band(b.channel);
+    if(!band||(scan_2g_only&&band==2))return scan_frame_rejected(buf,bytes,off,"channel-scope");
     if(!logged_frames){
         logged_frames=1;
-        pearl_wifi_log("YukinoXNU: WiFi first data RXD=%08x/%08x/%08x/%08x groups=%x off=%u frame=%u SSID=%u ch=%u\n",
-            d0,d1,d2,d3,groups,off,n,b.ssid_bytes,b.channel);
+        pearl_wifi_log("YukinoXNU: WiFi first data RXD=%08x/%08x/%08x/%08x groups=%x off=%u frame=%u SSID=%u ch=%u rssi=%d rcpi=%u/%u\n",
+            d0,d1,d2,d3,groups,off,n,b.ssid_bytes,b.channel,b.rssi,rcpi0,rcpi1);
     }
     ++scan_frames;
+    ++scan_band_frames[band];++scan_privacy_frames[!!(b.capability&16)];
     yukino_wifi_network_scan_bss(&b);
     return 0;
+}
+static void scan_firmware_statistics(const unsigned char *p,unsigned bytes,unsigned seq)
+{
+    /* Stock EVENT_SCAN_DONE v4: 64-entry channel/idle/B&P/MDRDY arrays,
+     * then two aggregate beacon counts and the 64-entry scan-time array.
+     * Keep unknown versions unparsed rather than infer their layout. */
+    if(bytes!=488 || p[18]!=4 || p[28]>64)return;
+    struct scan_firmware_stats st={.valid=1};
+    for(unsigned i=0;i<p[28];++i){
+        unsigned band=lk_wifi_scan_band(p[32+i]);if(!band)continue;
+        ++st.channels[band];st.beacons[band]+=p[224+i];st.mdrdy[band]+=p[288+i];
+        st.time_raw[band]+=u16(p+360+2*i);
+    }
+    st.reported_beacons[1]=u32(p+352);st.reported_beacons[2]=u32(p+356);
+    scan_firmware=st;
+    pearl_wifi_log("YukinoXNU: WiFi firmware scan seq=%u channels2g=%u channels5g=%u bss2g=%u bss5g=%u mdrdy2g=%u mdrdy5g=%u time2g_raw=%u time5g_raw=%u reported_bss=%u/%u\n",
+        seq,st.channels[1],st.channels[2],st.beacons[1],st.beacons[2],st.mdrdy[1],st.mdrdy[2],
+        st.time_raw[1],st.time_raw[2],st.reported_beacons[1],st.reported_beacons[2]);
 }
 static void finish_scan(struct lk_wifi_probe *s,int error)
 {
@@ -729,10 +828,18 @@ static void finish_scan(struct lk_wifi_probe *s,int error)
     yukino_wifi_network_scan_complete(error,s->scan_channels,s->scan_received);
     pearl_wifi_log("YukinoXNU: WiFi scan done seq=%u frames=%u raw=%u rejected=%u rc=%d\n",
         scan_sequence,scan_frames,s->scan_raw,s->scan_rejected,error);
+    pearl_wifi_log("YukinoXNU: WiFi scan bands seq=%u 2g=%u 5g=%u open=%u protected=%u\n",
+        scan_sequence,scan_band_frames[1],scan_band_frames[2],scan_privacy_frames[0],scan_privacy_frames[1]);
+    pearl_wifi_log("YukinoXNU: WiFi scan RX2 seq=%u normal-data=%u software-frame=%u\n",
+        scan_sequence,scan_rx2_data,scan_rx2_software);
 }
 int yukino_wifi_runtime_poll(struct lk_wifi_probe *s)
 {
     if(!s||!radio||s->runtime_ready!=1)return -1;
+    if(station_submitted){
+        unsigned command=station_submitted-1;station_submitted=0;
+        (void)lk_wifi_station_control_sent(&station,command);
+    }
     /* Capture the first two RX polls in pstore, including the one that
      * stopped after the first empty poll on Pearl. Arming the trace does
      * not perform a readiness probe or access hardware. */
@@ -774,16 +881,44 @@ int yukino_wifi_runtime_poll(struct lk_wifi_probe *s)
         ++s->runtime_events;
         /* RX2 carries management frames as well as MCU events. The
          * descriptor type must be checked before reading a WIFI_EVENT. */
-        if(ring==0||ring==1||(ring==2&&bytes>=4&&(u16(buffer+2)&RX_SW_TYPE_MASK)==RX_SW_FRAME)){
-            ++s->scan_raw;
-            int frame=parse_frame(buffer,bytes);
-            if(frame<0)++s->scan_rejected;
-            else if(!frame)++s->scan_received;
+        if(bytes>=8 && (u32(buffer)>>27)==6){
+            int te=pearl_wfdma_live_tx_complete(radio,buffer,bytes);
+            if(station_tx_free_logs++<8)pearl_wifi_log("YukinoXNU: WiFi TX_FREE ring=%u bytes=%u rc=%d\n",ring,bytes,te);
+        }else if(ring==0||ring==1||(ring==2&&bytes>=24&&
+                  ((u32(buffer)>>27)==2||(u16(buffer+2)&RX_SW_TYPE_MASK)==RX_SW_FRAME))){
+            /* RX2 is not event-only. Classify both hardware RX_DATA and
+             * software management frames before interpreting WIFI_EVENT. */
+            if(s->scan_active && ring==2){
+                if((u32(buffer)>>27)==2)++scan_rx2_data;else ++scan_rx2_software;
+            }
+            if(station.status.phase>=LK_WIFI_STA_AUTH && station.status.phase<=LK_WIFI_STA_RUN){
+                struct lk_wifi_rx_packet packet;
+                int error=pearl_wifi_station_rx(buffer,bytes,&packet);
+                if(!error){
+                    int pe=lk_wifi_station_receive_parsed(&station,&packet,station_time());
+                    if((ring==0||ring==1||(packet.ethernet))&&station_data_rx_logs++<16){
+                        unsigned et=packet.ethernet&&packet.bytes>=14?((unsigned)packet.data[12]<<8)|packet.data[13]:0;
+                        pearl_wifi_log("YukinoXNU: WiFi DATA RX ring=%u bytes=%u eth=%u wlan=%u cipher=%u et=%04x rc=%d rxd=%08x/%08x/%08x\n",
+                            ring,packet.bytes,packet.ethernet,packet.wlan,packet.cipher,et,pe,u32(buffer),u32(buffer+4),u32(buffer+8));
+                    }
+                }else {
+                    ++station.status.rx_packets;++station.status.rejected;station.status.rx_reject_code=(unsigned)-error;
+                    if(station_rx_drops++<8)pearl_wifi_log("YukinoXNU: WiFi station RX reject ring=%u bytes=%u rc=%d rxd=%08x/%08x/%08x\n",
+                        ring,bytes,error,bytes>=4?u32(buffer):0,bytes>=8?u32(buffer+4):0,bytes>=12?u32(buffer+8):0);
+                }
+            }
+            if(s->scan_active){
+                ++s->scan_raw;
+                int frame=parse_frame(buffer,bytes);
+                if(frame<0)++s->scan_rejected;
+                else if(!frame)++s->scan_received;
+            }
         }else if(ring==2){
             if(bytes<24+12)continue;
             const unsigned char *p=buffer+24;
             unsigned len=u16(p),type=u16(p+2),eid=p[4],seq=p[5];
             if(len<12||len>bytes-24)continue;
+            (void)pearl_wifi_station_event(&station,p,len,station_time());
             if(eid==0xec&&(int)seq==scan_capability_pending){
                 unsigned capability_format=0;
                 int error=parse_domain_capabilities(p,len,&capability_format);
@@ -794,7 +929,7 @@ int yukino_wifi_runtime_poll(struct lk_wifi_probe *s)
             /* Vendor EVENT_DEBUG_MSG has a 12-byte header after WIFI_EVENT.
              * Preserve bounded ASCII diagnostics instead of hiding the reason
              * firmware rejected a command behind a generic scan timeout. */
-            if(eid==0x27&&len>=24&&p[14]==3&&(s->scan_active||logged_fw<8)){
+            if(eid==0x27&&len>=24&&p[14]==3&&(s->scan_active||station_active()||logged_fw<8)){
                 unsigned n=u16(p+20);
                 if(n<=len-24){
                     char message[256];if(n>255)n=255;
@@ -803,8 +938,9 @@ int yukino_wifi_runtime_poll(struct lk_wifi_probe *s)
                     pearl_wifi_log("YukinoXNU: WiFi firmware: %s\n",message);
                 }
             }
-            if(logged_events<24||(s->scan_active&&eid!=7)){
+            if(logged_events<24||(s->scan_active&&eid!=7)||(station_active()&&station_logged_events<32)){
                 ++logged_events;
+                if(station_active())++station_logged_events;
                 pearl_wifi_log("YukinoXNU: WiFi evt len=%u type=%04x eid=%u seq=%u data=%02x%02x%02x%02x\n",
                     len,type,eid,seq,len>12?p[12]:0,len>13?p[13]:0,len>14?p[14]:0,len>15?p[15]:0);
             }
@@ -814,6 +950,7 @@ int yukino_wifi_runtime_poll(struct lk_wifi_probe *s)
                  * then ucCompleteChanCount at payload offset 4. */
                 if(scan==scan_sequence){
                     s->scan_done=1;s->scan_channels=p[16];
+                    scan_firmware_statistics(p,len,scan);
                     pearl_wifi_log("YukinoXNU: WiFi scan completion seq=%u channels=%u state=%u version=%u bytes=%u\n",
                         scan,p[16],p[17],p[18],len);
                 }
@@ -844,14 +981,98 @@ int yukino_wifi_runtime_poll(struct lk_wifi_probe *s)
     }
     pearl_wifi_progress_mark(PEARL_WIFI_POLL_END,scan_polls);
     if(trace)pearl_wifi_log("YukinoXNU: WiFi scan runtime returned polls=%u active=%u\n",scan_polls,s->scan_active);
-    if(!s->scan_active)pearl_cdc_guard_stop();
+    lk_wifi_station_tick(&station,station_time());
+    if(!s->scan_active && !station_active())pearl_cdc_guard_stop();
     return 0;
 }
 int yukino_wifi_runtime_join(struct lk_wifi_probe *s,const struct lk_wifi_join *join,const struct lk_wifi_bss *ap)
 {
-    (void)s;(void)join;(void)ap;
-    return -1;
+    if(!s || !join || !ap || s!=owner_probe || !radio || !s->control_ready || !s->device_active || s->scan_active)return -1;
+    unsigned band=lk_wifi_scan_band(ap->channel);
+    if(!band || (band==2 && !s->scan_dualband) || use_pearl_bss_indices)return -4;
+    yukino_wifi_runtime_disconnect();station_submitted=0;station_rx_drops=0;station_logged_events=0;station_mgmt_logs=0;
+    station_data_tx_logs=0;station_data_rx_logs=0;station_tx_free_logs=0;
+    if(station_cleanup_error)return station_cleanup_error;
+    const struct lk_wifi_station_io io={s,station_command,station_frame,station_random,station_status,station_input};
+    int error=pearl_cdc_guard_start(20);if(error)return error;
+    error=lk_wifi_station_begin_soc7(&station,&io,s->nvram.mac,join,ap,station_time());
+    pearl_wifi_log("YukinoXNU: WiFi SOC7 join band=%u channel=%u WPA2=%u rc=%d\n",band,ap->channel,join->auth_upper==8,error);
+    if(error)pearl_cdc_guard_stop();
+    return error;
 }
-void yukino_wifi_runtime_disconnect(void){}
-int yukino_wifi_runtime_output(const void *p,unsigned bytes){(void)p;(void)bytes;return -1;}
-void yukino_wifi_runtime_data_counts(unsigned *tx,unsigned *rx){if(tx)*tx=0;if(rx)*rx=0;}
+void yukino_wifi_runtime_disconnect(void)
+{
+    if(!radio || !station.io.command)return;
+    int was_active=station_active();
+    station.now=station_time();lk_wifi_station_disconnect(&station,0);
+    /* Worker only, no BSD lock. Retain WTBL until TX_DONE or bounded expiry. */
+    for(unsigned i=0;station.status.phase==LK_WIFI_STA_DISCONNECTING && i<220;++i){
+        if(owner_probe)(void)yukino_wifi_runtime_poll(owner_probe);
+        if(station.status.phase==LK_WIFI_STA_DISCONNECTING)delay(1000);
+    }
+    if(station.status.phase==LK_WIFI_STA_DISCONNECTING)lk_wifi_station_tick(&station,station.deadline);
+    /* Drain trailing SOC7 teardown events (e.g. eid=17 after CH_RELEASE/PEER_REMOVE/BSS_IDLE)
+     * so an immediate AP switch does not collide with the previous BSS cleanup. */
+    if(was_active && owner_probe){
+        for(unsigned i=0;i<50;++i){
+            (void)yukino_wifi_runtime_poll(owner_probe);
+            delay(1000);
+        }
+    }
+    station_submitted=0;
+}
+int yukino_wifi_runtime_output(const void *p,unsigned bytes)
+{return lk_wifi_station_output(&station,p,bytes);}
+void yukino_wifi_runtime_data_counts(unsigned *tx,unsigned *rx)
+{if(tx)*tx=station.status.data_tx;if(rx)*rx=station.status.rx;}
+static int station_aux(unsigned cid,const void *body,unsigned bytes)
+{
+    unsigned char packet[128];if(bytes>64)return -1;
+    if(normal_header(packet,64+bytes,cid,++command_sequence,1))return -1;
+    memcpy(packet+64,body,bytes);return send_packet(packet,64+bytes);
+}
+static int station_command(void *context,const struct lk_wifi_station *s,unsigned cmd,unsigned seq)
+{
+    (void)context;(void)seq;
+    unsigned char packet[272];unsigned used=0;int error=0;
+    if(cmd==LK_WIFI_STA_PEER_REMOVE && s->join.auth_upper && s->handshake>=3){
+        for(unsigned key=LK_WIFI_STA_PAIRWISE_KEY;key<=LK_WIFI_STA_GROUP_KEY;++key){
+            error=pearl_wifi_station_command(s,key,++command_sequence,packet,sizeof(packet),&used);
+            if(!error){packet[64]=0;packet[64+13]=0;memset(packet+64+16,0,48);error=send_packet(packet,used);}
+            lk_wifi_secret_clear(packet,sizeof(packet));if(error)goto done;
+        }
+    }
+    if(cmd==LK_WIFI_STA_BSS_IDLE){unsigned char abort[4]={0};error=station_aux(0x17,abort,sizeof(abort));if(error)goto done;}
+    error=pearl_wifi_station_command(s,cmd,++command_sequence,packet,sizeof(packet),&used);
+    if(!error)error=send_packet(packet,used);
+    lk_wifi_secret_clear(packet,sizeof(packet));
+    if(!error && cmd==LK_WIFI_STA_PORT_OPEN){
+        unsigned char pm[12]={0};pm[1]=1;p16(pm+2,s->status.aid);p16(pm+4,s->ap.interval ? s->ap.interval:100);
+        error=station_aux(0x16,pm,sizeof(pm));
+        unsigned char cam[8]={0};if(!error)error=station_aux(5,cam,sizeof(cam));
+    }
+done:
+    if(error && (cmd==LK_WIFI_STA_CH_RELEASE || cmd==LK_WIFI_STA_PEER_REMOVE || cmd==LK_WIFI_STA_BSS_IDLE))station_cleanup_error=error;
+    if(!error && s->pending==cmd+1 && cmd!=LK_WIFI_STA_CH_REQUEST)station_submitted=cmd+1;
+    pearl_wifi_log("YukinoXNU: WiFi SOC7 control command=%u seq=%u DMA_rc=%d\n",cmd,(unsigned)command_sequence,error);
+    return error;
+}
+static int station_frame(void *context,const void *frame,unsigned bytes,int management,int protect)
+{
+    (void)context;
+    if(!management){
+        int error=pearl_wfdma_live_data(radio,frame,bytes,protect);
+        if(station_data_tx_logs++<16){
+            unsigned et=bytes>=14?((unsigned)((const unsigned char *)frame)[12]<<8)|((const unsigned char *)frame)[13]:0;
+            pearl_wifi_log("YukinoXNU: WiFi DATA TX bytes=%u et=%04x prot=%d rc=%d\n",bytes,et,protect,error);
+        }
+        return error;
+    }
+    unsigned char packet[LK_WIFI_STATION_FRAME+36];unsigned used=0;
+    unsigned band=lk_wifi_scan_band(station.ap.channel);
+    int error=pearl_wifi_station_management(frame,bytes,band,packet,sizeof(packet),&used);
+    if(!error)error=send_packet(packet,used);
+    if(station_mgmt_logs++<16)pearl_wifi_log("YukinoXNU: WiFi SOC7 mgmt TX fc=%02x%02x len=%u band=%u rc=%d\n",
+        bytes>1?((const unsigned char *)frame)[1]:0,bytes>0?((const unsigned char *)frame)[0]:0,bytes,band,error);
+    return error;
+}

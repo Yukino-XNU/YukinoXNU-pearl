@@ -10,6 +10,7 @@ from test_pearl_wifi_power import ROOT
 
 MODEL = r'''
 static uint32_t rgu[1024],cfg_on[1024],ckgen[1024],host[1024],sleep_regs[1024],wf_cfg[1024];
+static uint32_t ckgen_alias[1024];
 static unsigned wf_maps,wf_reads,wf_on,wf_off,coex_writes;
 static unsigned wf_runtime_reads_only;
 static int wf_requested,wf_ever_on;
@@ -18,7 +19,10 @@ static vm_offset_t wf_map(vm_offset_t pa){
     assert(ever_on&&!closing);
     if(pa==0x18000000)return is("wf_map_rgu")?0:(uintptr_t)rgu;
     if(pa==0x18001000)return is("wf_map_on")?0:(uintptr_t)cfg_on;
-    if(pa==0x18012000)return is("wf_map_clk")?0:(uintptr_t)ckgen;
+    /* XNU io_map allocates a fresh VA, even for an already mapped PA.
+     * Both aliases still access the same physical clock registers. */
+    if(pa==0x18012000)return is("wf_map_clk")?0:
+        is("wf_pos3_remap")?(uintptr_t)ckgen_alias:(uintptr_t)ckgen;
     if(pa==0x18060000)return is("wf_map_host")?0:(uintptr_t)host;
     assert(pa==0x184c3000||pa==0x184b0000);
     assert((rgu[0x10/4]&128)&&(host[0xa10/4]&(1U<<30)));
@@ -29,6 +33,7 @@ static vm_offset_t wf_map(vm_offset_t pa){
     return is("wf_map_cfg")?0:(uintptr_t)wf_cfg;
 }
 static uint32_t wf_read(vm_offset_t base,unsigned off){
+    if(base==(uintptr_t)ckgen_alias)base=(uintptr_t)ckgen;
     if(wf_runtime_reads_only){
         assert(base!=(uintptr_t)rgu);
         assert(base!=(uintptr_t)cfg_on||off!=0x444);
@@ -42,6 +47,13 @@ static uint32_t wf_read(vm_offset_t base,unsigned off){
     return *(volatile uint32_t *)(base+off);
 }
 static void wf_tick(void){
+    for(unsigned i=0;i<2;++i){
+        unsigned bank=i?0x70:0x60;
+        for(unsigned alias=4;alias<=8;alias+=4){
+            ckgen[(bank+alias)/4]|=ckgen_alias[(bank+alias)/4];
+            ckgen_alias[(bank+alias)/4]=0;
+        }
+    }
     for(unsigned i=0;i<2;++i){
         unsigned bank=i?0x70:0x60;
         if(ckgen[(bank+4)/4]){
@@ -75,6 +87,12 @@ int main(int argc,char **argv){
     cfg_on[0x440/4]=0x81;cfg_on[0x444/4]=0xa2000000U;
     rgu[0x10/4]=0x12;rgu[0x120/4]=0x20;
     ckgen[0x60/4]=initial_coex0;ckgen[0x70/4]=initial_coex1;
+    if(is("wf_pos3_clocks")||is("wf_pos3_remap")||is("wf_unowned_all_ones")||is("wf_bad_pos3_coex1")){
+        wifi_pos3_clocks_owned=!is("wf_unowned_all_ones");
+        wifi_pos3_clocks_base=wifi_pos3_clocks_owned?(uintptr_t)ckgen:0;
+        initial_coex0=UINT32_MAX;initial_coex1=is("wf_bad_pos3_coex1")?UINT32_MAX:0x0000ffff;
+        ckgen[0x60/4]=initial_coex0;ckgen[0x70/4]=initial_coex1;
+    }
     wf_cfg[0x10/4]=is("wf_wrong_ip")?0x02050100:is("wf_ip_invalid")?UINT32_MAX:0x02040100;
     if(is("wf_owned")){rgu[0x10/4]|=128;host[0xa10/4]|=1U<<30;}
     if(is("wf_cpu_running"))rgu[0x120/4]|=1;
@@ -88,7 +106,7 @@ int main(int argc,char **argv){
     if(is("wf_dma_tx_stuck"))sleep_regs[0xc/4]|=1U<<23;
     if(is("wf_dma_rx_stuck"))sleep_regs[0xc/4]|=1U<<21;
     pearl_wifi_power_probe();pearl_wifi_power_probe();
-    int success=is("wf_success")||is("wf_ip_delayed")||is("wf_unprotected")||is("wf_recorded_xaga52");
+    int success=is("wf_success")||is("wf_ip_delayed")||is("wf_unprotected")||is("wf_recorded_xaga52")||is("wf_pos3_clocks")||is("wf_pos3_remap");
     int retained=is("wf_off_timeout")||is("wf_protect_timeout")||is("wf_clock_restore_fail")||is("wf_power_lost");
     if(success){assert(strstr(text,"WFSYS IP=02040100")&&strstr(text,"W3 result=1; CONN off/protected"));assert(wf_maps==2&&wf_reads>0&&wf_on==1&&wf_off==1);}
     else if(retained){assert(strstr(text,"W3 result=-1"));if(!is("wf_power_lost"))assert(!off);assert(!strstr(text,"W1 restored"));}
@@ -100,6 +118,7 @@ int main(int argc,char **argv){
     if(is("wf_owned")||is("wf_cpu_running")||is("wf_override")||is("wf_invalid")||!strncmp(scenario,"wf_map_",7)&&wf_maps==0)assert(!wf_on);
     if(is("wf_on_timeout")||is("wf_release_timeout")||is("wf_clock_fail"))assert(!wf_maps&&!wf_reads);
     if(is("wf_dma_tx_stuck")||is("wf_dma_rx_stuck")||is("wf_map_sleep"))assert(!wf_reads);
+    if(is("wf_unowned_all_ones")||is("wf_bad_pos3_coex1"))assert(!wf_on&&!wf_maps);
     return 0;
 }
 '''
@@ -195,7 +214,7 @@ int pearl_wifi_start_rom_live(void *arg,int (*ready)(void *)){
         src='\n'.join(l for l in src.splitlines() if not l.startswith('#include'))
         src=src.replace('return *(volatile uint32_t *)(base+off);','return checked_read(base,off);')
         src=src.replace('uint32_t value=*(volatile uint32_t *)(base+off);','uint32_t value=checked_read(base,off);')
-        cases=['wf_success','wf_recorded_xaga52','wf_override','wf_ip_delayed','wf_wrong_ip','wf_ip_invalid','wf_owned','wf_cpu_running','wf_unprotected','wf_invalid',
+        cases=['wf_success','wf_recorded_xaga52','wf_pos3_clocks','wf_pos3_remap','wf_unowned_all_ones','wf_bad_pos3_coex1','wf_override','wf_ip_delayed','wf_wrong_ip','wf_ip_invalid','wf_owned','wf_cpu_running','wf_unprotected','wf_invalid',
                'wf_map_rgu','wf_map_on','wf_map_clk','wf_map_host','wf_map_sleep','wf_map_cfg','wf_clock_fail','wf_on_timeout',
                'wf_release_timeout','wf_dma_tx_stuck','wf_dma_rx_stuck','wf_protect_timeout','wf_off_timeout','wf_clock_restore_fail','wf_power_lost']
         with tempfile.TemporaryDirectory() as d:

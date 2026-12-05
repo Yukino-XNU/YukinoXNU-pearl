@@ -32,11 +32,18 @@ int pearl_usb_log_checkpoint_line(const char *);
 #define printf test_printf
 #define pearl_wifi_log test_printf
 #define __atomic_thread_fence(order) model_tick()
+#define yukino_pmif_open test_pmif_open
+#define yukino_pmif_read test_pmif_read
+#define yukino_pmif_update test_pmif_update
+static int test_pmif_open(uint64_t base,uint64_t size){(void)base;(void)size;return -1;}
+static int test_pmif_read(unsigned slave,unsigned address,unsigned char *value){(void)slave;(void)address;*value=0;return -1;}
+static int test_pmif_update(unsigned slave,unsigned address,unsigned mask,unsigned value){(void)slave;(void)address;(void)mask;(void)value;return -1;}
 ACTUAL_SOURCE
 #undef printf
 static const char *scenario;
 static uint32_t spm[1024],infra[1024],top[1024];
 static uint64_t ticks;
+int pearl_bluetooth_probe(void *owner,int (*gate)(void *)){(void)owner;(void)gate;assert(0);return -1;}
 static unsigned maps,writes,on,off,clocks,waits;
 static unsigned requests_staged[3];
 static int was_requested,ever_on,closing;
@@ -62,7 +69,11 @@ int pearl_wifi_start_rom_scan(void *arg,int (*ready)(void *)){return pearl_wifi_
 int pearl_wifi_start_rom_live(void *arg,int (*ready)(void *)){return pearl_wifi_start_rom(arg,ready);}
 static int deferred(void){return is("recorded_clock_deferred")||is("deferred_primary_timeout");}
 static int test_printf(const char *f,...){va_list ap;va_start(ap,f);int n=vsnprintf(text+used,sizeof(text)-used,f,ap);va_end(ap);assert(n>=0&&(unsigned)n<sizeof(text)-used);used+=n;return n;}
-static int PE_parse_boot_argn(const char *n,void *v,unsigned z){assert(!strcmp(n,"yukino-wifi-probe")&&z==sizeof(int));*(int *)v=is("disabled")?1:2;return !is("missing_arg");}
+static int PE_parse_boot_argn(const char *n,void *v,unsigned z){
+    assert(z==sizeof(int));
+    if(!strcmp(n,"wfadie")){*(int *)v=0;return 1;}
+    assert(!strcmp(n,"yukino-wifi-probe"));*(int *)v=is("disabled")?1:2;return !is("missing_arg");
+}
 static int SecureDTLookupEntry(DTEntry p,const char *n,DTEntry *o){assert(!p&&!strcmp(n,"/wlan"));*o=(void *)1;return is("missing_node")?-1:0;}
 static int SecureDTGetProperty(DTEntry n,const char *key,const void **v,unsigned *z){
     static char compatible[]="xiaomi,pearl-soc7-wifi";

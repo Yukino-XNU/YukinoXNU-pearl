@@ -1,4 +1,4 @@
-/* WPA2-PSK/CCMP and open 2.4GHz legacy station. One worker owns this state;
+/* WPA2-PSK/CCMP and open station, including SOC7 dual-band operation. One worker owns this state;
  * neither MCU submission nor an iOS request can manufacture a connected link. */
 #include <lk/wifi_station.h>
 #include <string.h>
@@ -15,14 +15,18 @@ static int rsn(const unsigned char *p,unsigned n,int selected)
     if(n<20 || p[0]!=48 || p[1]+2U!=n || le16(p+2)!=1 || !suite(p+4,4))return -1;
     unsigned at=8,count=le16(p+at),found=0;at+=2;
     if(!count || count>(n-at)/4 || (selected && count!=1))return -1;
-    for(unsigned i=0;i<count;++i,at+=4)found|=suite(p+at,4);if(!found)return -1;
-    if(n-at<2)return -1;count=le16(p+at);at+=2;found=0;
+    for(unsigned i=0;i<count;++i,at+=4)found|=suite(p+at,4);
+    if(!found)return -1;
+    if(n-at<2)return -1;
+    count=le16(p+at);at+=2;found=0;
     if(!count || count>(n-at)/4 || (selected && count!=1))return -1;
-    for(unsigned i=0;i<count;++i,at+=4)found|=suite(p+at,2);if(!found)return -1;
+    for(unsigned i=0;i<count;++i,at+=4)found|=suite(p+at,2);
+    if(!found)return -1;
     if(at==n)return 0;
     if(n-at<2 || (le16(p+at)&(1U<<6)))return -1; /* PMF required is unsupported. */
     at+=2;if(at==n)return 0;
-    if(n-at<2)return -1;count=le16(p+at);at+=2;
+    if(n-at<2)return -1;
+    count=le16(p+at);at+=2;
     if(count>(n-at)/16 || (selected && count))return -1;
     at+=count*16;return at==n || n-at==4 ? 0:-1;
 }
@@ -53,7 +57,8 @@ static void disconnect_finish(struct lk_wifi_station *s,int error)
      * not turn a timeout back into "result unavailable" and spin forever. */
     if(error || !retain)s->status.error=error;
     if(!error && !retain)s->status.result=0;
-    else if(!s->status.result)s->status.result=2;secrets(s);notify(s);
+    else if(!s->status.result)s->status.result=2;
+    secrets(s);notify(s);
 }
 void lk_wifi_station_disconnect(struct lk_wifi_station *s,int error)
 {
@@ -75,12 +80,14 @@ static int command(struct lk_wifi_station *s,unsigned cmd)
 {
     s->pending=cmd+1;s->sequence=(s->sequence+1)&255;s->deadline=s->now+3000000;
     int e=s->io.command(s->io.context,s,cmd,s->sequence);
-    if(e)return fail(s,e,2);return 0;
+    if(e)return fail(s,e,2);
+    return 0;
 }
 static int transmit(struct lk_wifi_station *s,const void *p,unsigned bytes,int management,int protect,int save)
 {
     if(management && bytes>=24)s->status.tx_pid=32U+((le16((const unsigned char *)p+22)>>4)%96);
     int e=s->io.transmit(s->io.context,p,bytes,management,protect);
+    if(e==-16 && !management && s->status.phase==LK_WIFI_STA_RUN)return e;
     if(e)return fail(s,e,2);
     ++s->status.tx;
     if(!management)++s->status.data_tx;
@@ -125,13 +132,13 @@ static int run(struct lk_wifi_station *s)
      * M3 retransmission without reinstalling the hardware keys. */
     lk_wifi_secret_clear(s->join.pmk,32);notify(s);return 0;
 }
-int lk_wifi_station_begin(struct lk_wifi_station *s,const struct lk_wifi_station_io *io,const unsigned char *mac,
-                          const struct lk_wifi_join *j,const struct lk_wifi_bss *ap,lk_u64 now)
+static int begin(struct lk_wifi_station *s,const struct lk_wifi_station_io *io,const unsigned char *mac,
+                          const struct lk_wifi_join *j,const struct lk_wifi_bss *ap,lk_u64 now,unsigned soc7)
 {
     if(!s || !io || !io->command || !io->transmit || !io->random || !mac || !j || !ap)return -1;
     if(s->io.command && s->status.phase==LK_WIFI_STA_DISCONNECTING)return -16;
     if(!j->ssid_bytes || j->ssid_bytes>32 || j->rsn_bytes>LK_WIFI_RSN_MAX || ap->ie_bytes>LK_WIFI_SCAN_IE_MAX ||
-       ap->channel<1 || ap->channel>11 || (ap->bssid[0]&1) || ap->ssid_bytes!=j->ssid_bytes ||
+       !(soc7 ? lk_wifi_scan_band(ap->channel):ap->channel>=1 && ap->channel<=11) || (ap->bssid[0]&1) || ap->ssid_bytes!=j->ssid_bytes ||
        memcmp(ap->ssid,j->ssid,j->ssid_bytes) || !(ap->capability&1))return -4;
     if(j->auth_upper!=0 && j->auth_upper!=8)return -4;
     if(!!(ap->capability&16)!=!!j->auth_upper)return -4;
@@ -150,15 +157,46 @@ int lk_wifi_station_begin(struct lk_wifi_station *s,const struct lk_wifi_station
         lk_wifi_station_disconnect(s,0);
     }
     unsigned seq=s->sequence;
-    *s=(struct lk_wifi_station){.io=*io,.join=*j,.ap=*ap,.sequence=seq,.token=token,.now=now};
+    *s=(struct lk_wifi_station){.io=*io,.join=*j,.ap=*ap,.sequence=seq,.token=token,.now=now,.soc7=soc7};
     memcpy(s->mac,mac,6);s->status.phase=LK_WIFI_STA_CONFIG;s->status.channel=ap->channel;s->status.rssi=ap->rssi;
     s->status.ssid_bytes=j->ssid_bytes;memcpy(s->status.ssid,j->ssid,j->ssid_bytes);memcpy(s->status.bssid,ap->bssid,6);
     s->status.auth_upper=j->auth_upper;
+    s->status.wlan_ap=soc7 ? 5:LK_WIFI_WLAN_AP;s->status.wlan_bmc=soc7 ? 4:LK_WIFI_WLAN_BMC;
     notify(s);return command(s,LK_WIFI_STA_BSS);
+}
+int lk_wifi_station_begin(struct lk_wifi_station *s,const struct lk_wifi_station_io *io,const unsigned char *mac,
+                          const struct lk_wifi_join *j,const struct lk_wifi_bss *ap,lk_u64 now)
+{return begin(s,io,mac,j,ap,now,0);}
+int lk_wifi_station_begin_soc7(struct lk_wifi_station *s,const struct lk_wifi_station_io *io,const unsigned char *mac,
+                          const struct lk_wifi_join *j,const struct lk_wifi_bss *ap,lk_u64 now)
+{return begin(s,io,mac,j,ap,now,1);}
+static int control_complete(struct lk_wifi_station *s,unsigned cmd)
+{
+    s->pending=0;
+    switch(cmd){
+    case LK_WIFI_STA_BSS:return command(s,LK_WIFI_STA_PEER);
+    case LK_WIFI_STA_PEER:s->status.phase=LK_WIFI_STA_CHANNEL;notify(s);return command(s,LK_WIFI_STA_CH_REQUEST);
+    case LK_WIFI_STA_PEER_AUTH:return associate(s);
+    case LK_WIFI_STA_PEER_ASSOC:return command(s,LK_WIFI_STA_CONNECTED);
+    case LK_WIFI_STA_CONNECTED:return connected(s);
+    case LK_WIFI_STA_PAIRWISE_KEY:return command(s,LK_WIFI_STA_GROUP_KEY);
+    case LK_WIFI_STA_GROUP_KEY:return command(s,LK_WIFI_STA_PORT_OPEN);
+    case LK_WIFI_STA_PORT_OPEN:
+        if(s->join.auth_upper){s->keys_installed=1;
+            if(transmit(s,s->saved,s->saved_bytes,0,0,0))return s->status.error;}
+        return run(s);
+    default:return 1;
+    }
+}
+int lk_wifi_station_control_sent(struct lk_wifi_station *s,unsigned cmd)
+{
+    if(!s || !s->soc7 || s->pending!=cmd+1 || cmd==LK_WIFI_STA_CH_REQUEST)return 1;
+    return control_complete(s,cmd);
 }
 void lk_wifi_station_tick(struct lk_wifi_station *s,lk_u64 now)
 {
-    if(!s)return;s->now=now;
+    if(!s)return;
+    s->now=now;
     if(!s->deadline || now<s->deadline)return;
     if(s->status.phase==LK_WIFI_STA_DISCONNECTING){disconnect_finish(s,0);return;}
     if(!s->pending && (s->status.phase==LK_WIFI_STA_AUTH || s->status.phase==LK_WIFI_STA_ASSOC) && s->retries<2){
@@ -175,7 +213,7 @@ int lk_wifi_station_event(struct lk_wifi_station *s,const void *data,unsigned n,
     if(p[4]==0x2d && n>=48 && (s->status.phase==LK_WIFI_STA_AUTH || s->status.phase==LK_WIFI_STA_ASSOC || s->status.phase==LK_WIFI_STA_DISCONNECTING)){
         for(unsigned at=16;at+4<=n;){unsigned len=le16(p+at+2);
             if(len<4 || len>n-at)return -4;
-            if(!le16(p+at) && len>=32 && p[at+8]==LK_WIFI_WLAN_AP && p[at+4]==s->status.tx_pid){
+            if(!le16(p+at) && len>=32 && p[at+8]==(s->soc7 ? 5U:LK_WIFI_WLAN_AP) && p[at+4]==s->status.tx_pid){
                 ++s->status.tx_done;s->status.tx_status=p[at+5];
                 s->status.tx_retries=p[at+9];s->status.tx_rate=le16(p+at+10);notify(s);
                 if(s->status.phase==LK_WIFI_STA_DISCONNECTING)disconnect_finish(s,0);
@@ -196,7 +234,7 @@ int lk_wifi_station_event(struct lk_wifi_station *s,const void *data,unsigned n,
                 s->status.channel_firmware_status=p[at+6];
                 if(p[at+6]){s->status.channel_grant=4;return fail(s,-7,9);}
                 if(p[at+7]!=s->ap.channel){s->status.channel_grant=5;return fail(s,-4,9);}
-                if(p[at+9]!=1){s->status.channel_grant=6;return fail(s,-4,9);}
+                if(p[at+9]!=lk_wifi_scan_band(s->ap.channel)){s->status.channel_grant=6;return fail(s,-4,9);}
                 s->status.channel_grant=1;
                 s->pending=0;return auth(s);}
             at+=len;}
@@ -215,21 +253,7 @@ int lk_wifi_station_event(struct lk_wifi_station *s,const void *data,unsigned n,
         return 0;
     }
     if(p[16]|p[17]|p[18]|p[19])return fail(s,-7,2);
-    s->pending=0;
-    switch(cmd){
-    case LK_WIFI_STA_BSS:return command(s,LK_WIFI_STA_PEER);
-    case LK_WIFI_STA_PEER:s->status.phase=LK_WIFI_STA_CHANNEL;notify(s);return command(s,LK_WIFI_STA_CH_REQUEST);
-    case LK_WIFI_STA_PEER_AUTH:return associate(s);
-    case LK_WIFI_STA_PEER_ASSOC:return command(s,LK_WIFI_STA_CONNECTED);
-    case LK_WIFI_STA_CONNECTED:return connected(s);
-    case LK_WIFI_STA_PAIRWISE_KEY:return command(s,LK_WIFI_STA_GROUP_KEY);
-    case LK_WIFI_STA_GROUP_KEY:return command(s,LK_WIFI_STA_PORT_OPEN);
-    case LK_WIFI_STA_PORT_OPEN:
-        if(s->join.auth_upper){s->keys_installed=1;
-            if(transmit(s,s->saved,s->saved_bytes,0,0,0))return s->status.error;}
-        return run(s);
-    default:return 1;
-    }
+    return control_complete(s,cmd);
 }
 static int key_reply(struct lk_wifi_station *s,unsigned info,const unsigned char *replay,const unsigned char *nonce,
                      const void *data,unsigned n)
@@ -278,7 +302,8 @@ static int eapol(struct lk_wifi_station *s,const unsigned char *p,unsigned n)
              * valid-MIC handshake from silently changing the selected BSS. */
             int found=0;for(unsigned a=0;a+2<=s->ap.ie_bytes;){unsigned z=s->ap.ies[a+1]+2U;
                 if(z>s->ap.ie_bytes-a)break;
-                if(s->ap.ies[a]==48 && z==len && equal(plain+at,s->ap.ies+a,z))found=1;a+=z;}
+                if(s->ap.ies[a]==48 && z==len && equal(plain+at,s->ap.ies+a,z))found=1;
+                a+=z;}
             if(!found){gtk=0;break;}
         }
         if(id==221 && len>=8 && suite(plain+at+2,1)){
@@ -297,14 +322,22 @@ static int eapol(struct lk_wifi_station *s,const unsigned char *p,unsigned n)
 int lk_wifi_station_receive(struct lk_wifi_station *s,const void *data,unsigned bytes,lk_u64 now)
 {
     if(!s || !data || s->status.phase<LK_WIFI_STA_AUTH || s->status.phase>=LK_WIFI_STA_FAILED)return 1;
-    ++s->status.rx_packets;
     struct lk_wifi_rx_packet r;int error=lk_wifi_station_rx_packet(data,bytes,&r);
     if(error){
+        ++s->status.rx_packets;
         ++s->status.rejected;s->status.rx_reject_code=(unsigned)-error;
         if(bytes>=16){const unsigned char *p=data;
             for(unsigned i=0;i<4;++i)s->status.rx_reject_rxd[i]=le16(p+4*i)|(lk_u32)le16(p+4*i+2)<<16;}
         return -4;
     }
+    return lk_wifi_station_receive_parsed(s,&r,now);
+}
+int lk_wifi_station_receive_parsed(struct lk_wifi_station *s,const struct lk_wifi_rx_packet *packet,lk_u64 now)
+{
+    if(!s || !packet || !packet->data || packet->bytes<(packet->ethernet ? 14U:24U) ||
+       s->status.phase<LK_WIFI_STA_AUTH || s->status.phase>=LK_WIFI_STA_FAILED)return 1;
+    struct lk_wifi_rx_packet r=*packet;
+    ++s->status.rx_packets;
     s->status.rx_management_status+=r.management_status;
     s->now=now;const unsigned char *p=r.data;unsigned n=r.bytes;unsigned char frame[LK_WIFI_STATION_FRAME];
     if(!r.ethernet && (p[0]&12)==0){
@@ -317,22 +350,31 @@ int lk_wifi_station_receive(struct lk_wifi_station *s,const void *data,unsigned 
         }
         if(type==0xb0 && s->status.phase==LK_WIFI_STA_AUTH && !s->pending){
             if(n<30 || le16(p+24)!=0 || le16(p+26)!=2)return -4;
-            if(le16(p+28))return fail(s,-7,6);return command(s,LK_WIFI_STA_PEER_AUTH);
+            if(le16(p+28))return fail(s,-7,6);
+            return command(s,LK_WIFI_STA_PEER_AUTH);
         }
         if(type==0x10 && s->status.phase==LK_WIFI_STA_ASSOC && !s->pending){
-            if(n<30)return -4;if(le16(p+26))return fail(s,-7,5);
+            if(n<30)return -4;
+            if(le16(p+26))return fail(s,-7,5);
             s->status.aid=le16(p+28)&0x3fff;if(!s->status.aid || s->status.aid>2007)return fail(s,-4,5);
             return command(s,LK_WIFI_STA_PEER_ASSOC);
         }
         if((type==0xc0 || type==0xa0) && n>=26)return fail(s,-7,2);
         return 1;
     }
-    if(r.wlan!=LK_WIFI_WLAN_AP && r.wlan!=LK_WIFI_WLAN_BMC)return 1;
+    if(r.wlan!=(s->soc7 ? 5U:LK_WIFI_WLAN_AP) && r.wlan!=(s->soc7 ? 4U:LK_WIFI_WLAN_BMC))return 1;
     if(!r.ethernet){
         unsigned fc=le16(p),header=24;
         if((fc&0x030c)!=0x0208 || (fc&0x0400) || (le16(p+22)&15) || memcmp(p+10,s->ap.bssid,6))return 1;
         if(fc&128){header+=2;if(n<header || (p[24]&128))return -4;r.tid=p[24]&15;}else r.tid=16;
         if(fc&0x8000)header+=4;
+        /* SOC7 raw QoS data can retain a two-byte alignment pad and the
+         * CCMP header. Only skip them when an intact RFC1042 SNAP follows;
+         * translated Ethernet never takes this path. PN remains RXD-owned. */
+        if(s->soc7 && n>=header+16 && (fc&0x4000) &&
+           p[header+8]==0xaa && p[header+9]==0xaa && p[header+10]==3)header+=8;
+        if(s->soc7 && n>=header+10 && p[header]!=0xaa &&
+           p[header+2]==0xaa && p[header+3]==0xaa && p[header+4]==3)header+=2;
         if(n<header+8 || p[header]!=0xaa || p[header+1]!=0xaa || p[header+2]!=3 || p[header+3] || p[header+4] || p[header+5])return -4;
         unsigned size=n-header-8+14;if(size>sizeof(frame))return -4;
         memcpy(frame,p+4,6);memcpy(frame+6,p+16,6);memcpy(frame+12,p+header+6,2);memcpy(frame+14,p+header+8,size-14);

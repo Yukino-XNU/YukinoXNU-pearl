@@ -10,6 +10,15 @@ struct lk_wifi_bss {
     unsigned short interval,capability;
     unsigned char bssid[6],ssid[32],rates[15],ies[LK_WIFI_SCAN_IE_MAX];
 };
+/* Live SOC7 scan profile: 2.4GHz plus the nine non-DFS 5GHz channels
+ * already requested by build_scan(). This is not a 6GHz channel decoder. */
+static inline unsigned lk_wifi_scan_band(unsigned channel)
+{
+    if(channel>=1 && channel<=14)return 1;
+    if((channel>=36 && channel<=48 && channel%4==0) ||
+       (channel>=149 && channel<=165 && (channel-149)%4==0))return 2;
+    return 0;
+}
 /* Listen-only 2.4 GHz channels1..11. No RF transmissions, random MACs, or
  * invented BSS entries. Wider/active scans need regulatory/calibration work. */
 int lk_wifi_scan_packet(void *,unsigned,unsigned,unsigned *);

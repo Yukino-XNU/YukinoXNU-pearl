@@ -14,6 +14,10 @@ class RomTests(unittest.TestCase):
             for name in ['libkern/libkern.h','vm/memory_types.h']:
                 h=p/name;h.parent.mkdir(parents=True,exist_ok=True)
                 h.write_text('#define VM_WIMG_IO 7\n')
+            pexpert=p/'pexpert/pexpert.h'
+            pexpert.parent.mkdir()
+            pexpert.write_text('static inline int PE_parse_boot_argn(const char *key, void *value, int size) {\n'
+                               '    (void)key; (void)value; (void)size; return 0;\n}\n')
             for adapter in [False,True]:
                 with self.subTest(adapter=adapter):
                     subprocess.run([os.environ.get('HOST_CC','cc'),'-std=c11','-Wall','-Wextra',

@@ -36,8 +36,18 @@ int lk_wifi_station_ios_get(const struct lk_wifi_station_status *s,unsigned type
     if(!s || !output || !used)return 22;
     unsigned n=0,state=s->phase==LK_WIFI_STA_RUN ? 4:s->phase==LK_WIFI_STA_AUTH ? 2:
         s->phase>=LK_WIFI_STA_ASSOC && s->phase<=LK_WIFI_STA_INSTALL ? 3:0;
+    if(type==1 && cap==32){
+        if(!state)return 6;
+        memcpy(output,s->ssid,s->ssid_bytes);
+        *used=s->ssid_bytes;return 0;
+    }
+    if(type==9 && cap==6){
+        if(!state)return 6;
+        memcpy(output,s->bssid,6);
+        *used=6;return 0;
+    }
     switch(type){
-    case 1:n=40;break;case 2:n=12;break;case 4:n=16;break;case 8:n=24;break;case 9:n=10;break;
+    case 1:n=40;break;case 2:n=cap>=16 ? 16:12;break;case 4:n=16;break;case 8:n=24;break;case 9:n=10;break;
     case 13:case 21:case 50:n=8;break;case 16:case 17:n=52;break;
     case 156:n=32;break;default:return 45;
     }
@@ -46,7 +56,7 @@ int lk_wifi_station_ios_get(const struct lk_wifi_station_status *s,unsigned type
     unsigned char *p=output;memset(p,0,n);p32(p,1);
     if(type==1){p32(p+4,s->ssid_bytes);memcpy(p+8,s->ssid,s->ssid_bytes);}
     if(type==2){p32(p+4,1);p32(p+8,s->auth_upper);}
-    if(type==4){p32(p+4,1);p32(p+8,s->channel);p32(p+12,10);}
+    if(type==4){p32(p+4,1);p32(p+8,s->channel);p32(p+12,lk_wifi_scan_band(s->channel)==2 ? 18:10);}
     if(type==8)p32(p+4,1); /* Rate is unknown until real TX status is decoded. */
     if(type==9)memcpy(p+4,s->bssid,6);
     if(type==13)p32(p+4,state);

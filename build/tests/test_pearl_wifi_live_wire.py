@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pearl_wifi_test_support import station_test_sources
 
 ROOT=Path(__file__).resolve().parents[2]
 HARNESS=r'''
@@ -12,6 +13,10 @@ HARNESS=r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <lk/wifi_ios.h>
+static uint64_t mach_absolute_time(void){return 0;}
+static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t;}
+static void read_random(void *p,unsigned n){memset(p,0x5a,n);}
 typedef void *DTEntry;
 #define kSuccess 0
 int SecureDTLookupEntry(DTEntry,const char *,DTEntry *);
@@ -19,14 +24,16 @@ int SecureDTGetProperty(DTEntry,const char *,const void **,unsigned *);
 int PE_parse_boot_argn(const char *,void *,unsigned);
 #define pearl_wifi_log printf
 ACTUAL_SOURCE
-static unsigned char event_packet[256];
+static unsigned char event_packet[512];
 static unsigned char nvram_blob[2048],tx_history[128],tx_sequences[128];
 static unsigned nvram_bytes,tx_fail_call;
 static unsigned event_bytes,event_pending,completions,channels,bss_count,completed_frames;
 static unsigned tx_cid,tx_seq,tx_active,tx_bytes,tx_calls,tx_payload_seq;
 static unsigned tx_own_mac_index,tx_bmc_index;
 static unsigned guard_stops,scheduler_samples,power_stops,mcu_samples;
-static unsigned dump_samples;
+static unsigned dump_samples,management_submissions,data_submissions;
+static unsigned expected_channel=6;
+static int expected_rssi=-110;
 static unsigned config_delays[8],config_delay_count;
 static int tx_error,poll_error,completion_error,dma_stop_error;
 int pearl_cdc_guard_start(unsigned seconds){assert(seconds==20);return 0;}
@@ -60,7 +67,9 @@ void delay(int us){
 }
 struct pearl_wfdma_live *pearl_wfdma_live_get(void){return NULL;}
 int pearl_wfdma_live_send(struct pearl_wfdma_live *r,const void *p,unsigned n,unsigned *slot){
-    (void)r;(void)slot;const unsigned char *q=p;assert(n>=64&&q[37]==0xa0);
+    (void)r;(void)slot;const unsigned char *q=p;
+    assert(n>=40);
+    if(q[37]!=0xa0){assert((u32(q)>>25)==0);++management_submissions;return 0;}
     assert(tx_calls<sizeof(tx_history));
     tx_history[tx_calls]=q[36];tx_sequences[tx_calls]=q[39];
     ++tx_calls;tx_cid=q[36];tx_seq=q[39];tx_bytes=n;tx_active=n>=66?q[65]:0;
@@ -68,6 +77,12 @@ int pearl_wfdma_live_send(struct pearl_wfdma_live *r,const void *p,unsigned n,un
     if(tx_cid==0x11){
         assert(n==76);
         tx_own_mac_index=q[64+3];tx_bmc_index=q[64+10];
+    }
+    if(tx_cid==0x48){
+        assert(n==1564);
+        unsigned offset=q[64]==7 ? 262:0,used=offset ? 4:262;
+        assert(!memcmp(q+64,nvram_blob+offset,used));
+        for(unsigned i=used;i<1500;++i)assert(!q[64+i]);
     }
     /* CMD_ID_NIC_POWER_CTRL mode 1 shuts N9 down; mode 0 is the power-on
      * command used during runtime configuration. */
@@ -91,27 +106,168 @@ int pearl_wifi_fw_dump_read(struct pearl_wifi_fw_dump *d){
     memset(d,0,sizeof(*d));++dump_samples;return 0;
 }
 int pearl_wfdma_live_stop(struct pearl_wfdma_live *r){assert(r==radio);return dma_stop_error;}
+int pearl_wfdma_live_data(struct pearl_wfdma_live *r,const void *p,unsigned n,int protect)
+{(void)r;(void)p;assert(n>=14);assert(!protect);++data_submissions;return 0;}
+int pearl_wfdma_live_tx_complete(struct pearl_wfdma_live *r,const void *p,unsigned n)
+{(void)r;(void)p;(void)n;return -1;}
+void yukino_wifi_network_station(const struct lk_wifi_station_status *s){(void)s;}
+void yukino_wifi_network_input(const void *p,unsigned n){(void)p;(void)n;}
 void pearl_wfdma_live_trace_begin(struct pearl_wfdma_live *r){(void)r;}
 void yukino_wifi_network_scan_bss(const struct lk_wifi_bss *b){
-    assert(b->channel==6&&b->ssid_bytes==4&&!memcmp(b->ssid,"test",4));
+    assert(b->channel==expected_channel&&b->ssid_bytes==4&&!memcmp(b->ssid,"test",4));
+    assert(b->rssi==expected_rssi);
+    /* Production serializer and GET27 must agree with the live RX channel. */
+    unsigned char encoded[LK_WIFI_SCAN_IOS_BYTES+1],profile[273];
+    memset(encoded,0xa5,sizeof(encoded));memset(profile,0xa5,sizeof(profile));
+    unsigned used=99;
+    assert(!lk_wifi_scan_ios(b,encoded,LK_WIFI_SCAN_IOS_BYTES,&used));
+    assert(used==LK_WIFI_SCAN_IOS_BYTES&&encoded[used]==0xa5);
+    assert(u32(encoded+8)==expected_channel&&u32(encoded+12)==(expected_channel>14?16U:8U));
+    assert((short)u16(encoded+22)==expected_rssi);
+    assert(encoded[96]==4&&!memcmp(encoded+97,"test",4));
+    const unsigned char rates[]={1,2,5,11,6,9,12,18,24,36,48,54};
+    assert(b->rate_count==sizeof(rates)&&encoded[34]==sizeof(rates));
+    for(unsigned i=0;i<sizeof(rates);++i)assert(u32(encoded+36+4*i)==rates[i]);
+    struct lk_wifi_ios_state state={.country={'C','N'},.scan_dualband=1};
+    unsigned char country[4]={0xa5,0xa5,0xa5,0xa5};
+    assert(!lk_wifi_ios_get(&state,51,country,3,&used)&&used==3&&!memcmp(country,"CN\0",3)&&country[3]==0xa5);
+    assert(!lk_wifi_ios_get(&state,27,profile,272,&used)&&used==272&&profile[272]==0xa5);
+    unsigned found=0;
+    for(unsigned i=0;i<u32(profile+4);++i){
+        if(u32(profile+12+12*i)==expected_channel){
+            assert(u32(profile+16+12*i)==(2U|u32(encoded+12)));++found;
+        }
+    }
+    assert(found==1);
     ++bss_count;
 }
 void yukino_wifi_network_scan_complete(int error,unsigned count,unsigned frames){
     ++completions;channels=count;completion_error=error;completed_frames=frames;
 }
 
-static void rx2_beacon(void){
+static void rx2_management(unsigned groups,unsigned padding,unsigned status,unsigned subtype){
     const unsigned char ssid_ie[]={0,4,'t','e','s','t'};
     const unsigned char channel_ie[]={3,1,6};
-    memset(event_packet,0,sizeof(event_packet));
-    unsigned char *frame=event_packet+24;
-    event_bytes=24+36+sizeof(ssid_ie)+sizeof(channel_ie);
+    const unsigned char rates_ie[]={1,12,0x82,0x84,0x8b,0x96,12,18,24,36,48,72,96,108};
+    /* Vendor nic_rxd_v2_fill_rfb: RXD=24, groups4/1/2/3/5=16/16/8/8/72.
+     * Header offset is a count of two-byte units after the valid groups. */
+    unsigned offset=24+((groups&8)?16:0)+((groups&1)?16:0)+
+        ((groups&2)?8:0)+((groups&4)?8:0)+((groups&16)?72:0)+2*padding;
+    memset(event_packet,0xa5,sizeof(event_packet));
+    expected_rssi=(groups&4)?-28:-110; /* synthetic group3 RCPI bytes are 0xa5 */
+    memset(event_packet,0,24);
+    unsigned char *frame=event_packet+offset;
+    memset(frame,0,36);
+    event_bytes=offset+36+sizeof(ssid_ie)+sizeof(rates_ie)+sizeof(channel_ie);
     p32(event_packet,(0x3801U<<16)|event_bytes);
-    frame[0]=0x80; /* Beacon. */
+    p32(event_packet+4,(groups<<11)|status);
+    p32(event_packet+8,(padding<<14)|(12U<<8));
+    frame[0]=(unsigned char)subtype;
     frame[16]=0x02;frame[21]=0x01;
     memcpy(frame+36,ssid_ie,sizeof(ssid_ie));
-    memcpy(frame+36+sizeof(ssid_ie),channel_ie,sizeof(channel_ie));
+    memcpy(frame+36+sizeof(ssid_ie),rates_ie,sizeof(rates_ie));
+    memcpy(frame+36+sizeof(ssid_ie)+sizeof(rates_ie),channel_ie,sizeof(channel_ie));
     event_pending=1;
+}
+static void rx2_beacon(void){rx2_management(0,0,0,0x80);}
+static void rx2_channel(unsigned groups,unsigned padding,unsigned subtype,unsigned channel){
+    rx2_management(groups,padding,1U<<23,subtype);
+    /* Real 5GHz Beacon/Probe Response: SSID, no DS Parameter Set, channel
+     * supplied by RXD DW3[15:8], as in 02019501/0201a101 from the device. */
+    event_bytes-=3;p16(event_packet,event_bytes);p32(event_packet+12,0x02010001U|(channel<<8));
+}
+static void test_scan_rx_5g(void){
+    const unsigned char five[]={36,40,44,48,149,153,157,161,165};
+    for(unsigned i=0;i<sizeof(five);++i){
+        expected_channel=five[i];
+        for(unsigned groups=0;groups<32;++groups)for(unsigned padding=0;padding<4;++padding){
+            for(unsigned response=0;response<2;++response){
+                rx2_channel(groups,padding,response?0x50:0x80,expected_channel);
+                unsigned before=bss_count;
+                assert(parse_frame(event_packet,event_bytes)==0&&bss_count==before+1);
+            }
+        }
+    }
+    unsigned before=bss_count;
+    const unsigned char invalid[]={0,15,35,37,50,52,64,100,144,148,150,166,177,233,255};
+    for(unsigned i=0;i<sizeof(invalid);++i){
+        rx2_channel(0,0,0x80,invalid[i]);
+        assert(parse_frame(event_packet,event_bytes)<0&&bss_count==before);
+    }
+    scan_2g_only=1;rx2_channel(0,0,0x80,149);
+    assert(parse_frame(event_packet,event_bytes)<0&&bss_count==before);scan_2g_only=0;
+    /* A valid 5GHz channel must not bypass integrity or frame checks. */
+    rx2_channel(0,0,0x80,149);p32(event_packet+4,1U<<27);
+    assert(parse_frame(event_packet,event_bytes)<0&&bss_count==before);
+    rx2_channel(0,0,0x80,149);event_packet[25]|=0x40;
+    assert(parse_frame(event_packet,event_bytes)<0&&bss_count==before);
+    expected_channel=6;
+    bss_count=scan_frames=logged_frames=logged_rx_rejects=event_pending=0;
+    memset(event_packet,0,sizeof(event_packet));event_bytes=0;
+}
+static void test_scan_rcpi(void){
+    const unsigned pairs[][2]={{150,132},{100,180},{101,0},{0,0},{220,130},
+                               {255,144},{140,255},{255,255},{221,254}};
+    for(unsigned groups=0;groups<32;++groups)for(unsigned padding=0;padding<4;++padding){
+        for(unsigned i=0;i<sizeof(pairs)/sizeof(pairs[0]);++i){
+            rx2_channel(groups,padding,0x80,149);expected_channel=149;
+            unsigned best=0;expected_rssi=-110;
+            if(groups&4){
+                unsigned at=24+((groups&8)?16:0)+((groups&1)?16:0)+((groups&2)?8:0);
+                event_packet[at+4]=(unsigned char)pairs[i][0];event_packet[at+5]=(unsigned char)pairs[i][1];
+                for(unsigned j=0;j<2;++j)if(pairs[i][j]<=220&&pairs[i][j]>best)best=pairs[i][j];
+                expected_rssi=(int)(best>>1)-110;
+            }
+            unsigned before=bss_count;
+            assert(parse_frame(event_packet,event_bytes)==0&&bss_count==before+1);
+        }
+    }
+    expected_channel=6;expected_rssi=-110;
+    bss_count=scan_frames=logged_frames=logged_rx_rejects=event_pending=0;
+    memset(event_packet,0,sizeof(event_packet));event_bytes=0;
+}
+
+static void test_scan_rx_layout(void){
+    for(unsigned groups=0;groups<32;++groups){
+        for(unsigned padding=0;padding<4;++padding){
+            for(unsigned response=0;response<2;++response){
+                rx2_management(groups,padding,0,response?0x50:0x80);
+                unsigned before=bss_count;
+                assert(parse_frame(event_packet,event_bytes)==0&&bss_count==before+1);
+            }
+        }
+    }
+    /* Plain scan management may carry CIPHER_MISMATCH without an RX error. */
+    rx2_management(0,0,1U<<23,0x80);
+    unsigned before=bss_count;
+    assert(parse_frame(event_packet,event_bytes)==0&&bss_count==before+1);
+    rx2_management(0,0,(1U<<24)|(1U<<23),0x80);before=bss_count;
+    assert(parse_frame(event_packet,event_bytes)==0&&bss_count==before+1);
+    static const unsigned errors[]={1U<<25,1U<<26,1U<<27};
+    for(unsigned i=0;i<sizeof(errors)/sizeof(errors[0]);++i){
+        rx2_management(0,0,errors[i],0x80);before=bss_count;
+        assert(parse_frame(event_packet,event_bytes)<0&&bss_count==before);
+    }
+    rx2_management(31,3,0,0x80);before=bss_count;
+    unsigned valid_bytes=event_bytes;
+    for(unsigned bytes=0;bytes<valid_bytes;++bytes)
+        assert(parse_frame(event_packet,bytes)<0&&bss_count==before);
+    /* Cipher mismatch does not admit protected or fragmented management. */
+    rx2_management(0,0,1U<<23,0x80);event_packet[25]=0x40;
+    assert(parse_frame(event_packet,event_bytes)<0);
+    rx2_management(0,0,1U<<23,0x80);event_packet[25]=0x04;
+    assert(parse_frame(event_packet,event_bytes)<0);
+    rx2_management(0,0,0,0x80);event_packet[24+22]=1;
+    assert(parse_frame(event_packet,event_bytes)<0);
+    rx2_management(0,0,0,0x80);event_packet[24+36+1]=255;
+    assert(parse_frame(event_packet,event_bytes)<0);
+    rx2_management(0,0,(1U<<24)|(4U<<16),0x80);
+    assert(parse_frame(event_packet,event_bytes)<0);
+    rx2_management(0,0,1U<<24,0x80);p32(event_packet+8,1U<<13);
+    assert(parse_frame(event_packet,event_bytes)<0);
+    assert(bss_count==before);
+    bss_count=scan_frames=logged_frames=logged_rx_rejects=event_pending=0;
+    memset(event_packet,0,sizeof(event_packet));event_bytes=0;
 }
 
 static void scan_event(unsigned payload_sequence,unsigned length){
@@ -206,6 +362,21 @@ static void test_country_power(void)
     assert(tx_own_mac_index==0&&tx_bmc_index==4);
     assert(config_delay_count==6&&config_delays[3]==20000&&
            config_delays[4]==20000&&config_delays[5]==30000);
+    use_runtime_nvram=1;config_delay_count=0;
+    before=tx_calls;
+    unsigned char original_nvram[sizeof(nvram_blob)];memcpy(original_nvram,nvram_blob,sizeof(nvram_blob));
+    const unsigned char factory_setup[]={0x02,0x0f,0x48,0x48,0x11};
+    assert(!configure_runtime(&s) && s.nvram_submitted==2);
+    assert(tx_calls==before+sizeof(factory_setup) && !memcmp(tx_history+before,factory_setup,sizeof(factory_setup)));
+    assert(!memcmp(nvram_blob,original_nvram,sizeof(nvram_blob)));
+    for(unsigned fail=3;fail<=4;++fail){
+        config_delay_count=0;before=tx_calls;tx_fail_call=before+fail;
+        assert(configure_runtime(&s)==-1 && tx_calls==before+fail && s.nvram_submitted==fail-3);
+        assert(tx_cid==0x48 && !memcmp(nvram_blob,original_nvram,sizeof(nvram_blob)));
+    }
+    tx_fail_call=0;config_delay_count=0;before=tx_calls;nvram_blob[259]=0;
+    assert(configure_runtime(&s)==-4 && tx_calls==before+2 && !s.nvram_submitted);
+    nvram_blob[259]=1;use_runtime_nvram=0;
     use_xaga_minimal=0;
     use_pearl_bss_indices=0;
     use_xaga_scan_setup=0;
@@ -220,7 +391,80 @@ static void test_country_power(void)
     assert(seq==0x19);
 }
 
+
+static void runtime_reply(unsigned fc,const struct lk_wifi_probe *probe,const struct lk_wifi_bss *ap){
+    memset(event_packet,0,sizeof(event_packet));event_bytes=54;
+    p32(event_packet,(0x3801U<<16)|event_bytes);
+    unsigned char *f=event_packet+24;f[0]=(unsigned char)fc;
+    memcpy(f+4,probe->nvram.mac,6);memcpy(f+10,ap->bssid,6);memcpy(f+16,ap->bssid,6);
+    if(fc==0xb0)p16(f+26,2);else p16(f+28,0xc001);
+    event_pending=1;
+}
+
+
+static void test_scan_firmware_statistics(void){
+    unsigned char p[488]={0};p[18]=4;p[28]=3;
+    p[32]=6;p[33]=36;p[34]=149;
+    p[224]=9;p[225]=7;p[226]=3;
+    p[288]=44;p[289]=33;p[290]=11;
+    p16(p+360,550);p16(p+362,123);p16(p+364,321);
+    p32(p+352,15);p32(p+356,25);
+    memset(&scan_firmware,0,sizeof(scan_firmware));
+    scan_firmware_statistics(p,sizeof(p),0x70);
+    assert(scan_firmware.valid && scan_firmware.channels[1]==1 && scan_firmware.channels[2]==2);
+    assert(scan_firmware.beacons[1]==9 && scan_firmware.beacons[2]==10);
+    assert(scan_firmware.mdrdy[1]==44 && scan_firmware.mdrdy[2]==44);
+    assert(scan_firmware.time_raw[1]==550 && scan_firmware.time_raw[2]==444);
+    assert(scan_firmware.reported_beacons[1]==15 && scan_firmware.reported_beacons[2]==25);
+    memset(&scan_firmware,0,sizeof(scan_firmware));
+    for(unsigned n=0;n<sizeof(p);++n){scan_firmware_statistics(p,n,0x70);assert(!scan_firmware.valid);}
+    p[18]=3;scan_firmware_statistics(p,sizeof(p),0x70);assert(!scan_firmware.valid);
+    p[18]=4;p[28]=65;scan_firmware_statistics(p,sizeof(p),0x70);assert(!scan_firmware.valid);
+}
+
+static void test_runtime_rx2_data(void){
+    struct lk_wifi_probe probe={.runtime_ready=1,.scan_active=1};
+    expected_channel=6;expected_rssi=-110;
+    rx2_beacon();p32(event_packet,(2U<<27)|event_bytes);
+    unsigned before=bss_count,normal=scan_rx2_data,soft=scan_rx2_software;
+    assert(!yukino_wifi_runtime_poll(&probe));
+    assert(bss_count==before+1 && probe.scan_raw==1 && probe.scan_received==1 && !probe.scan_rejected);
+    assert(scan_rx2_data==normal+1 && scan_rx2_software==soft);
+    rx2_beacon();assert(!yukino_wifi_runtime_poll(&probe));
+    assert(bss_count==before+2 && probe.scan_received==2 && scan_rx2_software==soft+1);
+}
+
+static void test_native_join(void){
+    tx_calls=tx_fail_call=0;tx_error=poll_error=0;use_pearl_bss_indices=0;
+    for(unsigned i=0;i<2;++i){
+        struct lk_wifi_probe probe={.control_ready=1,.device_active=1,.runtime_ready=1,.scan_dualband=1};
+        struct lk_wifi_join j={.ssid_bytes=4};struct lk_wifi_bss ap={.channel=i ? 149:6,.ssid_bytes=4,.interval=100,.capability=1};
+        memcpy(j.ssid,"test",4);memcpy(ap.ssid,"test",4);ap.bssid[0]=2;ap.bssid[5]=1;
+        probe.nvram.mac[0]=2;probe.nvram.mac[5]=2;
+        owner_probe=&probe;
+        assert(!yukino_wifi_runtime_join(&probe,&j,&ap));
+        assert(!yukino_wifi_runtime_poll(&probe));assert(!yukino_wifi_runtime_poll(&probe));
+        assert(station.status.phase==LK_WIFI_STA_CHANNEL);
+        memset(event_packet,0,sizeof(event_packet));event_bytes=60;
+        unsigned char *grant=event_packet+24;p16(grant,36);p16(grant+2,0x3800);grant[4]=0x10;
+        grant[13]=(unsigned char)station.token;grant[15]=(unsigned char)ap.channel;grant[17]=(unsigned char)(i ? 2:1);event_pending=1;
+        assert(!yukino_wifi_runtime_poll(&probe));assert(station.status.phase==LK_WIFI_STA_AUTH);
+        runtime_reply(0xb0,&probe,&ap);assert(!yukino_wifi_runtime_poll(&probe));
+        assert(!yukino_wifi_runtime_poll(&probe));assert(station.status.phase==LK_WIFI_STA_ASSOC);
+        runtime_reply(0x10,&probe,&ap);assert(!yukino_wifi_runtime_poll(&probe));
+        for(unsigned n=0;n<3;++n)assert(!yukino_wifi_runtime_poll(&probe));
+        assert(station.status.phase==LK_WIFI_STA_RUN);
+        unsigned char frame[60]={0};memcpy(frame,ap.bssid,6);memcpy(frame+6,probe.nvram.mac,6);frame[12]=8;
+        assert(!yukino_wifi_runtime_output(frame,sizeof(frame)));unsigned tx,rx;yukino_wifi_runtime_data_counts(&tx,&rx);assert(tx==1&&!rx);
+        yukino_wifi_runtime_disconnect();assert(station.status.phase==LK_WIFI_STA_DOWN);
+    }
+    assert(management_submissions==6 && data_submissions==2);
+}
+
 int main(void){
+    test_scan_rx_layout();
+    test_scan_rx_5g();
+    test_scan_rcpi();
     assert(mask_poll_irqs()==0&&mask_calls==2);mask_calls=0;
     irq_missing=1;assert(mask_poll_irqs()<0&&!mask_calls);irq_missing=0;
     irq_bytes=4;assert(mask_poll_irqs()<0&&!mask_calls);irq_bytes=8;
@@ -396,6 +640,9 @@ int main(void){
     assert(tx_active==1&&tx_own_mac_index==1&&tx_bmc_index==5);
     use_pearl_bss_indices=0;
     use_xaga_scan_setup=0;
+    test_scan_firmware_statistics();
+    test_runtime_rx2_data();
+    test_native_join();
     dma_stop_error=-1;owner_probe=&probe;stops=guard_stops;
     assert(yukino_wifi_board_stop()==-1&&radio&&owner_probe==&probe);
     assert(!power_stops&&guard_stops==stops);
@@ -411,12 +658,18 @@ class LiveWireTests(unittest.TestCase):
     def test_vendor_packets_and_scan_event_bounds(self):
         source=(ROOT/'devices/mediatek/xiaomi-pearl/xnu_wifi_live.c').read_text()
         source='\n'.join(line for line in source.splitlines()
-                         if not line.startswith(('#include <libkern/','#include <pexpert/')))
+                         if not line.startswith(('#include <libkern/','#include <pexpert/','#include <mach/','#include <kern/','#include <sys/random')))
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp);(path/'wire.c').write_text(HARNESS.replace('ACTUAL_SOURCE',source))
             subprocess.run([os.environ.get('HOST_CC','cc'),'-std=c11','-Wall','-Wextra','-Werror',
-                            '-fsanitize=address,undefined','-g','-I'+str(ROOT/'application/include'),
-                            str(path/'wire.c'),str(ROOT/'application/wifi/nvram.c'),'-o',str(path/'wire')],check=True)
+                            '-fsanitize=address,undefined','-DBR_LE_UNALIGNED=0','-DBR_BE_UNALIGNED=0','-g','-I'+str(ROOT/'application/include'),
+                            '-ffunction-sections','-fdata-sections','-Wl,--gc-sections',
+                            str(path/'wire.c'),str(ROOT/'application/wifi/nvram.c'),
+                            str(ROOT/'application/wifi/scan.c'),str(ROOT/'application/wifi/ios.c'),
+                            *station_test_sources(),
+                            '-I'+str(ROOT/'build/tools/bearssl-source/inc'),
+                            '-I'+str(ROOT/'build/tools/bearssl-source/src'),
+                            '-o',str(path/'wire')],check=True)
             subprocess.run([str(path/'wire')],check=True,timeout=10,
                            env={**os.environ,'UBSAN_OPTIONS':'halt_on_error=1'})
 

@@ -23,6 +23,7 @@ class WfdmaTests(unittest.TestCase):
                 str(ROOT / 'build/tests/pearl_wfdma_test.c'),
                 str(ROOT / 'application/wifi/pearl_wfdma.c'),
                 str(ROOT / 'application/wifi/firmware.c'),
+                str(ROOT / 'application/wifi/nvram.c'),
                 '-o', str(p / 'wfdma')], check=True)
             subprocess.run([str(p / 'wfdma'), str(FIRMWARE)], check=True,
                            timeout=int(os.environ.get('PEARL_HOST_TEST_TIMEOUT', '120')),

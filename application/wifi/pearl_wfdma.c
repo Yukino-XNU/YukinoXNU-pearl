@@ -108,7 +108,7 @@
 #define TXD_LASTSEC0 (1U << 30)
 struct saved_regs {
     lk_u32 glo,int_ena,tx[4],rx[4],tx_ext,rx_ext[4];
-    lk_u32 rx0[4],rx1[4],rx3[4];
+    lk_u32 tx0[4],tx0_ext,rx0[4],rx1[4],rx3[4];
     int has_live_rings;
 };
 struct context {
@@ -178,12 +178,13 @@ static int snapshot(struct context *c,struct saved_regs *s,int with_live_rings)
     for(unsigned i=0;i<4;++i)
         if(rd(c,TX_RING(TX_CMD_RING)+i*4,&s->tx[i])||
            rd(c,RX_RING(RX_EVT_RING)+i*4,&s->rx[i])||
-           (with_live_rings&&(rd(c,RX_RING(0)+i*4,&s->rx0[i])||
+           (with_live_rings&&(rd(c,TX_RING(0)+i*4,&s->tx0[i])||
+                             rd(c,RX_RING(0)+i*4,&s->rx0[i])||
                              rd(c,RX_RING(1)+i*4,&s->rx1[i])||
                              rd(c,RX_RING(3)+i*4,&s->rx3[i]))))return -1;
     if(rd(c,TX_EXT_CMD,&s->tx_ext)||rd(c,RX_EXT_EVT,&s->rx_ext[0])||
        rd(c,RX_EXT_PREFETCH,&s->rx_ext[1])||rd(c,RX_EXT_DATA0,&s->rx_ext[2])||
-       (with_live_rings&&rd(c,RX_EXT(3),&s->rx_ext[3])))return -1;
+       (with_live_rings&&(rd(c,TX_EXT(0),&s->tx0_ext)||rd(c,RX_EXT(3),&s->rx_ext[3]))))return -1;
     return 0;
 }
 static int restore(struct context *c,const struct saved_regs *s)
@@ -193,6 +194,7 @@ static int restore(struct context *c,const struct saved_regs *s)
         if(wr(c,TX_RING(TX_CMD_RING)+i*4,s->tx[i])||
            wr(c,RX_RING(RX_EVT_RING)+i*4,s->rx[i]))error=-1;
         if(s->has_live_rings){
+            if(wr(c,TX_RING(0)+i*4,s->tx0[i]))error=-1;
             if(wr(c,RX_RING(0)+i*4,s->rx0[i]))error=-1;
             if(wr(c,RX_RING(1)+i*4,s->rx1[i]))error=-1;
             if(wr(c,RX_RING(3)+i*4,s->rx3[i]))error=-1;
@@ -200,7 +202,7 @@ static int restore(struct context *c,const struct saved_regs *s)
     }
     if(wr(c,TX_EXT_CMD,s->tx_ext)||wr(c,RX_EXT_EVT,s->rx_ext[0])||
        wr(c,RX_EXT_PREFETCH,s->rx_ext[1])||wr(c,RX_EXT_DATA0,s->rx_ext[2]))error=-1;
-    if(s->has_live_rings&&wr(c,RX_EXT(3),s->rx_ext[3]))error=-1;
+    if(s->has_live_rings&&(wr(c,TX_EXT(0),s->tx0_ext)||wr(c,RX_EXT(3),s->rx_ext[3])))error=-1;
     if(wr(c,WFDMA_INT_ENA,s->int_ena)||wr(c,WFDMA_GLO_CFG,s->glo))error=-1;
     return error;
 }
@@ -851,6 +853,7 @@ int pearl_wfdma_scan_test(const struct pearl_wfdma_io *io,lk_u64 dma_base,
 #define LIVE_RX_COUNT     128U
 #define LIVE_TX_SLOTS     16U
 #define LIVE_BUF_SIZE     4096U
+#define LIVE_TX0_EXT      0x02000004U /* prefetch index8 */
 #define LIVE_TX15_EXT     0x02c00004U /* prefetch index11 */
 /* xaga b730de2 programs TX0 (AP DATA0) alongside TX15.  The scan engine
  * touches all four RX rings and TX0; a missing TX0 ring leaves the firmware
@@ -930,6 +933,8 @@ struct live_context {
     lk_u32 dmashdl_original[DMASHDL_PROFILE_COUNT];
     unsigned dmashdl_written;
     unsigned tx_next,tx_pending;
+    unsigned tx0_next,tx0_token,tx0_fault;
+    unsigned tx0_used[LIVE_TX0_SLOTS],tx0_ids[LIVE_TX0_SLOTS];
     unsigned started;
 };
 static struct live_context live;
@@ -1094,7 +1099,8 @@ static int live_program_rings(struct context *c)
         if(dwrite(c,LIVE_TX0_BUF_OFF+i*4,0))return -1;
     if(wr(c,TX_RING(0)+0,(lk_u32)(base+LIVE_TX0_DESC_OFF))||
        wr(c,TX_RING(0)+4,LIVE_TX0_COUNT)||
-       wr(c,TX_RING(0)+8,0)||wr(c,TX_RING(0)+12,0))return -1;
+       wr(c,TX_RING(0)+8,0)||wr(c,TX_RING(0)+12,0)||
+       wr(c,TX_EXT(0),LIVE_TX0_EXT))return -1;
     for(unsigned ring=0;ring<LIVE_RX_RINGS;++ring)
         if(live_program_rx_ring(c,ring))return -1;
     return 0;
@@ -1276,6 +1282,67 @@ int pearl_wfdma_live_send(struct pearl_wfdma_live *owner,const void *packet,
     }
     failed(c,TX_RING(TX_CMD_RING)+12);
     return -1;
+}
+int pearl_wfdma_live_data(struct pearl_wfdma_live *owner,const void *frame,unsigned bytes,int protect)
+{
+    (void)owner;
+    if(!live.started || live.tx0_fault || !frame || bytes<14 || bytes>1514)return -1;
+    struct context *c=&live.c;if(live_driver_own(c,0))return -1;
+    lk_u32 didx;if(rd(c,TX_RING(0)+12,&didx) || didx>=LIVE_TX0_COUNT)return -1;
+    unsigned next=(live.tx0_next+1U)%LIVE_TX0_COUNT;
+    if(next==didx)return -16;
+    unsigned b=0;while(b<LIVE_TX0_SLOTS && live.tx0_used[b])++b;
+    if(b==LIVE_TX0_SLOTS)return -16;
+    unsigned token;
+    for(unsigned tries=0;;++tries){
+        if(tries==1024)return -16;
+        token=live.tx0_token++&1023U;unsigned i=0;
+        while(i<LIVE_TX0_SLOTS && (!live.tx0_used[i] || live.tx0_ids[i]!=token))++i;
+        if(i==LIVE_TX0_SLOTS)break;
+    }
+    lk_u32 off=LIVE_TX0_BUF_OFF+b*LIVE_TX0_BUF_SIZE;
+    lk_u32 desc=LIVE_TX0_DESC_OFF+live.tx0_next*16U;
+    lk_u32 words[16]={
+        (32U+bytes)|(10U<<16),
+        5U|(1U<<10)|(1U<<15)|(1U<<31), /* WTBL AP5, Ethernet II */
+        32U<<16,(7U<<11)|(protect ? 2U:0),0,0,0,0,
+        token|0x8000U,0,(lk_u32)(c->dma_base+off+64U),(bytes&4095U)|0x8000U,0,0,0,0
+    };
+    for(unsigned i=0;i<16;++i)if(dwrite(c,off+i*4,words[i]))return -1;
+    for(unsigned i=0;i<bytes;i+=4){
+        lk_u32 word=0;for(unsigned j=0;j<4 && i+j<bytes;++j)word|=(lk_u32)((const unsigned char *)frame)[i+j]<<(8*j);
+        if(dwrite(c,off+64+i,word))return -1;
+    }
+    if(dwrite(c,desc,(lk_u32)(c->dma_base+off)) ||
+       dwrite(c,desc+4,(64U<<DESC_SDLEN0_SHIFT)|TXD_LASTSEC0) ||
+       dwrite(c,desc+8,0) || dwrite(c,desc+12,0))return -1;
+    live.tx0_used[b]=1;live.tx0_ids[b]=token;
+    /* A failed doorbell may already have reached hardware. Retain this
+     * payload until a completion or the existing DMA-stop ownership fence. */
+    if(wr(c,TX_RING(0)+8,next)){live.tx0_fault=1;return -1;}
+    live.tx0_next=next;return 0;
+}
+int pearl_wfdma_live_tx_complete(struct pearl_wfdma_live *owner,const void *packet,unsigned bytes)
+{
+    (void)owner;
+    if(!live.started || !packet || bytes<8 || bytes>LIVE_BUF_SIZE)return -1;
+    const unsigned char *p=packet;
+    unsigned d0=get16(p)|(unsigned)get16(p+2)<<16,d1=get16(p+4)|(unsigned)get16(p+6)<<16;
+    unsigned n=d0&65535,ver=(d1>>16)&7,count=(d0>>16)&(ver==3 ? 1023U:127U);
+    if((d0>>27)!=6 || n<8 || n>bytes || bytes-n>3 || ver>3 || count>LIVE_TX0_SLOTS)return -1;
+    unsigned tokens[LIVE_TX0_SLOTS],at=8,found=0;
+    while(found<count){
+        unsigned stride=ver==0 ? 2:4;if(stride>n-at)return -1;
+        unsigned word=get16(p+at);if(stride==4)word|=(unsigned)get16(p+at+2)<<16;at+=stride;
+        if(ver==3 && (word&(1U<<31)))continue; /* P1 has no MSDU ID. */
+        tokens[found++]=ver==3 ? (word>>16)&32767U:ver==2 ? word&32767U:word&65535U;
+    }
+    /* Validate the complete record before releasing anything. Stale or
+     * duplicate tokens never release an unrelated, still-owned payload. */
+    if(n-at>3)return -1;
+    for(unsigned i=0;i<found;++i)for(unsigned b=0;b<LIVE_TX0_SLOTS;++b)
+        if(live.tx0_used[b] && live.tx0_ids[b]==tokens[i]){live.tx0_used[b]=0;break;}
+    return 0;
 }
 static int live_poll_ring(struct context *c,unsigned ring,void *out,
                           unsigned capacity,unsigned *bytes)

@@ -9,7 +9,7 @@
 struct lk_wifi_ios_request {
     char name[16];lk_u32 type,value,length,padding;lk_u64 data;
 };
-struct lk_wifi_ios_state {unsigned enabled;unsigned char country[2];unsigned station;};
+struct lk_wifi_ios_state {unsigned enabled;unsigned char country[2];unsigned station,scan_dualband;};
 /* Returns BSD errno values. No scan/association/key success is fabricated. */
 int lk_wifi_ios_get(const struct lk_wifi_ios_state *,unsigned,void *,unsigned,unsigned *);
 struct lk_wifi_station_status;

@@ -19,4 +19,14 @@ class LiveTxTests(unittest.TestCase):
             subprocess.run([str(output)],check=True,timeout=10,
                            env={**os.environ,'UBSAN_OPTIONS':'halt_on_error=1'})
 
+    def test_cut_through_payload_lifetime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/'data'
+            subprocess.run([os.environ.get('HOST_CC','cc'),'-std=c11','-Wall','-Wextra','-Werror',
+                            '-fsanitize=address,undefined','-g','-ffunction-sections','-fdata-sections',
+                            '-Wl,--gc-sections','-I'+str(ROOT/'application/include'),
+                            str(ROOT/'build/tests/pearl_wfdma_data_test.c'),'-o',str(output)],check=True)
+            subprocess.run([str(output)],check=True,timeout=10,
+                           env={**os.environ,'UBSAN_OPTIONS':'halt_on_error=1'})
+
 if __name__=='__main__':unittest.main()
