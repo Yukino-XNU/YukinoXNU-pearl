@@ -28,6 +28,11 @@ __pycache__/
 # Generated kernel-side wallpaper/CoreImage update blobs.
 /devices/mediatek/xiaomi-pearl/xnu/source/libkern/yukino/*.inc
 
-# Local release bundles and site source snapshots.
+# Generated vendor firmware headers (rebuilt locally from pinned factory blobs).
+/application/include/lk/pearl_bt_firmware.h
+/devices/mediatek/xiaomi-pearl/pearl_gpu/pearl.mali610_fw.h
+
+# Local screenshots and release bundles.
+/pearl-screen-*.png
 /dist/
 /*.zip
