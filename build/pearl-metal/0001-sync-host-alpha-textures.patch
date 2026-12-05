@@ -1,0 +1,78 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -66,9 +66,12 @@
+   vm_region_basic_info_data_64_t info;
+   mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+   mach_port_t object = MACH_PORT_NULL;
+-  if (vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS || address >= to) break;
++  const kern_return_t status = vm_region_64(mach_task_self(), &address, &size,
++      VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
++  if (MACH_PORT_VALID(object)) mach_port_deallocate(mach_task_self(), object);
++  if (status != KERN_SUCCESS || address >= to) break;
+   const uintptr_t end = std::min<uintptr_t>(to, (uintptr_t)address + size);
+   if (info.protection & VM_PROT_WRITE)
+    for (uintptr_t p = std::max<uintptr_t>(from, (uintptr_t)address) & ~(uintptr_t)(line - 1); p < end; p += line) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+   from = (uintptr_t)address + size;
+  }
+@@ -1247,6 +1250,43 @@
+   probeBands(it->first,it->second,when);
+  }
+ }
++
++static std::atomic<uint64_t> gHostAlphaFlushRanges, gHostAlphaFlushBytes;
++
++// CPU-written masks can sit in caller-owned write-back memory. The non-coherent
++// Mali reads that memory even when Vulkan first copies it into a shadow image.
++// Keep the flush with the submission and limit it to the actual texture span.
++static void flushHostAlphaTextures(NSSet *owners) {
++ std::vector<std::pair<uintptr_t, size_t>> ranges;
++ for (id object in owners) {
++  if (![object isKindOfClass:[NBTexture class]]) continue;
++  NBTexture *texture = object;
++  while (texture.parent) texture = (NBTexture *)texture.parent;
++  if (texture.surface || texture.pixelFormat != MTLPixelFormatA8Unorm ||
++      texture.textureType != MTLTextureType2D || texture.mipmapLevelCount != 1) continue;
++  NBBuffer *buffer = texture.buffer;
++  const uintptr_t base = (uintptr_t)buffer.wrapped;
++  if (!base || buffer.importSurface) continue;
++
++  const size_t width = texture.width, height = texture.height, row = texture.rowBytes;
++  const size_t offset = texture.offset, capacity = buffer.length;
++  size_t span;
++  uintptr_t first, end;
++  if (!width || !height || row < width || offset > capacity ||
++      __builtin_mul_overflow(height - 1, row, &span) ||
++      __builtin_add_overflow(span, width, &span) || span > capacity - offset ||
++      __builtin_add_overflow(base, offset, &first) ||
++      __builtin_add_overflow(first, span, &end)) continue;
++  ranges.emplace_back(first, span);
++ }
++ std::sort(ranges.begin(), ranges.end());
++ const auto limit = std::unique(ranges.begin(), ranges.end());
++ for (auto range = ranges.begin(); range != limit; ++range) {
++  sys_dcache_flush(reinterpret_cast<void *>(range->first), range->second);
++  gHostAlphaFlushRanges.fetch_add(1, std::memory_order_relaxed);
++  gHostAlphaFlushBytes.fetch_add(range->second, std::memory_order_relaxed);
++ }
++}
+ // NATIVE_METAL_ASYNC_FLUSH=1 (boot-arg mali-aflush=1): the flush of a command buffer's render targets that its submission does before it hands the work
+ // to the runtime (-submit, on the encoding thread, after the replay of every encoder) starts when the commit is made (-commit: every encoder exists by then,
+ // so the surface set is final) on a thread of its own, and the submission waits for it. The same flush of the same surfaces, before the same submit; it
+@@ -3230,6 +3270,7 @@
+  submitBeginUs=nowUs();submitCpuBegin=cpuNumberNow();
+  if(!self.encodeFailure) {
+   if(flushJob){waitSurfaceFlush(flushJob);flushJob.reset();}else flushSurfaces(_surfaces);
++  flushHostAlphaTextures(_resourceOwners);
+   if(gLogTextures)dumpSurfacesOnce(_surfaces,_resourceOwners);
+   for(WatchedSource &source:watched){source.hash=hashSource(source.bytes,source.length);gSourcesWatched[source.surface]++;}
+   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
+@@ -4725,6 +4766,9 @@
+  row("J surface cache n=%llu bytes=%llu dup=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceFlush.count.load(),
+   (unsigned long long)gSurfaceFlushBytes.load(),(unsigned long long)gSurfaceFlushDuplicates.load(),
+   (unsigned long long)gTimeSurfaceFlush.total.load(),(unsigned long long)gTimeSurfaceFlush.slowest.load());
++ row("J host alpha cache n=%llu bytes=%llu",
++  (unsigned long long)gHostAlphaFlushRanges.load(std::memory_order_relaxed),
++  (unsigned long long)gHostAlphaFlushBytes.load(std::memory_order_relaxed));
+  row("J surface flush waited n=%llu us=%llu max=%llu",(unsigned long long)gTimeSurfaceWait.count.load(),(unsigned long long)gTimeSurfaceWait.total.load(),
+   (unsigned long long)gTimeSurfaceWait.slowest.load());
+  row("N no-copy %llu dealloc %llu/%llu surface %llu/%llu",(unsigned long long)gNoCopyAll.load(),(unsigned long long)gNoCopyReleased.load(),

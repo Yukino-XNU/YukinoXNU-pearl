@@ -1,0 +1,22 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -32,6 +32,7 @@
+ #include <mach-o/loader.h>
+ #include <execinfo.h>
+ #include <mach/mach.h>
++#include <sys/resource.h>
+ #include <thread>
+ #include <fcntl.h>
+ #include <fnmatch.h>
+@@ -4706,6 +4707,11 @@
+   if(at+(size_t)n+2>=size)return;memcpy(out+at,text,(size_t)n);at+=(size_t)n;out[at++]='\n';out[at]=0;};
+  auto ms=[](uint64_t us){return (unsigned long long)(us/1000);};
+  {std::lock_guard<std::mutex> lock(gBenchLock);for(unsigned r=0;r<4;r++)if(gBench[r][0])row("%.90s",gBench[r]);}
++ {struct rusage ru;struct mach_task_basic_info bi;mach_msg_type_number_t bn=MACH_TASK_BASIC_INFO_COUNT;
++  unsigned long long rss=0,vs=0;
++  if(getrusage(RUSAGE_SELF,&ru)==0)rss=(unsigned long long)ru.ru_maxrss;
++  if(task_info(mach_task_self(),MACH_TASK_BASIC_INFO,(task_info_t)&bi,&bn)==KERN_SUCCESS)vs=(unsigned long long)bi.virtual_size;
++  row("M maxrss=%lluMiB vsize=%lluMiB",rss>>20,vs>>20);}
+  row("S c%llu/%llu d%llu p%llu x%llu R%llu D%llu F%llu M%lluk C%llu B%llu",(unsigned long long)gCommits.load(),(unsigned long long)gCommitFailures.load(),
+   (unsigned long long)gCompleted.load(),(unsigned long long)gPipelines.load(),(unsigned long long)gProblems.load(),(unsigned long long)gPasses.load(),
+   (unsigned long long)gDraws.load(),(unsigned long long)gFullScreenPasses.load(),(unsigned long long)(gBiggestPass.load()>>10),

@@ -43,7 +43,7 @@ static void CC_SHA256_Init(CC_SHA256_CTX *ctx){*ctx=EVP_MD_CTX_new();EVP_DigestI
 static void CC_SHA256_Update(CC_SHA256_CTX *ctx,const void *data,CC_LONG bytes){EVP_DigestUpdate(*ctx,data,bytes);}
 static void CC_SHA256_Final(unsigned char *digest,CC_SHA256_CTX *ctx){EVP_DigestFinal_ex(*ctx,digest,NULL);EVP_MD_CTX_free(*ctx);}
 ''')
-            source = (ROOT / 'build/pearl-metal/diagnose.c').read_text().replace('"/dev/console"', '"console"').replace('"/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal"', '"./bundle.so"').replace('st.st_uid == 0', 'st.st_uid == getuid()')
+            source = (ROOT / 'build/pearl-metal/diagnose.c').read_text().replace('"/dev/console"', '"console"').replace('"/System/Library/Extensions/PearlMetal.bundle/PearlMetal"', '"./bundle.so"').replace('st.st_uid == 0', 'st.st_uid == getuid()')
             (p / 'main.c').write_text(source)
             subprocess.run(['cc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Werror', '-I'+str(p), str(p / 'main.c'), '-ldl', '-lcrypto', '-o', str(p / 'diagnose')], check=True)
             for case in ('success', 'failed-test', 'wrong-hash', 'symlink', 'wrong-mode', 'no-console'):

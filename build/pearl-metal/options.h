@@ -8,11 +8,14 @@ static int pearl_metal_client_allowed(const char *name)
 {
     static const char *const clients[] = {
         "backboardd", "SpringBoard", "Preferences", "iconservicesagent",
-        "WidgetRenderer_Default", "mediaserverd", "PaperBoard", "PosterBoard",
+        "WidgetRenderer_Default", "PaperBoard", "PosterBoard",
         "LegacyPoster", "CollectionsPoster", "AegirPoster", "KaleidoscopePoster",
         "PhotosPosterProvider", "MercuryPosterExtension", "GradientPosterExtension",
         "EmojiPosterExtension", "ExtragalacticPoster", "HelloPosterExtension",
         "PridePosterExtension", "UnityPosterExtension",
+        "com.apple.WebKit.GPU", "com.apple.WebKit.WebContent",
+        "com.apple.WebKit.WebContent.CaptivePortal",
+        "MobileSafari", "WebSheet", "SafariViewService", "MobileSlideShow",
     };
     if (!name) return 0;
     for (size_t i = 0; i < sizeof(clients) / sizeof(clients[0]); ++i)

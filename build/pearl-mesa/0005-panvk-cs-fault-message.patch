@@ -1,0 +1,20 @@
+--- a/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
++++ b/src/panfrost/vulkan/csf/panvk_vX_gpu_queue.c
+@@ -1441,8 +1441,15 @@
+    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+       panvk_priv_mem_readback(queue->subqueues[i].context, 0,
+                               struct panvk_cs_subqueue_context, subq_ctx) {
+-         if (subq_ctx->last_error != 0)
+-            return vk_queue_set_lost(&queue->vk, "CS_FAULT");
++         if (subq_ctx->last_error != 0) {
++            /* The code the firmware wrote into the command stream's sync word names what went
++             * wrong. It is printed for the console: the message a lost queue carries is kept
++             * inside the queue, where nothing on this board can read it. */
++            extern void drm_darwin_log(const char *format, ...);
++            drm_darwin_log("panvk: CS_FAULT last_error=%#x", subq_ctx->last_error);
++            return vk_queue_set_lost(&queue->vk, "CS_FAULT last_error=%#x",
++                                     subq_ctx->last_error);
++         }
+       }
+    }
+ 

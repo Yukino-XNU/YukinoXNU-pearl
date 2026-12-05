@@ -5,10 +5,16 @@
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <lk/mali_uapi.h>
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -34,6 +40,64 @@ static void metalLog(const char *format,...){
  pthread_mutex_unlock(&logLock);
 }
 static void frontendLog(const char *line){metalLog("Pearl Metal: %s",line);}
+/* These few startup records let the kernel's crash PCs name an exact local
+ * binary. No signal handler or work is added to the rendering path. */
+static void logDynamicImageMaps(void)
+{
+ const uint32_t count=_dyld_image_count();
+ unsigned reported=0;
+ for(uint32_t index=0;index<count&&reported<12;++index){
+  const char *path=_dyld_get_image_name(index);
+  if(!path||(!strstr(path,"/PearlMetal.bundle/PearlMetal")&&
+     !strstr(path,"/libpearl")))continue;
+  const struct mach_header *header=_dyld_get_image_header(index);
+  if(!header||header->magic!=MH_MAGIC_64)continue;
+  const struct mach_header_64 *image=(const struct mach_header_64 *)header;
+  const uint8_t *cursor=(const uint8_t *)(image+1);
+  const uint8_t *end=cursor+image->sizeofcmds;
+  char uuid[33]="missing";
+  for(uint32_t command=0;command<image->ncmds;++command){
+   if((size_t)(end-cursor)<sizeof(struct load_command))break;
+   const struct load_command *item=(const struct load_command *)cursor;
+   if(item->cmdsize<sizeof(*item)||item->cmdsize>(size_t)(end-cursor))break;
+   if(item->cmd==LC_UUID&&item->cmdsize>=sizeof(struct uuid_command)){
+    const struct uuid_command *identity=(const struct uuid_command *)item;
+    for(unsigned byte=0;byte<16;++byte)
+     snprintf(uuid+2*byte,3,"%02x",identity->uuid[byte]);
+    break;
+   }
+   cursor+=item->cmdsize;
+  }
+  const char *name=strrchr(path,'/');name=name?name+1:path;
+  metalLog("Pearl Metal image: pid=%d name=%.48s header=%p slide=%#llx uuid=%s",
+      getpid(),name,(const void *)header,
+      (unsigned long long)_dyld_get_image_vmaddr_slide(index),uuid);
+  ++reported;
+ }
+}
+/* User-requested restart without another button sequence: the USB shell drops
+ * this marker, and the plugin's own thread reboots the device. */
+extern "C" int reboot(int);
+#define RB_QUICK 0x400
+static void *rebootWatch(void *){
+ for(;;){
+  sleep(1);
+  if(access("/private/var/ngpu/debug/reboot",F_OK)==0){
+   unlink("/private/var/ngpu/debug/reboot");
+   metalLog("Pearl Metal: reboot marker, restarting");
+   sync();
+   reboot(RB_QUICK);
+  }
+ }
+ return nullptr;
+}
+__attribute__((constructor)) static void startRebootWatch(void){
+ pthread_t thread;
+ if(pthread_create(&thread,nullptr,rebootWatch,nullptr)==0)pthread_detach(thread);
+}
+/* Silence hot-path shadow-copy notes from the translator: emitting MALI_LOG
+ * on every shadow copy floods the kernel console/USB-CDC inside Metal encode. */
+extern "C" void drm_darwin_note(unsigned a,unsigned b,unsigned long long c){(void)a;(void)b;(void)c;}
 static void missing(const char *klass,const char *selector){metalLog("Pearl Metal: missing %s %s",klass,selector);}
 extern "C" void pearl_metal_install_coreimage_compat(void);
 extern "C" void pearl_metal_coreimage_log(const char *line){metalLog("PearlCoreImage: %s",line);}
@@ -42,6 +106,9 @@ static const char *cacheDirectory(void){
  if(!path){
   path=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/org.pearl.metal"];
   NSError *error=nil;
+  /* Where the runtime's notes go: the degraded textures' reasons are in <cache>/shadow.log, and
+   * nothing else names the directory the process's home resolves to. */
+  metalLog("Pearl Metal: cache directory %s",path.UTF8String?: "?");
   if(![[NSFileManager defaultManager]createDirectoryAtPath:path withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&error]){
    metalLog("Pearl Metal: cache directory unavailable");return NULL;
   }
@@ -51,15 +118,35 @@ static const char *cacheDirectory(void){
 }
 @interface _MTLDevice:NSObject
 @end
-@interface NativeMaliMetalDevice:_MTLDevice
+@interface PearlMetalDevice:_MTLDevice
 -(id)initWithAcceleratorPort:(unsigned)port;
 @end
 static void phaseLog(void *,const char *line){metalLog("%s",line);}
+/* Preserve each runtime reason once: the telemetry's latest-warning slot is
+ * overwritten, and sandboxed clients may not leave a readable shadow.log.
+ * This uses the existing message table on the status thread, never a draw. */
+static void logRuntimeMessageKinds(size_t *cursor)
+{
+ for(unsigned drained=0;drained<2 && *cursor<96;++drained){
+  char text[2048]={};uint64_t count=0;
+  const size_t full=native_bridge_metal_message_kind(*cursor,&count,text,sizeof(text));
+  if(!full)break;
+  text[sizeof(text)-1]=0;
+  const size_t stored=strnlen(text,sizeof(text));
+  metalLog("Pearl Metal kind: i=%u n=%llu full=%lu stored=%lu truncated=%u",
+      (unsigned)*cursor,(unsigned long long)count,(unsigned long)full,
+      (unsigned long)stored,full>stored);
+  for(size_t at=0;at<stored;at+=128)
+   metalLog("Pearl Metal kind: i=%u off=%u %.128s",
+       (unsigned)*cursor,(unsigned)at,text+at);
+  ++*cursor;
+ }
+}
 static void *statusThread(void *){
  metalLog("Pearl Metal counters: c=committed/failed d=completed p=pipelines x=problems R=render-passes D=draws F=fullscreen-passes M=max-pass-Kpixels C=dispatches B=blits");
  metalLog("Pearl Metal phase units=100us i=retained-record t=commit rep=commit-to-replay sub=submit sch=commit-to-scheduled st=commit-to-GPU gpu=duration ctc=commit-to-callback");
  metalLog("Pearl Metal phase: st/sch=-1 means unavailable; GPU times follow the runtime timestamp mode; each 5s logs at most 10 records plus 2 overrun notices");
- uint64_t timelineCursor=0;
+ uint64_t timelineCursor=0;size_t messageCursor=0;
  for(;;){
   sleep(5);
   char text[512]={};
@@ -69,15 +156,22 @@ static void *statusThread(void *){
   // resource lifetime and texture copies without adding work to the draw path.
   char telemetry[8192]={};
   native_bridge_metal_telemetry(telemetry,sizeof telemetry);
+  {struct rusage ru;struct mach_task_basic_info bi;mach_msg_type_number_t bn=MACH_TASK_BASIC_INFO_COUNT;
+   unsigned long long rss=0,vs=0;
+   if(getrusage(RUSAGE_SELF,&ru)==0)rss=(unsigned long long)ru.ru_maxrss;
+   if(task_info(mach_task_self(),MACH_TASK_BASIC_INFO,(task_info_t)&bi,&bn)==KERN_SUCCESS)vs=(unsigned long long)bi.virtual_size;
+   char dbg[96];snprintf(dbg,sizeof dbg,"Pearl Metal mem maxrss=%lluMiB vsize=%lluMiB",rss>>20,vs>>20);
+   metalLog("%s",dbg);}
   unsigned lines=0;
   for(char *line=telemetry;*line && lines<16;){
    char *end=strchr(line,'\n');if(end)*end=0;
-   if((line[1]==' ' && strchr("GJNVLFW",line[0])) || !strncmp(line,"Wb ",3)){
-    metalLog("Pearl Metal detail: %.90s",line);++lines;
+   if((line[1]==' ' && strchr("GJNVLWMF",line[0])) || !strncmp(line,"Wb ",3)){
+    metalLog("Pearl Metal detail: %.158s",line);++lines;
    }
    if(!end)break;
    line=end+1;
   }
+  logRuntimeMessageKinds(&messageCursor);
   pearl_metal_phase_drain(&timelineCursor,native_bridge_metal_timeline,phaseLog,NULL);
  }
  return NULL;
@@ -106,15 +200,24 @@ static void configureRuntimeOptions(bool compositor)
      getenv("NATIVE_METAL_ENCODE_PRIORITY") ?: "default");
 }
 
-@implementation NativeMaliMetalDevice
+static int inDeviceClearTest(id<MTLDevice> device);
+
+@implementation PearlMetalDevice
 -(id)initWithAcceleratorPort:(unsigned)port{
  self=[super init];
  const char *process=getprogname();
  if(!self||!port||!process)return nil;
  const bool compositor=!strcmp(process,"backboardd");
- if(!pearl_metal_client_allowed(process))return nil;
+ bool allowed=pearl_metal_client_allowed(process)!=0;
+ if(!allowed&&!strcmp(process,"mediaserverd")){
+  char bargs[2048]={};size_t blen=sizeof(bargs)-1;char val[16]={};
+  if(sysctlbyname("kern.bootargs",bargs,&blen,NULL,0)==0&&
+     pearl_metal_boot_option(bargs,"mali-mediaserverd",val,sizeof(val))&&!strcmp(val,"1"))
+   allowed=true;
+ }
+ if(!allowed)return nil;
  static id device;static BOOL attempted;
- @synchronized([NativeMaliMetalDevice class]){
+ @synchronized([PearlMetalDevice class]){
   if(attempted)return device;attempted=YES;
   const char *cache=cacheDirectory();if(!cache||access(loader,R_OK))return nil;
   uint64_t registryID=0;if(IORegistryEntryGetRegistryEntryID(port,&registryID)!=KERN_SUCCESS)return nil;
@@ -128,7 +231,12 @@ static void configureRuntimeOptions(bool compositor)
   // a separate event; the diagnostic timeline does not change either callback.
   @try{device=native_bridge_metal_open(loader,cache,registryID,missing);}
   @catch(NSException *error){metalLog("Pearl Metal: device exception %s",error.name.UTF8String);device=nil;}
+  logDynamicImageMaps();
   metalLog("Pearl Metal: %s device=%s OS=%s",process,device?"ready":"unavailable",NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
+  if(device&&compositor&&access("/private/var/ngpu/debug/clear-test",F_OK)==0){
+   int clearResult=inDeviceClearTest(device);
+   metalLog("Pearl Metal in-device clear result=%d",clearResult);
+  }
   if(device&&compositor){
    static bool statusStarted;
    if(!statusStarted){statusStarted=true;pthread_t thread;if(!pthread_create(&thread,NULL,statusThread,NULL))pthread_detach(thread);}
@@ -138,6 +246,61 @@ static void configureRuntimeOptions(bool compositor)
 }
 @end
 static void selftestMark(uint32_t stage){metalLog("Pearl Metal selftest stage=%x",stage);}
+
+static int hostAlphaSelftest(id<MTLDevice> device);
+#include "probe-tests.h"
+
+static int hostAlphaSelftest(id<MTLDevice> device)
+{
+    const NSUInteger width = 128, height = 54, row = 192, offset = 64;
+    const NSUInteger page = (NSUInteger)getpagesize();
+    const NSUInteger bytes = ((offset + row * height + page - 1) / page) * page;
+    void *memory = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (memory == MAP_FAILED) return 6;
+    id<MTLBuffer> source = [device newBufferWithBytesNoCopy:memory length:bytes
+        options:MTLResourceStorageModeShared deallocator:^(void *address, NSUInteger size) {
+            munmap(address, size);
+        }];
+    if (!source) {
+        munmap(memory, bytes);
+        return 6;
+    }
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatA8Unorm
+        width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    desc.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [source newTextureWithDescriptor:desc offset:offset bytesPerRow:row];
+    id<MTLBuffer> readback = [device newBufferWithLength:width * height options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    if (!texture || !readback.contents || !queue) return 7;
+
+    uint8_t *pixels = static_cast<uint8_t *>(memory) + offset;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        memset(readback.contents, 0xaa, width * height);
+        sys_dcache_flush(readback.contents, width * height);
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
+        if (!blit) return 7;
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+            sourceSize:MTLSizeMake(width, height, 1) toBuffer:readback destinationOffset:0
+            destinationBytesPerRow:width destinationBytesPerImage:width * height];
+        [blit endEncoding];
+        // Same import on each pass, with host stores made after encoding.
+        for (NSUInteger y = 0; y < height; ++y)
+            memset(pixels + y * row, (int)(37 * pass + y + 1), width);
+        if (!pearlProbeComplete(command, "host-alpha")) return 8;
+        sys_dcache_flush(readback.contents, width * height);
+        const uint8_t *result = static_cast<const uint8_t *>(readback.contents);
+        for (NSUInteger y = 0; y < height; ++y)
+            if (memcmp(result + y * width, pixels + y * row, width)) {
+                metalLog("Pearl Metal probe: stage=host-alpha pass=%u row=%lu expected=%u actual=%u",
+                    pass, (unsigned long)y, pixels[y * row], result[y * width]);
+                return 9;
+            }
+    }
+    return 0;
+}
+
 extern "C" __attribute__((visibility("default"))) int pearl_metal_selftest(void){@autoreleasepool{
  const char *cache=cacheDirectory();if(!cache)return 1;
  NmbSelftest result={};
@@ -180,6 +343,10 @@ extern "C" __attribute__((visibility("default"))) int pearl_metal_selftest(void)
     }else metalLog("Pearl Metal ObjC selftest: command failed status=%lu",(unsigned long)command.status);
    }
   }
- }@catch(NSException *error){metalLog("Pearl Metal ObjC selftest exception %s",error.name.UTF8String);}
+  if (!verdict) {
+   verdict = hostAlphaSelftest(device);
+   metalLog("Pearl Metal ObjC no-copy A8 selftest: three updates result=%d",verdict);
+  }
+ }@catch(NSException *error){if (!verdict) verdict=10;metalLog("Pearl Metal ObjC selftest exception %s",error.name.UTF8String);}
  CFRelease(surface);return verdict;
 }}

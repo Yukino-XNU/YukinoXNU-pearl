@@ -1,0 +1,24 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4239,11 +4239,21 @@
+ }
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
++// The surface's address only means something once the surface is mapped into this task, and on this
++// kernel the lock trap is what creates that per-task mapping: IOSurfaceGetBaseAddress on its own hands
++// back an address the caller has never mapped, which the GPU import then refuses for every surface.
++namespace { struct SurfaceImportLock {
++ IOSurfaceRef surface; bool held;
++ SurfaceImportLock(IOSurfaceRef s):surface(s),held(IOSurfaceLock(s,kIOSurfaceLockReadOnly,nullptr)==KERN_SUCCESS){}
++ ~SurfaceImportLock(){if(held)IOSurfaceUnlock(surface,kIOSurfaceLockReadOnly,nullptr);}
++}; }
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+  // A planar surface (Apple's lossless-compressed BGRA spelling has one plane, video formats two) is imported whole; the texture starts at
+  // the plane's own address and rows. Only a plain surface has no planes, and then only plane 0 exists.
+  const size_t planes=surface?IOSurfaceGetPlaneCount(surface):0;
+  if(!surface || !d || (planes?plane>=planes:plane!=0)){refuseSurface(1,surface,d,plane,0,0);return nil;}
++ SurfaceImportLock surfaceLock(surface);
++ if(!surfaceLock.held){refuseSurface(2,surface,d,plane,0,0);return nil;}
+  const uint64_t rotation=textureRotation(d);if(rotation<5)gSurfaceRotations[rotation]++;
+  if(planes)gSurfacePlanar++;
+  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);

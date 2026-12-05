@@ -1,0 +1,24 @@
+--- a/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
++++ b/metal-plugin/frontend/NativeBridgeMetalFrontend.mm
+@@ -4702,7 +4702,7 @@
+ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+  size_t at=0;out[0]=0;
+  auto row=[&](const char *format,auto... args){
+-  char text[200];int n=snprintf(text,sizeof text,format,args...);if(n<=0)return;if(n>90)n=90;
++  char text[400];int n=snprintf(text,sizeof text,format,args...);if(n<=0)return;if(n>158)n=158;
+   if(at+(size_t)n+2>=size)return;memcpy(out+at,text,(size_t)n);at+=(size_t)n;out[at++]='\n';out[at]=0;};
+  auto ms=[](uint64_t us){return (unsigned long long)(us/1000);};
+  {std::lock_guard<std::mutex> lock(gBenchLock);for(unsigned r=0;r<4;r++)if(gBench[r][0])row("%.90s",gBench[r]);}
+@@ -4745,8 +4745,10 @@
+   if(nmb_device_texture_counts(gDevice,tc))
+    row("L lin %llu/%llu/%llu sh %llu cp %llu bk %llu pass %llu/%llu",(unsigned long long)tc[0],(unsigned long long)tc[1],(unsigned long long)tc[2],
+     (unsigned long long)tc[3],(unsigned long long)tc[4],(unsigned long long)tc[5],(unsigned long long)tc[6],(unsigned long long)tc[7]);
+-  char warning[200];size_t n=nmb_last_warning(warning,sizeof warning);
+-  if(n){row("W %.86s",warning);if(n>86)row("Wb %.86s",warning+86);}
++  char warning[512];size_t n=nmb_last_warning(warning,sizeof warning);
++  /* The degradation reasons reach 250 characters: the head and the tail are two rows, and the
++     buffer holds both (158 + 158 well inside 512). */
++  if(n){row("W %.158s",warning);if(n>158)row("Wb %.158s",warning+158);}
+  }
+  {
+   std::lock_guard<std::mutex> lock(gProblemLock);

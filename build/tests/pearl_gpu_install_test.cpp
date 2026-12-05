@@ -32,6 +32,7 @@ struct vnode_attr {uint64_t va_data_size=0;unsigned va_uid=0,va_gid=0,va_mode=0;
 #define VATTR_INIT(v) (*(v)=vnode_attr{})
 #define VATTR_WANTED(v,k) ((void)(v))
 #define VATTR_SET(v,k,x) ((v)->k=(x))
+#define VATTR_IS_SUPPORTED(v,k) ((void)(v), true)
 /* Directory entries and vnode storage are separate. Unlinking an open vnode
  * does not change it, and recreating the pathname always gets a new vnode. */
 struct Filesystem {
@@ -66,7 +67,14 @@ static vfs_context_t vfs_context_current(){return nullptr;}
 static void *vfs_context_ucred(void *){return nullptr;}static void *current_proc(){return nullptr;}
 static unsigned char *kalloc_data(size_t bytes,int flags){if(scenario=="alloc_fail"||(scenario=="inflate_alloc_fail"&&(flags&Z_ZERO)))return nullptr;auto *p=static_cast<unsigned char *>(malloc(bytes));assert(p);if(flags&Z_ZERO)memset(p,0,bytes);live[p]=bytes;return p;}
 static void kfree_data(void *p,size_t bytes){assert(live.at(p)==bytes);live.erase(p);free(p);}
-static void PE_parse_boot_argn(const char *name,void *p,size_t size){assert(size==sizeof(int));*static_cast<int *>(p)=!strcmp(name,"mali-test")?enabled:!strcmp(name,"yukino-root-rw")?writable:probe;}
+static void PE_parse_boot_argn(const char *name,void *p,size_t size){
+ assert(size==sizeof(int));
+ if(!strcmp(name,"yukino-hfsx-gpu")){
+  *static_cast<int *>(p)=scenario.rfind("prebuilt_",0)==0;
+  return;
+ }
+ *static_cast<int *>(p)=!strcmp(name,"mali-test")?enabled:!strcmp(name,"yukino-root-rw")?writable:probe;
+}
 static int vnode_open(const char *path,int flags,int mode,int,vnode_t *out,void *){
  assert(flags&O_NOFOLLOW);*out=nullptr;auto i=fs.names.find(path);
  if(i!=fs.names.end()){
@@ -148,8 +156,14 @@ static const void *const pearl_installer_references[]={(const void *)&pearl_sha2
 /* The one-shot replacement and portrait paths are device-only; the model stubs them. */
 static void remove_previous_gpu_files(void){}
 static void disable_portrait_filters(void){}
+static void restore_peakpowermanagerd(void){}
+static void install_wallpaper_collections(void){}
 static int force_write_file(const pearl_gpu_asset*,const unsigned char*){return 0;}
 static int replace_fresh_executable(const pearl_gpu_asset*,const char*,const char*){return 0;}
+static int restore_launchd_cache(const pearl_gpu_asset*,const unsigned char*){
+ assert(false);
+ return EINVAL;
+}
 ACTUAL_INSTALL_LAUNCHD
 /* The test filesystem starts with the Metal parent directories available.
  * Directory creation has its own boundary tests; this model exercises file
@@ -157,7 +171,7 @@ ACTUAL_INSTALL_LAUNCHD
 static int ensure_directory_path(const char *path)
 {
     assert(!strcmp(path,"/System/Library/Extensions") ||
-        !strcmp(path,"/System/Library/Extensions/NativeMaliMetal.bundle"));
+        !strcmp(path,"/System/Library/Extensions/PearlMetal.bundle"));
     return 0;
 }
 ACTUAL_INSTALL_METAL
@@ -319,8 +333,8 @@ static void exercise_upgrade(bool root,pearl_gpu_asset a,const std::vector<unsig
 int main(int argc,char **argv){
  assert(argc==2||argc==4||argc==5||argc==6);scenario=argv[1];
  if(scenario.rfind("digest_",0)==0){
-  const char *path="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal";
-  const char *stage="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.stage";
+  const char *path="/System/Library/Extensions/PearlMetal.bundle/PearlMetal";
+  const char *stage="/System/Library/Extensions/PearlMetal.bundle/PearlMetal.stage";
   const std::vector<unsigned char> old={1,2,3}, fresh={4,5,6};
   auto digest=sha256(old);
   std::vector<unsigned char> packed(compressBound(fresh.size()));
@@ -416,7 +430,19 @@ int main(int argc,char **argv){
  if(scenario=="bad_size")--assets[0].raw_bytes;
  if(scenario=="conflict")fs[paths[1]].bytes={1,2,3};
  if(scenario=="symlink")fs[paths[0]].type=2;
+ if(scenario=="prebuilt_present"||scenario=="prebuilt_wrong_owner"){
+  File &marker=fs["/private/etc/pearl-hfsx-gpu-v1"];
+  marker.mode=0644;
+  if(scenario=="prebuilt_wrong_owner")marker.uid=501;
+ }
  pearl_gpu_install();
+ if(scenario.rfind("prebuilt_",0)==0){
+  const bool bypass=scenario=="prebuilt_present";
+  assert(bool(fs.count(paths[0]))!=bypass);
+  assert((writes==0)==bypass);
+  assert_balanced();
+  return 0;
+ }
  if(upgrade){
   assert(fs.at(target).bytes==raw[5]);
   if(scenario=="upgrade_success"||scenario=="upgrade_active"){

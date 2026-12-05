@@ -1,0 +1,53 @@
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -847,13 +847,7 @@
+             }
+         };
+         let texels = staging.map_or(buffer, ShadowStaging::raw);
+-        // Probe (temporary, EV black-surface-m1): every copy back of a big 2D texture fills the
+-        // buffer it moves its texels into with one colour per row pitch, so the panel says whether
+-        // that buffer is the memory the kernel scans out, and which of the session's textures it
+-        // is. `PearlFB`'s rows and the compositor's both name a pitch, and this session has two
+-        // (1152 and 1136 texels), so one colour for each is the whole of the answer: a panel of
+-        // that colour is that buffer's bytes on the glass, black is neither's.
+-        let mut paint: Option<(vk::BufferImageCopy, u32)> = None;
++        // Report copy-back layout without changing the copied pixels.
+         if !into_shadow {
+             if let (Some(whole), Some(texel)) = (whole, texel_bytes) {
+                 let extent = whole.image_extent;
+@@ -876,12 +870,6 @@
+                             bytes | (u64::from(staging.is_some()) << 63),
+                         );
+                     }
+-                    let colour = match row {
+-                        1152 => 0xffff00ffu32,
+-                        1136 => 0xffffff00u32,
+-                        _ => 0xff00ffffu32,
+-                    };
+-                    paint = Some((whole, colour));
+                 }
+             }
+         }
+@@ -911,22 +899,6 @@
+                 if let Some(staging) = staging {
+                     Barrier::everything().record(device, command_buffer);
+                     device.cmd_copy_buffer(command_buffer, texels, buffer, &staging.back);
+-                }
+-                if let Some((whole, colour)) = paint {
+-                    let row = match whole.buffer_row_length {
+-                        0 => whole.image_extent.width,
+-                        row => row,
+-                    };
+-                    let size = u64::from(row) * u64::from(whole.image_extent.height) * 4u64;
+-                    Barrier::everything().record(device, command_buffer);
+-                    device.cmd_fill_buffer(
+-                        command_buffer,
+-                        buffer,
+-                        whole.buffer_offset,
+-                        size,
+-                        colour,
+-                    );
+-                    probe_note(211, row, size);
+                 }
+             }
+         }

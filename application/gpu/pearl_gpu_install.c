@@ -369,7 +369,7 @@ static void remove_exact_file(const char *directory, const char *name, off_t byt
 }
 
 /* The shipped PortraitFilters.cifilter is a precompiled CI library whose
- * kernels the NativeMaliMetal frontend cannot materialize.  CoreImage then
+ * kernels the PearlMetal frontend cannot materialize.  CoreImage then
  * terminates mediaserverd with an uncaught C++ exception while stitching the
  * missing bitcode.  The wallpaper and normal filters do not use this bundle;
  * move it out of CoreImage's .cifilter scan path once, reversibly. */
@@ -418,8 +418,8 @@ out:
 static void remove_previous_gpu_files(void)
 {
     remove_exact_file("/usr/libexec", "gpu-test", 16683376);
-    remove_exact_file("/System/Library/Extensions/NativeMaliMetal.bundle",
-        "NativeMaliMetal", 16219600);
+    remove_exact_file("/System/Library/Extensions/PearlMetal.bundle",
+        "PearlMetal", 16219600);
 }
 
 static int activate_checked_file(const char *path, const struct pearl_gpu_asset *original,
@@ -579,6 +579,68 @@ __attribute__((unused)) static int force_write_file(const struct pearl_gpu_asset
     return error;
 }
 
+
+#if __has_include("pearl_lsdb_restore.inc")
+#include "pearl_lsdb_restore.inc"
+
+/* One-shot recovery for the LaunchServices store: restore the captured
+ * pre-rebuild database before launchd, then give it the owner and mode lsd
+ * expects. A marker makes later boots leave the live database alone. */
+static int lsdb_marker_present(const char *path)
+{
+    vnode_t vp = NULL;
+    if (vnode_lookup(path, 0, &vp, vfs_context_current())) return 0;
+    vnode_put(vp);
+    return 1;
+}
+
+static int lsdb_make_mobile(void)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int error = vnode_open(lsdb_restore.path, FREAD | FWRITE | O_NOFOLLOW, 0, 0, &vp, ctx);
+    if (!error) {
+        struct vnode_attr va;
+        VATTR_INIT(&va);
+        VATTR_SET(&va, va_uid, 501);
+        VATTR_SET(&va, va_gid, 501);
+        VATTR_SET(&va, va_mode, 0660);
+        error = vnode_setattr(vp, &va, ctx);
+        if (!error) error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+        int closed = vnode_close(vp, FREAD | FWRITE, ctx);
+        if (!error) error = closed;
+    }
+    return error;
+}
+
+static void restore_lsdb_asset(void)
+{
+    int enabled = 0;
+    if (!PE_parse_boot_argn("yukino-restore-lsdb", &enabled, sizeof(enabled)) || enabled != 1)
+        return;
+    static const char marker[] = "/private/var/tmp/pearl-lsdb-restored";
+    if (lsdb_marker_present(marker)) {
+        printf("YukinoXNU: LSDB restore already recorded\n");
+        return;
+    }
+    unsigned char *raw = kalloc_data(lsdb_restore.raw_bytes, Z_WAITOK);
+    int error = raw ? decode_asset(&lsdb_restore, raw) : ENOMEM;
+    if (!error) {
+        error = install_file(&lsdb_restore, raw);
+        if (error == EEXIST) error = force_write_file(&lsdb_restore, raw);
+    }
+    if (!error) error = lsdb_make_mobile();
+    if (raw) kfree_data(raw, lsdb_restore.raw_bytes);
+    printf("YukinoXNU: LSDB restore bytes=%u error=%d\n", lsdb_restore.raw_bytes, error);
+    if (!error) {
+        vfs_context_t ctx = vfs_context_current();
+        vnode_t vp = NULL;
+        if (!vnode_open(marker, FWRITE | O_CREAT | O_EXCL | O_NOFOLLOW, 0600, 0, &vp, ctx))
+            (void)vnode_close(vp, FWRITE, ctx);
+    }
+}
+#endif
+
 static int remove_file_path(const char *path)
 {
     const char *slash = strrchr(path, '/');
@@ -702,11 +764,11 @@ static int unlink_path(const char *,vnode_t);
  * Stage/backup/marker are private, fixed names; unknown files are refused. */
 __attribute__((unused)) static int publish_coreimage_fresh(const struct pearl_gpu_asset *original,const struct pearl_gpu_asset *updated,const char *path)
 {
-    static const char directory[]="/System/Library/Extensions/NativeMaliMetal.bundle";
-    static const char stage_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-coreimage-v8-stage";
-    static const char backup_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-coreimage-v8-original";
-    static const char marker_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/.pearl-coreimage-v8-active";
-    if(!original||!updated||!path||strcmp(path,"/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal")||
+    static const char directory[]="/System/Library/Extensions/PearlMetal.bundle";
+    static const char stage_path[]="/System/Library/Extensions/PearlMetal.bundle/PearlMetal.pearl-coreimage-v8-stage";
+    static const char backup_path[]="/System/Library/Extensions/PearlMetal.bundle/PearlMetal.pearl-coreimage-v8-original";
+    static const char marker_path[]="/System/Library/Extensions/PearlMetal.bundle/.pearl-coreimage-v8-active";
+    if(!original||!updated||!path||strcmp(path,"/System/Library/Extensions/PearlMetal.bundle/PearlMetal")||
        !original->raw_bytes||original->raw_bytes>32U*1024U*1024U||
        !updated->raw_bytes||updated->raw_bytes>32U*1024U*1024U)return EINVAL;
     unsigned char *fresh=(unsigned char *)kalloc_data(updated->raw_bytes,Z_WAITOK),
@@ -748,7 +810,7 @@ __attribute__((unused)) static int publish_coreimage_fresh(const struct pearl_gp
     if(!error&&check!=target)error=EEXIST;
     if(check){vnode_put(check);check=NULL;}
     if(!error){
-        char from[]="NativeMaliMetal.pearl-coreimage-v8-stage",to[]="NativeMaliMetal";
+        char from[]="PearlMetal.pearl-coreimage-v8-stage",to[]="PearlMetal";
         struct componentname fcn,tcn;memset(&fcn,0,sizeof(fcn));memset(&tcn,0,sizeof(tcn));
         fcn.cn_nameiop=DELETE;tcn.cn_nameiop=RENAME;fcn.cn_flags=tcn.cn_flags=ISLASTCN;
         fcn.cn_nameptr=fcn.cn_pnbuf=from;tcn.cn_nameptr=tcn.cn_pnbuf=to;
@@ -785,9 +847,9 @@ out:
  * vnode, renamed over the target and re-read/verified before success. */
 static int publish_coreimage_replace(const struct pearl_gpu_asset *updated,const char *path)
 {
-    static const char directory[]="/System/Library/Extensions/NativeMaliMetal.bundle";
-    static const char stage_path[]="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-coreimage-v8-stage";
-    if(!updated||!path||strcmp(path,"/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal")||
+    static const char directory[]="/System/Library/Extensions/PearlMetal.bundle";
+    static const char stage_path[]="/System/Library/Extensions/PearlMetal.bundle/PearlMetal.pearl-coreimage-v8-stage";
+    if(!updated||!path||strcmp(path,"/System/Library/Extensions/PearlMetal.bundle/PearlMetal")||
        !updated->raw_bytes||updated->raw_bytes>32U*1024U*1024U)return EINVAL;
     unsigned char *fresh=(unsigned char *)kalloc_data(updated->raw_bytes,Z_WAITOK);
     if(!fresh)return ENOMEM;
@@ -819,7 +881,7 @@ static int publish_coreimage_replace(const struct pearl_gpu_asset *updated,const
     if(!error&&check!=target)error=EEXIST;
     if(check){vnode_put(check);check=NULL;}
     if(!error){
-        char from[]="NativeMaliMetal.pearl-coreimage-v8-stage",to[]="NativeMaliMetal";
+        char from[]="PearlMetal.pearl-coreimage-v8-stage",to[]="PearlMetal";
         struct componentname fcn,tcn;memset(&fcn,0,sizeof(fcn));memset(&tcn,0,sizeof(tcn));
         fcn.cn_nameiop=DELETE;tcn.cn_nameiop=RENAME;fcn.cn_flags=tcn.cn_flags=ISLASTCN;
         fcn.cn_nameptr=fcn.cn_pnbuf=from;tcn.cn_nameptr=tcn.cn_pnbuf=to;
@@ -931,8 +993,9 @@ static void install_wallpaper_media(void)
     if (!error) error = install_file(&wallpaper_media_binary, binary);
     /* A previous boot installed an older signed diagnostic at this exact path.
      * Replace only that existing project-owned file; a missing file is still
-     * created by install_file() and an unrelated mismatch is not overwritten. */
-    if (error == EEXIST) error = force_write_file(&wallpaper_media_binary, binary);
+     * created by install_file() and an unrelated mismatch is not overwritten.
+     * A directory-creation EEXIST leaves binary NULL; never force-write that. */
+    if (error == EEXIST && binary) error = force_write_file(&wallpaper_media_binary, binary);
     if (!error) {
         error = activate_cache(&wallpaper_media_cache_original, &wallpaper_media_cache_update);
 #if defined(PEARL_WALLPAPER_MEDIA_FALLBACK)
@@ -943,6 +1006,25 @@ static void install_wallpaper_media(void)
     if (binary) kfree_data(binary, wallpaper_media_binary.raw_bytes);
     printf("PearlWallpaper: signed diagnostics asset=%s activation error=%d (loader marker required)\n",
         wallpaper_media_binary.path, error);
+}
+#endif
+
+#if __has_include("pearl_wallpaper_diag.inc")
+#include "pearl_wallpaper_diag.inc"
+
+/* CoreServices 16.7.16 crashes lsd when a framework-refresh block is nil.
+ * Install the tiny nil-guard dylib at the path the dyld policy injects into
+ * lsd; the dylib patches the one instruction and otherwise does nothing. */
+static void install_wallpaper_diag(void)
+{
+    int error = ensure_directory_path("/usr/lib/pearl");
+    unsigned char *binary = error ? NULL : kalloc_data(wallpaper_diag_binary.raw_bytes, Z_WAITOK);
+
+    if (!error) error = binary ? decode_asset(&wallpaper_diag_binary, binary) : ENOMEM;
+    if (!error) error = install_file(&wallpaper_diag_binary, binary);
+    if (error == EEXIST && binary) error = force_write_file(&wallpaper_diag_binary, binary);
+    if (binary) kfree_data(binary, wallpaper_diag_binary.raw_bytes);
+    printf("PearlLSD: nil-refresh guard activation error=%d\n", error);
 }
 #endif
 
@@ -1344,9 +1426,140 @@ done:
     return error;
 }
 
+/* A partial or modified cache makes launchd exit with "No service cache"
+ * before userland starts. Restore the captured original bytes in place,
+ * preserving the HFS root's root:wheel gid; the signature file stays valid. */
+static int restore_launchd_cache(const struct pearl_gpu_asset *a, const unsigned char *data)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int flags = FREAD | FWRITE | O_NOFOLLOW;
+    int error = vnode_open(a->path, flags, 0, 0, &vp, ctx);
+    if (error == ENOENT) return install_file(a, data);
+    if (error) return error;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_gid);
+    VATTR_WANTED(&va, va_mode);
+    VATTR_WANTED(&va, va_data_size);
+    int gid = 0;
+    if (!vnode_getattr(vp, &va, ctx) && vnode_vtype(vp) == VREG) {
+        gid = va.va_gid;
+        if ((va.va_mode & 07777) == a->mode &&
+            va.va_data_size == (off_t)a->raw_bytes &&
+            !check_file(vp, data, a->raw_bytes)) {
+            int closed = vnode_close(vp, flags, ctx);
+            return closed;
+        }
+    }
+    printf("YukinoXNU: launchd cache repair %s bytes=%u gid=%d\n",
+        a->path, a->raw_bytes, gid);
+    VATTR_INIT(&va); VATTR_SET(&va, va_data_size, 0);
+    error = vnode_setattr(vp, &va, ctx);
+    int resid = 0;
+    if (!error) error = vn_rdwr(UIO_WRITE, vp, (caddr_t)data, a->raw_bytes, 0,
+        UIO_SYSSPACE, IO_NOAUTH | IO_SYNC, vfs_context_ucred(ctx), &resid, current_proc());
+    if (!error && resid) error = EIO;
+    VATTR_INIT(&va); VATTR_SET(&va, va_uid, 0); VATTR_SET(&va, va_gid, gid);
+    VATTR_SET(&va, va_mode, (mode_t)a->mode);
+    if (!error) error = vnode_setattr(vp, &va, ctx);
+    if (!error) error = VNOP_FSYNC(vp, MNT_WAIT, ctx);
+    int closed = vnode_close(vp, flags, ctx);
+    if (!error) error = closed;
+    return error;
+}
+
+/* Check one retained original daemon and rename it over the script target. */
+static int restore_peakpowermanagerd_from(const char *path, const char *backup)
+{
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t bp = NULL;
+    if (vnode_lookup(backup, 0, &bp, ctx)) return 0;
+    struct vnode_attr bva;
+    VATTR_INIT(&bva);
+    VATTR_WANTED(&bva, va_data_size);
+    int valid = !vnode_getattr(bp, &bva, ctx) && vnode_vtype(bp) == VREG &&
+        bva.va_data_size > 4096;
+    vnode_put(bp);
+    if (!valid) return 0;
+    int restored = remove_file_path(path);
+    if (!restored) restored = rename_same_dir(backup, "peakpowermanagerd");
+    printf("YukinoXNU: peakpowermanagerd restore %s error=%d\n", backup, restored);
+    return 1;
+}
+
+/* A temporary LS diagnostic replaced this daemon with a shell script. Restore
+ * the original binary retained as .orig or .keep before launchd starts. */
+static void restore_peakpowermanagerd(void)
+{
+    static const char path[] = "/usr/libexec/peakpowermanagerd";
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    int error = vnode_lookup(path, 0, &vp, ctx);
+    if (error) return;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    error = vnode_getattr(vp, &va, ctx);
+    int script = 0;
+    if (!error && vnode_vtype(vp) == VREG && va.va_data_size < 4096) {
+        unsigned char magic[2] = {0};
+        int resid = 0;
+        error = vn_rdwr(UIO_READ, vp, (caddr_t)magic, sizeof(magic), 0,
+            UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, current_proc());
+        script = !error && !resid && magic[0] == '#' && magic[1] == '!';
+    }
+    vnode_put(vp);
+    if (!script) return;
+    if (restore_peakpowermanagerd_from(path, "/usr/libexec/peakpowermanagerd.orig"))
+        return;
+    (void)restore_peakpowermanagerd_from(path, "/usr/libexec/peakpowermanagerd.keep");
+}
+
+/* WallpaperKit falls back to Collections.plist when its idiom-specific lookup
+ * misses; the stock root only ships Collections~iphone.plist. Supply the
+ * missing fallback as an exact copy, never replacing an existing file. */
+static void install_wallpaper_collections(void)
+{
+    static const char source[] = "/Library/Wallpaper/Collections/Collections~iphone.plist";
+    static const char target[] = "/Library/Wallpaper/Collections/Collections.plist";
+    vfs_context_t ctx = vfs_context_current();
+    vnode_t vp = NULL;
+    if (!vnode_lookup(target, 0, &vp, ctx)) {
+        vnode_put(vp);
+        return;
+    }
+    if (vnode_lookup(source, 0, &vp, ctx))
+        return;
+    struct vnode_attr va;
+    VATTR_INIT(&va);
+    VATTR_WANTED(&va, va_data_size);
+    int error = vnode_getattr(vp, &va, ctx);
+    if (error || vnode_vtype(vp) != VREG || va.va_data_size <= 0 ||
+        va.va_data_size > (off_t)(64 * 1024)) {
+        vnode_put(vp);
+        return;
+    }
+    unsigned bytes = (unsigned)va.va_data_size;
+    unsigned char *data = kalloc_data(bytes, Z_WAITOK);
+    int resid = 0;
+    error = data ? 0 : ENOMEM;
+    if (!error) error = vn_rdwr(UIO_READ, vp, (caddr_t)data, bytes, 0,
+        UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid, current_proc());
+    vnode_put(vp);
+    if (!error && resid) error = EIO;
+    if (!error) {
+        struct pearl_gpu_asset asset = {target, NULL, 0, bytes, 0644};
+        error = install_file(&asset, data);
+        if (error == EEXIST) error = 0;
+    }
+    if (data) kfree_data(data, bytes);
+    printf("YukinoXNU: wallpaper Collections.plist error=%d bytes=%u\n", error, bytes);
+}
+
 /* This HFS root has no /System/Library/xpc/launchd.plist, so launchd exits
- * before starting userland. Install the known-good original cache only when
- * the path is absent; install_file() leaves any existing file alone. */
+ * before starting userland. Install the known-good original cache when the
+ * path is absent and restore it when an interrupted write left bad bytes. */
 static void install_launchd_cache(void)
 {
     static const char path[] = "/System/Library/xpc/launchd.plist";
@@ -1365,13 +1578,13 @@ static void install_launchd_cache(void)
     }
     unsigned char *raw = kalloc_data(a->raw_bytes, Z_WAITOK);
     int error = raw ? decode_asset(a, raw) : ENOMEM;
-    if (!error) error = install_file(a, raw);
+    if (!error) error = restore_launchd_cache(a, raw);
     if (raw) kfree_data(raw, a->raw_bytes);
     printf("YukinoXNU: launchd cache install %s bytes=%u error=%d\n",
         a->path, a->raw_bytes, error);
 }
 
-/* The fresh 264G HFSX root has no NativeMaliMetal.bundle directory. Create
+/* The fresh 264G HFSX root has no PearlMetal.bundle directory. Create
  * the fixed directory (and its parent) before the plugin files are staged. */
 static int ensure_directory_path(const char *path)
 {
@@ -1521,11 +1734,11 @@ out:
 static void install_metal_bundle(void)
 {
     static const char *const paths[2] = {
-        "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal",
-        "/System/Library/Extensions/NativeMaliMetal.bundle/Info.plist"
+        "/System/Library/Extensions/PearlMetal.bundle/PearlMetal",
+        "/System/Library/Extensions/PearlMetal.bundle/Info.plist"
     };
     int directory_error = ensure_directory_path("/System/Library/Extensions");
-    if (!directory_error) directory_error = ensure_directory_path("/System/Library/Extensions/NativeMaliMetal.bundle");
+    if (!directory_error) directory_error = ensure_directory_path("/System/Library/Extensions/PearlMetal.bundle");
     printf("YukinoXNU: Metal bundle directory error=%d\n", directory_error);
     if (directory_error) return;
     const struct pearl_gpu_asset *assets = NULL;
@@ -1549,8 +1762,8 @@ static void install_metal_bundle(void)
         int error;
         if (i == 0) {
             error = replace_fresh_executable(a,
-                "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-kernel-stage",
-                "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal.pearl-kernel-backup");
+                "/System/Library/Extensions/PearlMetal.bundle/PearlMetal.pearl-kernel-stage",
+                "/System/Library/Extensions/PearlMetal.bundle/PearlMetal.pearl-kernel-backup");
         } else {
             unsigned char *raw = kalloc_data(a->raw_bytes, Z_WAITOK);
             error = raw ? decode_asset(a, raw) : ENOMEM;
@@ -1566,6 +1779,30 @@ static void install_metal_bundle(void)
 
 void pearl_gpu_install(void)
 {
+    int prebuilt = 0;
+    PE_parse_boot_argn("yukino-hfsx-gpu", &prebuilt, sizeof(prebuilt));
+    if (prebuilt == 1) {
+        vnode_t marker = NULL;
+        vfs_context_t ctx = vfs_context_current();
+        int error = vnode_lookup("/private/etc/pearl-hfsx-gpu-v1", VNODE_LOOKUP_NOFOLLOW,
+            &marker, ctx);
+        if (!error) {
+            struct vnode_attr attrs;
+            VATTR_INIT(&attrs);
+            VATTR_WANTED(&attrs, va_uid);
+            VATTR_WANTED(&attrs, va_mode);
+            error = vnode_getattr(marker, &attrs, ctx);
+            prebuilt = !error && vnode_vtype(marker) == VREG &&
+                VATTR_IS_SUPPORTED(&attrs, va_uid) && VATTR_IS_SUPPORTED(&attrs, va_mode) &&
+                attrs.va_uid == 0 && (attrs.va_mode & 07777) == 0644;
+            vnode_put(marker);
+            if (prebuilt) {
+                printf("YukinoXNU: using image-built HFSX Metal/PanVK runtime\n");
+                return;
+            }
+        }
+        printf("YukinoXNU: HFSX GPU marker missing or invalid; using legacy installer\n");
+    }
     int enabled = 0, writable = 0, probe = 0, replace = 0, portrait_off = 0, libs_only = 0;
     PE_parse_boot_argn("mali-test", &enabled, sizeof(enabled));
     PE_parse_boot_argn("mali-libs", &libs_only, sizeof(libs_only));
@@ -1574,7 +1811,14 @@ void pearl_gpu_install(void)
     PE_parse_boot_argn("yukino-metal-replace", &replace, sizeof(replace));
     PE_parse_boot_argn("ymr", &replace, sizeof(replace));
     PE_parse_boot_argn("portrait-off", &portrait_off, sizeof(portrait_off));
-    if (writable == 1) install_launchd_cache();
+    if (writable == 1) {
+        restore_peakpowermanagerd();
+        install_wallpaper_collections();
+        install_launchd_cache();
+#if __has_include("pearl_lsdb_restore.inc")
+        restore_lsdb_asset();
+#endif
+    }
     if (writable == 1 && probe == 9) install_metal_bundle();
     if (writable == 1 && portrait_off == 1) disable_portrait_filters();
 #if __has_include("pearl_statusbar_update.inc")
@@ -1597,6 +1841,9 @@ void pearl_gpu_install(void)
         repair_wallpaper_executable_modes();
         install_wallpaper_media();
     }
+#endif
+#if __has_include("pearl_wallpaper_diag.inc")
+    if (writable == 1) install_wallpaper_diag();
 #endif
 #if __has_include("pearl_wallpaper_collection.inc")
     if (writable == 1) install_wallpaper_collection();

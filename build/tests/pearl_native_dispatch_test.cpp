@@ -31,7 +31,7 @@ static Control control;
 static Group *live_group;
 static bool slotView(unsigned,SlotView &){return true;}
 static bool csView(SlotView &,unsigned,CsView &c){c.ctl=&control;return !no_cs;}
-static void PE_parse_boot_argn(const char *,void *out,size_t){*static_cast<unsigned *>(out)=1;}
+static bool PE_parse_boot_argn(const char *,void *out,size_t){*static_cast<unsigned *>(out)=1;return true;}
 static void gpuWrite(unsigned address,unsigned value){assert(address==kDoorbell0+0x10000&&value==1);++doorbells;}
 static unsigned gpu(unsigned){return 0;}
 static uint64_t gpu64(unsigned){return 0;}
@@ -62,6 +62,7 @@ static void IOSleep(unsigned n){
 }
 static void gpuFaultScan(const char *){assert(locked);if(scenario==4)gPoisoned=true;}
 static void gpuStallScan(){assert(locked);}
+static void armTilerPoll(){assert(locked);}
 static void callStatRecord(uint32_t,uint64_t,uint64_t,uint64_t){assert(!locked);}
 ACTUAL_MACROS
 ACTUAL_ERROR

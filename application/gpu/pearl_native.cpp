@@ -454,7 +454,10 @@ struct CsOutput {
   uint64_t statusWaitSyncPtr;
   uint32_t statusWaitSyncValue, statusScoreboards, statusBlockedReason, statusWaitSyncValueHi, reserved2[6], fault, fatal;
   uint64_t faultInfo, fatalInfo;
+  uint32_t reserved3[10], heapVtStart, heapVtEnd, reserved4, heapFragEnd;
+  uint64_t heapAddress;
 };
+static_assert(__builtin_offsetof(CsOutput, heapAddress) == 0xd0, "CSF heap address offset");
 struct CsgInput {
   uint32_t req, ackIrqMask, doorbellReq, csIrqAck, reserved1[4];
   uint64_t allowCompute, allowFragment;
@@ -468,6 +471,7 @@ struct RingOutput { uint64_t extract; uint32_t active; };  // page 1
 
 enum : uint32_t {
   kCsStateMask = 7, kCsStateStart = 1, kCsExtractEvent = 1u << 4, kCsIdleSyncWait = 1u << 8, kCsIdleEmpty = 1u << 10,
+  kCsTilerOom = 1u << 26,
   kCsgStateMask = 7, kCsgStateStart = 1, kCsgStateSuspend = 2, kCsgStateResume = 3, kCsgEndpointConfig = 1u << 4,
 };
 
@@ -572,7 +576,7 @@ struct Bo {
   unsigned *poolIdx;     // the granules it holds (any of the pool's, not necessarily next to each other)
   unsigned poolCount;
   bool readOnly;         // BO_CREATE_HOST over pages the task maps read-only (a mapped file, a constant segment): the GPU maps them read-only too
-  bool hostCopy;         // BO_CREATE_HOST over a file's pages: a copy in pages of its own (md, kva), not a pin of the caller's (see boCreateHost)
+  bool hostCopy;         // BO_CREATE_HOST over a file's pages: a copy in pages of its own (see boCreateHost)
 };
 unsigned gBoLive;
 uint64_t gBoContig[2];    // buffer objects of 2 MiB or more: [0] made of one 2 MiB aligned run of physical memory, [1] of whatever pages the allocator had
@@ -722,6 +726,24 @@ Bo *boCreate(size_t size, void *owner) {
   return bo;
 }
 
+static IOByteCount copyFileBackedBo(IOMemoryDescriptor &source, const Bo &copy) {
+  if (!copy.pooled)
+    return copy.kva ? source.readBytes(0, copy.kva, copy.size) : 0;
+
+  // The pool has one kernel mapping per granule, with no single BO-wide kva.
+  IOByteCount copied = 0;
+  for (unsigned i = 0; i < copy.poolCount && copied < copy.size; ++i) {
+    uint8_t *destination = gBoPool.g[copy.poolIdx[i]].kva;
+    if (!destination) break;
+    IOByteCount remaining = copy.size - copied;
+    IOByteCount length = remaining < kGranule ? remaining : kGranule;
+    IOByteCount received = source.readBytes(copied, destination, length);
+    copied += received;
+    if (received != length) break;
+  }
+  return copied;
+}
+
 // A buffer object over pages of a user task (VK_EXT_external_memory_host): wired for as long as the BO lives, bound by physical address like
 // the others. The pages keep whatever cache attributes the task's mapping gave them; nothing is zeroed or remapped.
 Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
@@ -741,7 +763,10 @@ Bo *boCreateHost(task_t task, uint64_t ptr, uint64_t size, void *owner) {
     if (!copy) return refuse("no memory for the copy of a file's pages");
     IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(ptr, size, static_cast<IOOptionBits>(kIODirectionOut), task);
     IOByteCount got = 0;
-    if (source && source->prepare() == kIOReturnSuccess) { got = source->readBytes(0, copy->kva, static_cast<IOByteCount>(size)); (void)source->complete(); }
+    if (source && source->prepare() == kIOReturnSuccess) {
+      got = copyFileBackedBo(*source, *copy);
+      (void)source->complete();
+    }
     if (source) source->release();
     if (got != size) { boFree(copy); return refuse("a file's pages not read", got, size); }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -893,6 +918,7 @@ void ctxDestroy(Ctx *c) {
   if (gPoisoned) return;
   if (!c || !c->used) return;
   heapsFree(c);
+  if (gPoisoned) return;
   if (c->as) { asDisable(c->as); gAsCtx[c->as] = nullptr; }
   for (unsigned i = 0; i < c->mapCount; ++i) boRelease(c->maps[i].bo);
   if (c->maps) IODelete(c->maps, MapRec, c->mapCap);
@@ -1001,20 +1027,23 @@ IOReturn ctxUnmap(Ctx &c, uint64_t va, uint64_t size) {
   return kIOReturnSuccess;
 }
 
-// ---- tiler heaps (Panthor's panthor_heap.c): the firmware's tiler takes chunks from a chain whose head the heap context names, and each chunk
-// starts with a 64 byte header whose first word is the next chunk's address (page aligned) ORed with its size in 4 KiB pages. Only the chunks
-// made at creation exist: when they run out the firmware reports an out-of-memory exception that nobody handles yet (needs interrupts).
-// The context pool and the chunks live in the address space's kernel region, mapped write-back like Panthor's kernel buffer objects.
+// Tiler heap chunks start with a 64-byte header. Firmware takes the initial
+// chain from its head and links any later chunks supplied in an OOM reply.
+struct HeapChunk {
+  Bo *bo;
+  uint64_t va;
+};
 struct Heap {
   bool used;
   Ctx *ctx;
   void *owner;
   uint32_t chunkSize, chunkCount, maxChunks;
-  Bo **chunks;
-  uint64_t *chunkVa;
+  HeapChunk *chunks;
   uint64_t ctxVa;
 };
 constexpr unsigned kMaxHeaps = 64;
+constexpr uint32_t kMaxHeapChunks = 128;
+constexpr uint32_t kMaxHeapBytes = 256u << 20;
 Heap gHeap[kMaxHeaps];
 
 uint64_t ctxKernelVaAligned(Ctx &c, size_t size, uint64_t align) {
@@ -1031,19 +1060,20 @@ bool ctxMapKernelBo(Ctx &c, Bo *bo, uint64_t va, uint64_t leaf) {
 
 void heapFree(Heap &h) {
   if (!h.used) return;
-  for (uint32_t i = 0; i < h.chunkCount; ++i) {
-    if (!h.chunks[i]) continue;
-    vmUnmap(h.ctx->pt, h.chunkVa[i], h.chunks[i]->size);
-    boRelease(h.chunks[i]);
-  }
-  if (h.chunks) IODelete(h.chunks, Bo *, h.chunkCount);
-  if (h.chunkVa) IODeleteData(h.chunkVa, uint64_t, h.chunkCount);
+  for (uint32_t i = 0; i < h.chunkCount; ++i)
+    vmUnmap(h.ctx->pt, h.chunks[i].va, h.chunks[i].bo->size);
+  if (h.chunkCount && !ctxFlush(*h.ctx)) return;
+  for (uint32_t i = 0; i < h.chunkCount; ++i) boRelease(h.chunks[i].bo);
+  if (h.chunks) IODelete(h.chunks, HeapChunk, h.maxChunks);
   memset(&h, 0, sizeof h);
 }
 
 void heapsFree(Ctx *c) {
   for (unsigned i = 0; i < kMaxHeaps; ++i)
-    if (gHeap[i].used && gHeap[i].ctx == c) heapFree(gHeap[i]);
+    if (gHeap[i].used && gHeap[i].ctx == c) {
+      heapFree(gHeap[i]);
+      if (gPoisoned) return;
+    }
   if (c->heapPool) {
     vmUnmap(c->pt, c->heapPoolVa, c->heapPool->size);
     boRelease(c->heapPool);
@@ -1051,9 +1081,29 @@ void heapsFree(Ctx *c) {
   }
 }
 
+uint64_t heapAddChunk(Heap &h, uint64_t next) {
+  if (h.chunkCount == h.maxChunks) return 0;
+  Bo *bo = boCreate(h.chunkSize, nullptr);
+  if (!bo) return 0;
+  Ctx &ctx = *h.ctx;
+  const uint64_t oldNext = ctx.kernelNext;
+  const uint64_t va = ctxKernelVaAligned(ctx, h.chunkSize, h.chunkSize >= kGranule ? kGranule : 0x1000);
+  if (!ctxMapKernelBo(ctx, bo, va, kLeafCached)) {
+    if (!gPoisoned) ctx.kernelNext = oldNext;
+    boRelease(bo);
+    return 0;
+  }
+  *reinterpret_cast<uint64_t *>(bo->kva) = next;
+  h.chunks[h.chunkCount++] = HeapChunk{bo, va};
+  return va | (h.chunkSize >> 12);
+}
+
 // initialChunks chunks of chunkSize (a multiple of 4 KiB, 128 KiB .. 8 MiB), chained newest first. Returns the heap's index or -1.
 int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxChunks, void *owner, uint64_t *ctxVa, uint64_t *firstChunkVa) {
   if (!initialChunks || initialChunks > maxChunks || (chunkSize & 0xfff) || chunkSize < 0x20000 || chunkSize > 0x800000) return -1;
+  if (maxChunks > kMaxHeapChunks) maxChunks = kMaxHeapChunks;
+  if (maxChunks > kMaxHeapBytes / chunkSize) maxChunks = kMaxHeapBytes / chunkSize;
+  if (initialChunks > maxChunks) return -1;
   if (!c.heapPool) {
     Bo *pool = boCreate(kMaxHeapsPerCtx * kHeapCtxStride, nullptr);
     if (!pool) return -1;
@@ -1077,32 +1127,21 @@ int heapCreate(Ctx &c, uint32_t initialChunks, uint32_t chunkSize, uint32_t maxC
   Heap &h = gHeap[slot];
   memset(&h, 0, sizeof h);
   h.ctx = &c; h.owner = owner; h.chunkSize = chunkSize; h.maxChunks = maxChunks;
-  h.chunks = IONewZero(Bo *, initialChunks);
-  h.chunkVa = IONewZeroData(uint64_t, initialChunks);
+  h.chunks = IONew(HeapChunk, maxChunks);
+  if (!h.chunks) return -1;
   h.used = true;
-  if (!h.chunks || !h.chunkVa) { h.chunkCount = initialChunks; heapFree(h); return -1; }
-  h.chunkCount = initialChunks;
   uint64_t previous = 0;
   for (uint32_t i = 0; i < initialChunks; ++i) {
-    Bo *bo = boCreate(chunkSize, nullptr);
-    uint64_t va = 0;
-    if (bo) {
-      va = ctxKernelVaAligned(c, chunkSize, chunkSize >= 0x200000 ? 0x200000 : 0x1000);
-      if (!ctxMapKernelBo(c, bo, va, kLeafCached)) { boRelease(bo); bo = nullptr; }
-    }
-    if (!bo) { heapFree(h); return -1; }
-    h.chunks[i] = bo; h.chunkVa[i] = va;
-    uint64_t *header = reinterpret_cast<uint64_t *>(bo->kva);   // memory comes back zeroed: only the link
-    if (previous) header[0] = (previous & ~0xfffull) | (chunkSize >> 12);
-    previous = va;
+    previous = heapAddChunk(h, previous);
+    if (!previous) { if (!gPoisoned) heapFree(h); return -1; }
   }
   __asm__ volatile("dsb sy" ::: "memory");
   memset(c.heapPool->kva + id * kHeapCtxStride, 0, kHeapCtxStride);
   h.ctxVa = c.heapPoolVa + id * kHeapCtxStride;
   *ctxVa = h.ctxVa;
-  *firstChunkVa = previous;
+  *firstChunkVa = previous & ~0xfffull;
   printf("mali: tiler heap %u in address space %u: %u chunks of %#x at %#llx.. (head %#llx), context at %#llx\n", slot, c.as, initialChunks, chunkSize,
-         static_cast<unsigned long long>(h.chunkVa[0]), static_cast<unsigned long long>(previous), static_cast<unsigned long long>(h.ctxVa));
+          static_cast<unsigned long long>(h.chunks[0].va), static_cast<unsigned long long>(*firstChunkVa), static_cast<unsigned long long>(h.ctxVa));
   return static_cast<int>(slot);
 }
 
@@ -1324,7 +1363,11 @@ bool groupStart(Group &g, unsigned csg) {
     c.in->ringbufOutput = sr.ifaceVa[q] + 0x1000;
     c.in->config = (gp.queuePriority[q] & 0xfu) | ((csg + 1) << 8);
     c.in->ackIrqMask = ~0u;
-    c.in->req = (c.in->req & ~csMask) | ((kCsIdleSyncWait | kCsIdleEmpty | kCsStateStart | kCsExtractEvent) & csMask);
+    // Slots are reused only after an idle suspend or a terminate. Discard
+    // the previous occupant's heap reply before handing the slot over.
+    c.in->heapStart = c.in->heapEnd = 0;
+    c.in->req = (c.in->req & ~(csMask | kCsTilerOom)) | (c.out->ack & kCsTilerOom) |
+        kCsIdleSyncWait | kCsIdleEmpty | kCsStateStart | kCsExtractEvent;
     mask |= 1u << q;
   }
   s.in->allowCompute = gp.computeMask;
@@ -1335,6 +1378,7 @@ bool groupStart(Group &g, unsigned csg) {
   s.in->suspendBuf = sr.suspendVa;
   s.in->protmSuspendBuf = sr.protm.md ? sr.protmVa : 0;
   s.in->ackIrqMask = ~0u;
+  s.in->csIrqAck = s.out->csIrqReq;
   s.in->doorbellReq = (s.in->doorbellReq & ~mask) | ((~s.out->doorbellAck) & mask);
   __asm__ volatile("dsb sy" ::: "memory");
   const uint32_t want = resume ? kCsgStateResume : kCsgStateStart;
@@ -1462,13 +1506,14 @@ bool groupSubmit(Group &g, unsigned q, uint64_t csVa, uint32_t csSize, uint32_t 
   const uint64_t addrReg = regs - 4, valReg = addrReg + 2;
   const unsigned waitAll = (1u << ((c.ctl->features >> 8) & 0xff)) - 1;
   const uint64_t syncVa = g.syncVa + q * 16;
-  // mali-postflush=1: after the user's stream has finished (WAIT all), clean the GPU's L2 and load/store caches into memory before the
+  // mali-postflush=1 (short form mpf=1): after WAIT(all), clean the GPU's L2 and load/store caches into memory before the
   // syncobj says the job is done. The panel's scanout (the VOP) and the CPU read memory, not the GPU's caches, and Panthor's own job end has no
   // flush of its own: the last megabyte or two of a render target can still sit in the L2 when the job "completes".
   static unsigned postFlush = 99;
   if (postFlush == 99) {
     postFlush = 0;
-    PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush);
+    if (!PE_parse_boot_argn("mali-postflush", &postFlush, sizeof postFlush))
+      PE_parse_boot_argn("mpf", &postFlush, sizeof postFlush);
     printf("mali: post-job GPU cache clean before fence=%u\n", postFlush ? 1U : 0U);
   }
   // mali-pre=1: Panthor's pre-job FLUSH_CACHE2 takes the latest flush ID and
@@ -1744,6 +1789,77 @@ out:
 
 IOLock *gLock;   // the driver's state is global and single threaded: every user client call takes it (waiting for a fence does not)
 
+void serviceTilerOom(Group &g) {
+  SlotView s;
+  if (!slotView(g.csg, s)) return;
+  const uint32_t irq = s.out->csIrqReq;
+  const uint32_t pending = irq ^ s.in->csIrqAck;
+  uint32_t handled = 0;
+  for (unsigned q = 0; q < g.queues; ++q) {
+    const uint32_t bit = 1u << q;
+    CsView c;
+    if (!(pending & bit) || !csView(s, q, c)) continue;
+    const uint32_t ack = c.out->ack;
+    const uint32_t req = c.in->req;
+    if (!((req ^ ack) & kCsTilerOom)) continue;
+
+    const uint64_t address = c.out->heapAddress;
+    uint64_t chunk = 0;
+    uint32_t count = 0;
+    for (Heap &heap : gHeap) {
+      if (!heap.used || heap.ctx != g.ctx || heap.ctxVa != address) continue;
+      chunk = heapAddChunk(heap, 0);
+      count = heap.chunkCount;
+      break;
+    }
+    if (gPoisoned) return;
+
+    // A zero reply lets firmware try to reclaim space when growth is capped
+    // or allocation fails. The response and chunk header precede the ack.
+    c.in->heapStart = c.in->heapEnd = chunk;
+    __asm__ volatile("dsb sy" ::: "memory");
+    c.in->req = (req & ~kCsTilerOom) | (ack & kCsTilerOom);
+    handled |= bit;
+    static unsigned reports;
+    if (reports < 24) {
+      ++reports;
+      printf("mali: CS_TILER_OOM group=%u queue=%u heap=%#llx chunk=%#llx count=%u\n",
+             g.id, q, static_cast<unsigned long long>(address), static_cast<unsigned long long>(chunk), count);
+    }
+  }
+  if (!handled) return;
+  s.in->csIrqAck = (s.in->csIrqAck & ~handled) | (irq & handled);
+  s.in->doorbellReq = (s.in->doorbellReq & ~handled) | (~s.out->doorbellAck & handled);
+  ringGlobalDoorbell(g.csg);
+}
+
+thread_call_t gTilerPoll;
+bool gTilerPollPending;
+
+// Mesa can wait on shared fences without a driver call. Start a worker on
+// submit and keep polling only while a resident tiler group has work.
+void armTilerPoll() {
+  if (!gTilerPoll || gTilerPollPending || gPoisoned) return;
+  gTilerPollPending = true;
+  uint64_t deadline;
+  clock_interval_to_deadline(1, NSEC_PER_MSEC, &deadline);
+  thread_call_enter_delayed(gTilerPoll, deadline);
+}
+
+void pollTilerOom(thread_call_param_t, thread_call_param_t) {
+  IOLockLock(gLock);
+  gTilerPollPending = false;
+  bool busy = false;
+  for (unsigned slot = 0; !gPoisoned && slot < kMaxGroups; ++slot) {
+    Group *g = gSlotGroup[slot];
+    if (!g || !g->gp.maxTiler || groupIdle(*g)) continue;
+    serviceTilerOom(*g);
+    busy = true;
+  }
+  if (busy) armTilerPoll();
+  IOLockUnlock(gLock);
+}
+
 bool m3b();               // the self-test through the user client's own entry point
 bool serviceCreate();
 void serviceRegister();
@@ -1815,18 +1931,18 @@ OSDefineMetaClassAndStructors(MaliClient, IOUserClient)
 
 extern "C" kmod_info_t g_kernel_kmod_info;
 
-class MaliService : public IOService {
-  OSDeclareDefaultStructors(MaliService)
+class LegacyMaliService : public IOService {
+  OSDeclareDefaultStructors(LegacyMaliService)
  public:
   using IOService::newUserClient;
   IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
 };
 
-OSDefineMetaClassAndStructors(MaliService, IOService)
+OSDefineMetaClassAndStructors(LegacyMaliService, IOService)
 
 namespace {
 
-MaliService *gService;
+LegacyMaliService *gService;
 
 uint64_t gpu64(uint32_t lo) { return static_cast<uint64_t>(gpu(lo)) | (static_cast<uint64_t>(gpu(lo + 4)) << 32); }
 
@@ -1860,7 +1976,7 @@ void fillInfo(mali_dev_info &i) {
 extern "C" void proc_selfname(char *buf, int size);
 extern "C" int proc_selfpid(void);
 
-IOReturn MaliService::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+IOReturn LegacyMaliService::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
   if (!handler) return kIOReturnBadArgument;
   {
     static unsigned seen;   // who opens a connection (the first few dozen): which processes got past the sandbox
@@ -2288,6 +2404,7 @@ IOReturn MaliClient::externalMethod(uint32_t selector, IOExternalMethodArguments
     for (unsigned tries = 0;; ++tries) {
       r = closed ? static_cast<IOReturn>(kIOReturnNotAttached)
                  : dispatch(selector, static_cast<const uint8_t *>(a->structureInput), a->structureInputSize, static_cast<uint8_t *>(a->structureOutput), a->structureOutputSize, &outSize);
+      if (selector == MALI_GROUP_SUBMIT && r == kIOReturnSuccess) armTilerPoll();
       if (selector == MALI_GROUP_SUBMIT || selector == MALI_GROUP_DESTROY) gpuFaultScan(selector == MALI_GROUP_SUBMIT ? "after a submit" : "after a group destroy");
       gpuStallScan();
       // Only a live submit with temporarily busy slots can make progress by
@@ -2487,8 +2604,11 @@ IOReturn MaliClient::dispatch(uint32_t selector, const uint8_t *in, uint32_t inS
     case MALI_HEAP_DESTROY: {
       NEED_IN(mali_heap_destroy_in, i);
       if (!i.handle || i.handle > kMaxHeaps || !gHeap[i.handle - 1].used || gHeap[i.handle - 1].owner != this) return kIOReturnBadArgument;
-      heapFree(gHeap[i.handle - 1]);
-      return kIOReturnSuccess;
+      Heap &heap = gHeap[i.handle - 1];
+      for (Group *g : gSlotGroup)
+        if (g && g->ctx == heap.ctx && !groupIdle(*g)) return kIOReturnBusy;
+      heapFree(heap);
+      return gPoisoned ? kIOReturnTimeout : kIOReturnSuccess;
     }
     case MALI_GROUP_DESTROY: {
       NEED_IN(mali_group_destroy_in, i);
@@ -2773,7 +2893,7 @@ bool m3c() {
 }
 
 bool serviceCreate() {
-  gService = OSTypeAlloc(MaliService);
+  gService = OSTypeAlloc(LegacyMaliService);
   if (!gService || !gService->init() || !gService->attach(IOService::getResourceService()) || !gService->start(IOService::getResourceService())) {
     printf("mali: could not make the service\n");
     return false;
@@ -2795,10 +2915,45 @@ bool serviceCreate() {
 class AccelMeta;
 const OSMetaClass *gAccelMeta;
 
+/* Minimal accelerator-port user client.  The Metal plugin does the real GPU
+ * work through MaliService; the IOAcceleratorES port only has to open. */
+class MaliAccelClient : public IOUserClient {
+  OSDeclareDefaultStructors(MaliAccelClient)
+ public:
+  bool initWithTask(task_t owningTask, void *securityToken, UInt32 type) override;
+  bool start(IOService *provider) override;
+  IOReturn clientClose() override;
+  IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+      IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-variable"
+OSDefineMetaClassAndStructors(MaliAccelClient, IOUserClient)
+#pragma clang diagnostic pop
+
+bool MaliAccelClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type) {
+  printf("mali: metal: accel client init type=%u\n", type);
+  return IOUserClient::initWithTask(owningTask, securityToken, type);
+}
+bool MaliAccelClient::start(IOService *provider) {
+  printf("mali: metal: accel client start provider=%p\n", provider);
+  return IOUserClient::start(provider);
+}
+IOReturn MaliAccelClient::clientClose() {
+  terminate();
+  return kIOReturnSuccess;
+}
+IOReturn MaliAccelClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
+    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) {
+  printf("mali: metal: accel client externalMethod sel=%u\n", selector);
+  return IOUserClient::externalMethod(selector, arguments, dispatch, target, reference);
+}
+
 class MaliAccelerator : public IOService {
  public:
   MaliAccelerator();
   virtual const OSMetaClass *getMetaClass() const override { return gAccelMeta; }
+  IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
  protected:
   virtual ~MaliAccelerator() override;
 };
@@ -2816,10 +2971,23 @@ class AccelMeta : public OSMetaClass {
 MaliAccelerator::MaliAccelerator() : IOService(gAccelMeta) { static_cast<const AccelMeta *>(gAccelMeta)->constructed(); }
 MaliAccelerator::~MaliAccelerator() { static_cast<const AccelMeta *>(gAccelMeta)->destructed(); }
 
+IOReturn MaliAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+  printf("mali: metal: newUserClient type=%u\n", type);
+  if (!handler) return kIOReturnBadArgument;
+  MaliAccelClient *client = OSTypeAlloc(MaliAccelClient);
+  if (!client) return kIOReturnNoMemory;
+  if (!client->initWithTask(owningTask, securityID, type) || !client->start(this)) {
+    client->release();
+    return kIOReturnError;
+  }
+  *handler = client;
+  return kIOReturnSuccess;
+}
+
 IOService *gAccelerator;
 
 void publishAccelerator() {
-  char plugin[32] = "NativeMaliMetal", klass[32] = "NativeMaliMetalDevice", grant[512] = "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,PaperBoard,LegacyPoster,mediaserverd,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
+  char plugin[32] = "PearlMetal", klass[32] = "PearlMetalDevice", grant[512] = "backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,PaperBoard,LegacyPoster,mediaserverd,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten,com.apple.WebKit,WebSheet,MobileSafari,SafariViewServic,MobileSlideShow";   // names are compared up to 16 characters: the wallpaper extensions render too (which of them is on the lock screen depends on the Data volume, so all of them are named)
   PE_parse_boot_argn("mali-plugin", plugin, sizeof plugin);
   PE_parse_boot_argn("mali-plugin-grant", grant, sizeof grant);
   // The original parent comes from IOGPUFamily. It is a kext in Apple's kernel, not in this kernel and not on this root; a missing or
@@ -2854,7 +3022,7 @@ void publishAccelerator() {
 }
 
 void serviceRegister() {
-  char grant[512] = "gpu-test,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,PaperBoard,LegacyPoster,mediaserverd,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten";
+  char grant[512] = "gpu-test,backboardd,iconservicesagen,Preferences,SpringBoard,PosterBoard,PaperBoard,LegacyPoster,mediaserverd,WidgetRenderer_D,AegirPoster,KaleidoscopePost,CollectionsPoste,PhotosPosterProv,MercuryPosterExt,GradientPosterEx,EmojiPosterExten,ExtragalacticPos,HelloPosterExten,PridePosterExten,UnityPosterExten,com.apple.WebKit,WebSheet,MobileSafari,SafariViewServic,MobileSlideShow";
   PE_parse_boot_argn("mali-grant", grant, sizeof grant);
   gService->setProperty("NativeSandboxGrantProcess", grant);
   gService->registerService();
@@ -2865,6 +3033,14 @@ void serviceRegister() {
 }
 
 }  // namespace
+
+/* The xaga GPU driver registers MaliService itself; this publishes only the
+ * IOAcceleratorES node that tells Metal which plug-in provides the device. */
+extern "C" void
+pearl_publish_metal_accelerator(void)
+{
+  publishAccelerator();
+}
 
 // The owner's test program and what it loads (MaliMetal's usertest/build.sh makes gpu_files.inc: signed Mach-Os, the big ones as zlib streams) for
 // boot-arg evb10-exec=1 of the userland hook (UniXNU-evb10 patches/xnu/evb10-userland-mounts.patch), which writes them to the Data volume and starts the first one as
@@ -3077,6 +3253,9 @@ extern "C" int pearl_native_start(int (*powered)(void *), void *cookie) {
   }
   gLock = IOLockAlloc();
   if (!gLock || !serviceCreate() || !m3b() || !m3c()) return -1;
+  gTilerPoll = thread_call_allocate_with_options(pollTilerOom, nullptr,
+      THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+  if (!gTilerPoll) printf("mali: CS_TILER_OOM worker unavailable\n");
   serviceRegister();
   int sample = 0;
   PE_parse_boot_argn("mali-sample", &sample, sizeof(sample));

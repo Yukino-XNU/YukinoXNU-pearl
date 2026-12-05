@@ -114,10 +114,10 @@ done:
 #endif
 int pearl_install_metal(void){
 #if PEARL_METAL_HAS_BUNDLE
- const char *directory="/System/Library/Extensions/NativeMaliMetal.bundle";
- const char *executable="/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal";
+ const char *directory="/System/Library/Extensions/PearlMetal.bundle";
+ const char *executable="/System/Library/Extensions/PearlMetal.bundle/PearlMetal";
  if(metal_directory(directory)||
-    app_file("/System/Library/Extensions/NativeMaliMetal.bundle/Info.plist",pearl_metal_info,sizeof(pearl_metal_info),0644)||
+    app_file("/System/Library/Extensions/PearlMetal.bundle/Info.plist",pearl_metal_info,sizeof(pearl_metal_info),0644)||
     metal_upgrade(executable,pearl_metal_executable,sizeof(pearl_metal_executable))){
   say("Pearl Metal bundle installation failed;accelerator remains disabled");return -1;
  }

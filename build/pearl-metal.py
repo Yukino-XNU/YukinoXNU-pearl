@@ -3,11 +3,27 @@
 import argparse,hashlib,io,json,os,shutil,subprocess,tarfile,tempfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
-RUNTIME='720ef1ce9ae2a2068999a8675717418b9416283e'
+RUNTIME='ed4d549635fe993e3a24c85a63727399521c3ef6'
 PATCHES='d6ca6557039cf9e0c3a1d1a58c560f2e55e8e9bb'
 def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 def write_text_if_changed(p,text):
  if not p.exists() or p.read_text()!=text:p.write_text(text)
+def apply_runtime_patch(source,receipt,patch,relative):
+ state=json.loads(receipt.read_text());target=source/relative
+ before=digest(target);assert before==state['files'][relative],relative
+ applied=state.setdefault('pearl_local_patches',{})
+ if patch.name in applied:
+  item=applied[patch.name]
+  assert item['sha256']==digest(patch) and item['after_sha256']==before,'Local runtime patch changed; inspect generated sources'
+  return
+ with tempfile.TemporaryDirectory(dir=receipt.parent) as tmp:
+  staged=Path(tmp)/target.name
+  subprocess.run(['patch','--batch','--fuzz=0','-o',str(staged),str(target),str(patch)],check=True)
+  after=digest(staged);assert before!=after,'Runtime patch made no change'
+  staged.replace(target)
+ state['files'][relative]=after
+ applied[patch.name]={'sha256':digest(patch),'file':relative,'before_sha256':before,'after_sha256':after}
+ receipt.write_text(json.dumps(state,indent=2)+'\n')
 def main():
  ap=argparse.ArgumentParser(description=__doc__)
  ap.add_argument('--sdk',required=True,type=Path)
@@ -21,8 +37,10 @@ def main():
  def run(cmd,**kw):
   print('RUN',*map(str,cmd),flush=True);return subprocess.run(list(map(str,cmd)),check=True,**kw)
  def git(repo,*cmd):return subprocess.check_output(['git','-C',str(repo),*cmd])
- assert git(runtime,'rev-parse','HEAD').decode().strip()==RUNTIME
- assert git(upstream,'rev-parse',PATCHES+'^{commit}').decode().strip()==PATCHES
+ # A rebuilt runtime tree is reused as is, so the source repositories are only needed to extract the
+ # first time: a frontend-only iteration must not require them to be present.
+ assert (work/'source-manifest.json').exists() or git(runtime,'rev-parse','HEAD').decode().strip()==RUNTIME
+ assert (work/'source-manifest.json').exists() or git(upstream,'rev-parse',PATCHES+'^{commit}').decode().strip()==PATCHES
  assert (sdk/'SDKSettings.json').is_file() and args.jobs>0
  frozen=ROOT/'out/pearl/malimetal-source';pins=json.loads((frozen/'sources.json').read_text())
  for name,sha in pins['files'].items():
@@ -52,6 +70,8 @@ def main():
   receipt.write_text(json.dumps({'runtime_commit':RUNTIME,'upstream_patch_commit':PATCHES,'MaliMetal_commit':pins['commit'],'patches':applied,'pool_block_bytes':8<<20,'files':files},indent=2)+'\n')
  else:
   for name,sha in json.loads(receipt.read_text())['files'].items():assert digest(source/name)==sha,name
+ apply_runtime_patch(source,receipt,ROOT/'build/pearl-metal/0006-shadow-copy-no-fill.patch',
+                     'crates/metal2vulkan-runtime/src/shadow.rs')
  fixtures=source/'crates/metal2vulkan-validation/fixtures/public'
  for name,input_file in [('runtime_examples',fixtures/'examples/runtime_examples.ll'),('function_constant',fixtures/'kernel_function_constant_gate_fold.ll'),('scanout_convert',frozen/'metal-plugin/bridge/scanout_convert.ll')]:
   artifact=out/(name+'.air');staged=out/(name+'.air.next')
@@ -69,7 +89,7 @@ def main():
  record={'success':True,'runtime_source_manifest_sha256':digest(receipt),'bridge_source_sha256':digest(frozen/'metal-plugin/bridge/NativeMetalBridge.rs'),'objects_source_sha256':digest(frozen/'metal-plugin/bridge/NativeMetalObjects.rs'),'library_sha256':digest(library),'library_bytes':library.stat().st_size,'deployment_target':'16.0','hardware_verified':False,'deployed':False}
  (work/'build.json').write_text(json.dumps(record,indent=2)+'\n');print(json.dumps(record),flush=True)
  if args.bridge_only:return
- bundle=work/'NativeMaliMetal.bundle';bundle.mkdir(exist_ok=True)
+ bundle=work/'PearlMetal.bundle';bundle.mkdir(exist_ok=True)
  frontend=frozen/'metal-plugin/frontend'
  frontend_patch=ROOT/'build/pearl-metal/0001-sync-host-alpha-textures.patch'
  frontend_cache_patch=ROOT/'build/pearl-metal/0002-userspace-cache-line-size.patch'
@@ -82,12 +102,30 @@ def main():
   run(['patch','--batch','--fuzz=0','-o',cache_staged,frontend/frontend_source.name,frontend_cache_patch])
   staged=Path(tmp)/frontend_source.name
   run(['patch','--batch','--fuzz=0','-o',staged,cache_staged,frontend_patch])
+  # The IOSurface must be locked before its address is used: the lock trap is what maps it into this
+  # task on this kernel, and without it every surface import is refused (see 0003).
+  locked=Path(tmp)/('locked-'+frontend_source.name)
+  run(['patch','--batch','--fuzz=0','-o',locked,staged,ROOT/'build/pearl-metal/0003-iosurface-lock.patch'])
+  staged=locked
+  # The process's own footprint, in the telemetry table: a leak in the runtime or the driver
+  # shows as a footprint that only grows (see 0004).
+  memrep=Path(tmp)/('memrep-'+frontend_source.name)
+  run(['patch','--batch','--fuzz=0','-o',memrep,staged,ROOT/'build/pearl-metal/0004-memory-report.patch'])
+  staged=memrep
+  # The telemetry rows lost the end of a degradation's reason at 90 characters, which is where
+  # the reason a texture was given a shadow image lives (see 0005).
+  wide=Path(tmp)/('wide-'+frontend_source.name)
+  run(['patch','--batch','--fuzz=0','-o',wide,staged,ROOT/'build/pearl-metal/0005-telemetry-long-rows.patch'])
+  staged=wide
   staged.replace(frontend_source)
- run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',ROOT/'build/pearl-metal/CoreImageCompat.mm',frontend_source,'-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'NativeMaliMetal'])
+ run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',ROOT/'build/pearl-metal/CoreImageCompat.mm',frontend_source,'-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'PearlMetal'])
  import plistlib
- (bundle/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.pearl.NativeMaliMetal','CFBundleExecutable':'NativeMaliMetal','CFBundlePackageType':'BNDL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','NSPrincipalClass':'NativeMaliMetalDevice','MinimumOSVersion':'16.0'}))
+ (bundle/'Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier':'org.pearl.PearlMetal','CFBundleExecutable':'PearlMetal','CFBundlePackageType':'BNDL','CFBundleVersion':'1','CFBundleShortVersionString':'1.0','NSPrincipalClass':'PearlMetalDevice','MinimumOSVersion':'16.0'}))
  record['plugin']={str(p.relative_to(bundle)):{'bytes':p.stat().st_size,'sha256':digest(p)} for p in sorted(bundle.iterdir())}
  record['plugin_adapter_sha256']=digest(ROOT/'build/pearl-metal/Plugin.mm')
+ record['probe_tests_sha256']=digest(ROOT/'build/pearl-metal/probe-tests.h')
+ record['probe_check_sha256']=digest(ROOT/'build/pearl-metal/probe-check.h')
+ record['runtime_local_patches']=json.loads(receipt.read_text()).get('pearl_local_patches',{})
  record['frontend_patch_sha256']=digest(frontend_patch)
  record['frontend_cache_patch_sha256']=digest(frontend_cache_patch)
  record['frontend_source_sha256']=digest(frontend_source)

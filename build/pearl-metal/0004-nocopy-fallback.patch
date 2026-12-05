@@ -1,0 +1,21 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4218,7 +4218,17 @@
+  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
+  if(!handle) {
+   if(context)(void)(__bridge_transfer id)context;
+-  NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
++  /*
++   * The caller handed over pages that are not (or no longer) wired -- on this kernel a no-copy
++   * import over an unmapped range fails, and CoreAnimation retries the same stale pointer forever.
++   * Fall back to an owned zero-filled buffer of the same size so the caller gets a valid buffer
++   * instead of nil; it loses no-copy sharing but keeps rendering.
++   */
++  NmbBuffer *fallback=nmb_buffer_new(gDevice,length,options,nullptr);
++  if(!fallback) { NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil; }
++  gNoCopyAll++;
++  NBBuffer *buffer=[NBBuffer new];buffer.handle=fallback;buffer.options=options;buffer.wrapped=nullptr;
++  return (id<MTLBuffer>)buffer;
+  }
+  gNoCopyAll++;if(context)gNoCopyMade++;
+  NBBuffer *buffer=[NBBuffer new];buffer.handle=handle;buffer.options=options;buffer.wrapped=pointer;

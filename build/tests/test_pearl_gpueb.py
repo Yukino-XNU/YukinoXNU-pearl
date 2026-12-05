@@ -30,8 +30,7 @@ static void clock_interval_to_deadline(unsigned, unsigned, uint64_t *);
 static int assert_wait_deadline(event_t, int, uint64_t);
 static void thread_block(void *);
 static uint64_t mach_absolute_time(void);
-static int PE_parse_boot_argn(const char *name, void *out, size_t bytes)
-{ (void)name;memset(out,0,bytes);return 0; }
+static int PE_parse_boot_argn(const char *name, void *out, size_t bytes);
 static void hardware_barrier(void);
 static int test_printf(const char *, ...) __attribute__((format(printf, 1, 2)));
 int pearl_csf_probe(unsigned, int (*)(void *), void (*)(void *), void *);
@@ -57,12 +56,30 @@ static char log_text[16384];
 static size_t log_used;
 static int is(const char *name) { return !strcmp(scenario, name); }
 static int trial_case(void) { return !strncmp(scenario, "trial_", 6); }
-static int csf_case(void) { return !strncmp(scenario,"g3_",3) || !strncmp(scenario,"g4_",3) || !strncmp(scenario,"g5_",3) || !strncmp(scenario,"g6_",3); }
+static int native_case(void) { return !strncmp(scenario, "g8_", 3); }
+static int csf_case(void) { return !strncmp(scenario,"g3_",3) || !strncmp(scenario,"g4_",3) || !strncmp(scenario,"g5_",3) || !strncmp(scenario,"g6_",3) || native_case(); }
 static int csf_blocked(void) { return is("g3_blocked") || is("g4_blocked") || is("g5_blocked") || is("g6_blocked"); }
 static int csf_retain(void) { return is("g3_retain") || is("g4_retain") || is("g5_retain") || is("g6_retain"); }
-static unsigned csf_calls;
+static unsigned csf_calls, native_calls;
+static int (*saved_powered)(void *);
+static void *saved_cookie;
+static int opp_case(void) { return !strncmp(scenario, "opp_", 4); }
+static int PE_parse_boot_argn(const char *name, void *out, size_t bytes)
+{
+    if (strcmp(name, "mali_opp") || !opp_case() || is("opp_absent")) return 0;
+    assert(bytes == sizeof(int));
+    int index = is("opp_zero") ? 0 : is("opp_bad_index") ? 42 : 28;
+    memcpy(out, &index, bytes);
+    return 1;
+}
 int pearl_native_start(int (*powered)(void *),void *cookie)
-{ (void)powered;(void)cookie;assert(!"unexpected native path");return 0; }
+{
+    assert((opp_case() || native_case()) && powered(cookie));
+    ++native_calls;
+    saved_powered = powered;
+    saved_cookie = cookie;
+    return is("g8_skip") ? 0 : is("g8_retained") ? -1 : 1;
+}
 int pearl_csf_probe(unsigned level,int (*powered)(void *), void (*pause)(void *), void *cookie)
 {
     assert(level==(!strncmp(scenario,"g6_",3)?7U:!strncmp(scenario,"g5_",3)?6U:!strncmp(scenario,"g4_",3)?5U:4U) && csf_case() && powered(cookie) && pause);
@@ -221,7 +238,7 @@ static void hardware_barrier(void)
     }
     if (ctrl[1] == CHANNEL) {
         ctrl[1] = 0;
-        assert(transmissions < (trial_case() ? 8 : 4));
+        assert(transmissions < (trial_case() ? 8 : opp_case() ? 5 : 4));
         struct eb_message request;
         memcpy(&request, &eb[TX_OFFSET / 4], sizeof(request));
         commands[transmissions] = request.command;
@@ -230,6 +247,22 @@ static void hardware_barrier(void)
         struct eb_message reply = {.command = request.command};
         if (trial_case()) {
             model_trial_reply(request, &reply);
+            memcpy(&eb[RX_OFFSET / 4], &reply, sizeof(reply));
+            ctrl[0x78 / 4] |= CHANNEL;
+            return;
+        }
+        if (opp_case() && (request.command == CMD_GET_FREQ_BY_IDX || request.command == CMD_COMMIT)) {
+            assert(l2_off == 1 && !native_calls && request.target == TARGET_STACK);
+            assert(request.u.oppidx == (is("opp_zero") ? 0 : 28));
+            if (request.command == CMD_GET_FREQ_BY_IDX) {
+                assert(transmissions == 3);
+                if (is("opp_query_timeout")) return;
+                reply.u.result = is("opp_bad_freq") ? 0 : is("opp_zero") ? 950000 : 402000;
+            } else {
+                assert(transmissions == 4);
+                if (is("opp_commit_timeout")) return;
+                reply.u.result = is("opp_denied") ? -22 : 0;
+            }
             memcpy(&eb[RX_OFFSET / 4], &reply, sizeof(reply));
             ctrl[0x78 / 4] |= CHANNEL;
             return;
@@ -249,7 +282,7 @@ static void hardware_barrier(void)
             shared[24] = is("invalid_status") ? 0 : 1;
             shared[27] = is("initial_owner") ? 1 : 0;
             shared[26] = 0x00330033;
-            if (is("publish_on_power") || is("never_publish"))
+            if (is("publish_on_power") || is("never_publish") || is("opp_never_publish"))
                 memset(shared, 0, sizeof(shared));
         } else if (request.u.power) {
             assert(transmissions == 2 && request.u.power == 1);
@@ -257,7 +290,7 @@ static void hardware_barrier(void)
             else if (is("unexpected_owner")) reply.u.result = 2;
             else {
                 reply.u.result = 1;
-                if (!is("never_publish")) {
+                if (!is("never_publish") && !is("opp_never_publish")) {
                     if (is("publish_on_power")) {
                         shared[2] = shared[3] = 30;
                         shared[24] = 1;
@@ -362,6 +395,39 @@ int main(int argc, char **argv)
     }
     uint32_t initial_shared[SHARED_BYTES / 4];
     memcpy(initial_shared, shared, sizeof(shared));
+    if (native_case()) {
+        pearl_gpueb_probe(9);
+        assert(native_calls == 1 && !csf_calls && transmissions == (is("g8_skip") ? 3U : 2U));
+        if (!is("g8_skip")) {
+            volatile uint32_t trash[8192];
+            for (unsigned n = 0; n < 8192; ++n) trash[n] = n;
+            assert(trash[8191] == 8191 && saved_powered(saved_cookie));
+        }
+        assert(strstr(log_text, "GPU G8 native result="));
+        return 0;
+    }
+    if (opp_case()) {
+        pearl_gpueb_probe(9);
+        assert(commands[0] == 0 && commands[1] == 6 && powers[1] == 1);
+        assert(gpu_maps == 1 && l2_off == 1);
+        if (is("opp_absent") || is("opp_bad_index")) {
+            assert(transmissions == 2 && native_calls == 1);
+        } else if (is("opp_bad_freq") || is("opp_query_timeout")) {
+            assert(transmissions == 3 && commands[2] == CMD_GET_FREQ_BY_IDX && native_calls == 1);
+        } else {
+            assert(transmissions == 4 && commands[2] == CMD_GET_FREQ_BY_IDX && commands[3] == CMD_COMMIT);
+            if (is("opp_commit_timeout")) {
+                assert(!native_calls);
+                assert(strstr(log_text, "timeout/mismatch"));
+            } else {
+                assert(native_calls == 1);
+                assert(strstr(log_text, is("opp_denied") ? "COMMIT result=-22" : "COMMIT result=0"));
+                if (is("opp_never_publish")) assert(!strstr(log_text, "after STACK commit"));
+                else if (!is("opp_denied")) assert(strstr(log_text, "after STACK commit"));
+            }
+        }
+        return 0;
+    }
     pearl_gpueb_probe(!strncmp(scenario,"g6_",3)?7:!strncmp(scenario,"g5_",3)?6:!strncmp(scenario,"g4_",3)?5:!strncmp(scenario, "g3_", 3)?4:!strncmp(scenario, "g2_", 3)?3:2);
     assert(gpu[0] == (is("invalid_id") ? UINT32_MAX : is("g2_unknown_gpu") ? 0xb0070000 : 0xa8670005));
     if (is("missing") || is("missing_ram") || is("truncated") || is("bad_version") ||
@@ -549,7 +615,9 @@ int main(void)
                          "g5_success", "g5_fail", "g5_retain", "g5_blocked",
                          "g6_success", "g6_fail", "g6_retain", "g6_blocked",
                          "trial_ok", "trial_restore_unset", "trial_denied",
-                         "trial_other_segment", "trial_thermal_cap", "trial_invalid_table")
+                          "trial_other_segment", "trial_thermal_cap", "trial_invalid_table",
+                          "opp_ok", "opp_zero", "opp_absent", "opp_bad_index", "opp_bad_freq",
+                          "opp_denied", "opp_query_timeout", "opp_commit_timeout", "opp_never_publish")
             for scenario in scenarios:
                 with self.subTest(scenario=scenario):
                     result = subprocess.run([str(binary), scenario], capture_output=True, text=True, timeout=10)

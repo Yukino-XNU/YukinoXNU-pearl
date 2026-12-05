@@ -46,7 +46,7 @@ int main(void)
     if (setenv("RUST_BACKTRACE", "1", 1)) return 121;
     say("Pearl Metal diagnostic stderr ready pid=%d", getpid());
     if (prepare_memory_limit()) return 125;
-    const char *path = "/System/Library/Extensions/NativeMaliMetal.bundle/NativeMaliMetal";
+    const char *path = "/System/Library/Extensions/PearlMetal.bundle/PearlMetal";
     if (verify_bundle(path)) { say("Pearl Metal diagnostic bundle mismatch"); return 126; }
     for (unsigned seconds = 0; seconds < 180; ++seconds) {
         io_service_t service = IOServiceGetMatchingService(MACH_PORT_NULL,

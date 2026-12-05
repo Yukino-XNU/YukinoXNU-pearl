@@ -38,5 +38,5 @@ class SubmitTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as directory:
    p=Path(directory);(p/'submit.cpp').write_text(model)
    subprocess.run([os.environ.get('HOST_CXX','c++'),'-std=c++17','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'submit.cpp'),'-o',str(p/'submit')],check=True)
-   for flag in ['0','1']:subprocess.run([str(p/'submit'),flag],check=True,timeout=30)
+   for flag in ['0','1','2','3','4']:subprocess.run([str(p/'submit'),flag],check=True,timeout=30)
 if __name__=='__main__':unittest.main()

@@ -17,6 +17,23 @@ import re
 ROOT=Path(__file__).resolve().parents[1]
 
 
+def prepare_drm_source(source, destination):
+    """Stage Pearl names without editing the hash-pinned upstream snapshot."""
+    text = source.read_text()
+    for old, new in [('HAKIOS_SERVICE', 'PEARL_GPU_SERVICE'),
+                     ('HakiosGPU', 'PearlGPU'),
+                     ('hakios.mali610.cpp', 'pearl.mali610.cpp'),
+                     ('kHakiosMmapBaseOffset', 'KMMAP_BASE_OFFSET'),
+                     ('hakios:render', 'pearl:render'),
+                     ('darwin-drm(xaga)', 'darwin-drm(pearl)'),
+                     ('xaga edition', 'Pearl edition'),
+                     ('Pearl xaga Panthor', 'Pearl Panthor')]:
+        text = text.replace(old, new)
+    if not destination.exists() or destination.read_text() != text:
+        destination.write_text(text)
+    return destination
+
+
 def prepare_local_patches(source, directory):
     """Validate the applied prefix before extending an overlapping patch series."""
     patches = sorted(directory.glob('*.patch'))
@@ -115,7 +132,8 @@ def main():
     (work/'mesa-local-patches.json').write_text(json.dumps(applied,indent=2)+'\n')
     abi=ROOT/'application/include/lk'
     target=['-target','arm64-apple-ios16.0','-isysroot',str(sdk)]
-    run([cc,*target,'-O2','-Wall','-Wextra','-fPIC','-I'+str(shim/'include'),'-I'+str(src/'include'),'-I'+str(abi),'-c',shim/'drm_darwin.c','-o',shimout/'drm_darwin.o'])
+    shim_source = prepare_drm_source(shim/'drm_darwin.c', shimout/'drm_darwin.c')
+    run([cc,*target,'-O2','-Wall','-Wextra','-fPIC','-I'+str(shim/'include'),'-I'+str(src/'include'),'-I'+str(abi),'-c',shim_source,'-o',shimout/'drm_darwin.o'])
     run([bindir/'llvm-ar','rcs',shimout/'libdrm_darwin.a',shimout/'drm_darwin.o'])
     pc=(shim/'pkgconfig/libdrm.pc.in').read_text().replace('@PREFIX@',str(shim)).replace('@LIBDIR@',str(shimout));(shimout/'pkgconfig/libdrm.pc').write_text(pc)
     flags=target+['-I'+str(shim/'include'),'-UHAVE___BUILTIN_ADD_OVERFLOW_P','-UHAVE___BUILTIN_SUB_OVERFLOW_P']
@@ -123,7 +141,10 @@ def main():
     def literal(value):return "'"+str(value).replace('\\','\\\\').replace("'","\\'")+"'"
     def array(values):return '['+', '.join(map(literal,values))+']'
     cross=work/'mesa-ios.cross'
-    cross.write_text('[binaries]\nc = '+array([cc])+'\ncpp = '+array([cc,'--driver-mode=g++'])+'\nobjc = '+array([cc])+'\nar = '+literal(bindir/'llvm-ar')+'\nstrip = '+literal(bindir/'llvm-strip')+'\npkg-config = '+literal(shutil.which('pkg-config'))+'\n[host_machine]\nsystem = \'darwin\'\nsubsystem = \'ios\'\ncpu_family = \'aarch64\'\ncpu = \'arm64\'\nendian = \'little\'\n[properties]\nneeds_exe_wrapper = true\npkg_config_libdir = '+array([shimout/'pkgconfig'])+'\n[built-in options]\nc_args = '+array(flags)+'\ncpp_args = '+array(flags+['-stdlib=libc++'])+'\nobjc_args = '+array(flags)+'\nc_link_args = '+array(link)+'\ncpp_link_args = '+array(link+['-stdlib=libc++'])+'\nobjc_link_args = '+array(link)+'\n')
+    cross_text='[binaries]\nc = '+array([cc])+'\ncpp = '+array([cc,'--driver-mode=g++'])+'\nobjc = '+array([cc])+'\nar = '+literal(bindir/'llvm-ar')+'\nstrip = '+literal(bindir/'llvm-strip')+'\npkg-config = '+literal(shutil.which('pkg-config'))+'\n[host_machine]\nsystem = \'darwin\'\nsubsystem = \'ios\'\ncpu_family = \'aarch64\'\ncpu = \'arm64\'\nendian = \'little\'\n[properties]\nneeds_exe_wrapper = true\npkg_config_libdir = '+array([shimout/'pkgconfig'])+'\n[built-in options]\nc_args = '+array(flags)+'\ncpp_args = '+array(flags+['-stdlib=libc++'])+'\nobjc_args = '+array(flags)+'\nc_link_args = '+array(link)+'\ncpp_link_args = '+array(link+['-stdlib=libc++'])+'\nobjc_link_args = '+array(link)+'\n'
+    # Only touch the cross file when it actually changes: rewriting it bumps its mtime, ninja then
+    # re-runs meson, and a regression in meson's own dependencies fails the build for no reason.
+    if not cross.exists() or cross.read_text()!=cross_text:cross.write_text(cross_text)
     if not (out/'build.ninja').exists():
         options=['-Dvulkan-drivers=panfrost','-Dgallium-drivers=','-Dplatforms=','-Dllvm=disabled','-Dmesa-clc=system','-Dprecomp-compiler=system','-Dglx=disabled','-Degl=disabled','-Dgbm=disabled','-Dopengl=false','-Dgles1=disabled','-Dgles2=disabled','-Dshared-glapi=disabled','-Dtools=','-Dvideo-codecs=','-Dvulkan-layers=','-Dxmlconfig=disabled','-Dshader-cache=disabled','-Dvalgrind=disabled','-Dlibunwind=disabled','-Dlmsensors=disabled','-Dzstd=disabled','-Dexpat=disabled','-Dbuild-tests=false','-Dbuildtype=release','-Db_ndebug=true']
         run(['meson','setup',out,src,'--cross-file',cross,'--wrap-mode=nodownload',*options])

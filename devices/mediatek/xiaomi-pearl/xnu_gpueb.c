@@ -2,8 +2,8 @@
 /* MT6895 GPUEB one-shot power/ID probe.
  * Adapted from mt6895-mainline 904c3ce, gpueb_power.c/gpufreq_ipi.h,
  * the downstream gpueb_ipi.c/mtk-mbox.c transport, and Panthor GPU_ID.
- * Normal bring-up sends INIT(0) and POWER_CONTROL(6). The gmax=1 diagnostic
- * also uses the shipping firmware's GPUPPM APIBOOST floor for a short trial.
+ * Normal bring-up sends INIT(0) and POWER_CONTROL(6). An optional STACK
+ * OPP request uses the shipping firmware's gpufreq mailbox before CSF starts.
  */
 #include <libkern/libkern.h>
 #include <kern/clock.h>
@@ -35,9 +35,12 @@ void pearl_gpueb_probe(unsigned);
 #define STATUS_BYTES 1024U
 #define CMD_GET_FREQ_BY_IDX 1U
 #define CMD_SET_LIMIT 5U
+#define CMD_COMMIT 7U
 #define CMD_GET_LIMIT_TABLE 12U
 #define TARGET_GPU 1U
 #define TARGET_STACK 2U
+#define MAX_STACK_OPP 41
+#define MIN_STACK_KHZ 219000
 #define LIMIT_THERMAL_AP 2U
 #define LIMIT_THERMAL_EB 3U
 #define LIMIT_APIBOOST 9U
@@ -50,6 +53,7 @@ struct eb_message {
     uint32_t command, target;
     union {
         int32_t result;
+        int32_t oppidx;
         uint32_t power;
         struct {
             uint32_t limiter;
@@ -70,7 +74,7 @@ struct eb_probe {
     vm_offset_t spm, rpc, eb, ctrl, shared;
     uint64_t shared_pa, stock_pa;
     int uncertain, firmware_profile, max_trial;
-    vm_offset_t clock_pll, clock_dvfsrc, clock_top;
+    vm_offset_t clock_pll, clock_top;
     uint64_t clock_next;
     unsigned clock_trace, clock_samples, clock_busy;
 };
@@ -388,8 +392,8 @@ static int core_probe(struct eb_probe *p, vm_offset_t gpu, unsigned level)
     return ready && off;
 }
 
-/* This observes configured PLLs and the DDR controller's raw OPP state.
- * No frequency-meter setup, IPI, regulator or clock write is issued. */
+/* This observes the configured PLLs and their selected parent clocks.
+ * It does not set up a frequency meter or write to the clock controller. */
 static void observe_clocks(struct eb_probe *p)
 {
     if(!p->clock_trace || __atomic_exchange_n(&p->clock_busy,1,__ATOMIC_ACQUIRE))return;
@@ -398,22 +402,21 @@ static void observe_clocks(struct eb_probe *p)
     clock_interval_to_deadline(2000,NSEC_PER_MSEC,&p->clock_next);
     ++p->clock_samples;
     if(!p->clock_pll)p->clock_pll=ml_io_map(PEARL_CLOCK_PLL_BASE,PEARL_CLOCK_PLL_BYTES);
-    if(!p->clock_dvfsrc)p->clock_dvfsrc=ml_io_map(PEARL_CLOCK_DVFSRC_BASE,PEARL_CLOCK_DVFSRC_BYTES);
-    if(!p->clock_pll || !p->clock_dvfsrc || !gpu_powered(p))goto done;
+    if(!p->clock_pll || !gpu_powered(p))goto done;
     barrier();
     uint32_t gpu_con0=rd(p->clock_pll,PEARL_CLOCK_GPU_CON0);
     uint32_t gpu_con1=rd(p->clock_pll,PEARL_CLOCK_GPU_CON1);
     if(!gpu_powered(p))goto done;
     uint32_t stack_con0=rd(p->clock_pll,PEARL_CLOCK_STACK_CON0);
     uint32_t stack_con1=rd(p->clock_pll,PEARL_CLOCK_STACK_CON1);
-    uint32_t dram=rd(p->clock_dvfsrc,PEARL_CLOCK_DVFSRC_CURRENT);
     uint32_t mux4=p->clock_top ? rd(p->clock_top,0x50):UINT32_MAX;
     uint32_t mux5=p->clock_top ? rd(p->clock_top,0x60):UINT32_MAX;
+    uint32_t mux30=p->clock_top ? rd(p->clock_top,0x1f0):UINT32_MAX;
     barrier();
     if(!gpu_powered(p))goto done;
-    printf("PearlFreq: sample=%u pll-khz=%u/%u con0=%08x/%08x con1=%08x/%08x mux=%08x/%08x dvfsrc=%08x\n",
+    printf("PearlFreq: sample=%u pll-khz=%u/%u con0=%08x/%08x con1=%08x/%08x mux=%08x/%08x/%08x\n",
         p->clock_samples,pearl_clock_pll_khz(gpu_con1),pearl_clock_pll_khz(stack_con1),
-        gpu_con0,stack_con0,gpu_con1,stack_con1,mux4,mux5,dram);
+        gpu_con0,stack_con0,gpu_con1,stack_con1,mux4,mux5,mux30);
 done:
     __atomic_store_n(&p->clock_busy,0,__ATOMIC_RELEASE);
 }
@@ -532,6 +535,38 @@ static void max_frequency_trial(struct eb_probe *p)
     }
 }
 
+/* xaga sends CMD_COMMIT on the native power reference before starting CSF.
+ * Query Pearl's own STACK table first; its index-to-frequency mapping differs. */
+static int request_stack_opp(struct eb_probe *p, int opp)
+{
+    if (!gpu_powered(p)) return 0;
+    struct eb_message request = {
+        .command = CMD_GET_FREQ_BY_IDX, .target = TARGET_STACK, .u.oppidx = opp,
+    };
+    int32_t khz, result;
+    if (!exchange(p, &request, &khz) || khz < MIN_STACK_KHZ || khz > (int32_t)TOP_KHZ) {
+        printf("PearlGPU: STACK OPP %d unavailable; no commit\n", opp);
+        return gpu_powered(p);
+    }
+    if (!gpu_powered(p)) return 0;
+    request.command = CMD_COMMIT;
+    if (!exchange(p, &request, &result)) {
+        /* An in-flight voltage/clock change must settle before CSF starts. */
+        if (__atomic_load_n(&p->uncertain, __ATOMIC_ACQUIRE)) {
+            printf("PearlGPU: STACK OPP %d transition unconfirmed; CSF not started\n", opp);
+            return 0;
+        }
+        return gpu_powered(p);
+    }
+    printf("PearlGPU: STACK OPP %d table-khz=%d COMMIT result=%d\n", opp, khz, result);
+    if (result == 0 && gpu_powered(p)) {
+        uint32_t s[32];
+        status(p, s);
+        if (valid_status(s)) log_status("after STACK commit", s);
+    }
+    return gpu_powered(p);
+}
+
 static vm_offset_t map_pristine_shared(uint64_t physical, unsigned bytes)
 {
     vm_offset_t page = ml_io_map((vm_offset_t)physical, SHARED_BYTES);
@@ -552,8 +587,17 @@ void pearl_gpueb_probe(unsigned level)
     uint32_t s[32];
     int32_t result;
     int acquired = 0;
+    int stack_opp = -1;
+    if (level == 9 && PE_parse_boot_argn("mali_opp", &stack_opp, sizeof(stack_opp))) {
+        if (stack_opp < 0 || stack_opp > MAX_STACK_OPP) {
+            printf("PearlGPU: invalid STACK OPP %d; no commit\n", stack_opp);
+            stack_opp = -1;
+        }
+    } else {
+        stack_opp = -1;
+    }
     PE_parse_boot_argn("gmax", &p.max_trial, sizeof(p.max_trial));
-    p.max_trial = p.max_trial == 1 && level == 9;
+    p.max_trial = p.max_trial == 1 && level == 9 && stack_opp < 0;
     printf("YukinoXNU: GPU G1 MT6895 level=%u INIT -> POWER_ON -> capabilities/G2 -> POWER_OFF\n", level);
     if (!handoff(&p)) {
         printf("YukinoXNU: GPU G1 LK-owned shared page missing/overlaps usable RAM; no writes\n");
@@ -650,6 +694,7 @@ void pearl_gpueb_probe(unsigned level)
             int ready=core_probe(&p, gpu, level);
             if (level==9 && ready) {
                 extern int pearl_native_start(int (*)(void *),void *);
+                if (stack_opp >= 0 && !request_stack_opp(&p, stack_opp)) goto cleanup;
                 int native=pearl_native_start(csf_powered,&p);
                 printf("YukinoXNU: GPU G8 native result=%d (1 active;0 untouched;-1 retained)\n",native);
                 if (native) {

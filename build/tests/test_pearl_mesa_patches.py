@@ -13,6 +13,23 @@ spec.loader.exec_module(builder)
 
 
 class PatchSeriesTests(unittest.TestCase):
+    def test_pearl_names_are_staged_without_changing_upstream_or_service_abi(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'upstream.c'
+            destination = Path(directory) / 'pearl.c'
+            upstream = ('#define HAKIOS_SERVICE "MaliService"\n'
+                        'const char *node = "hakios:render";\n'
+                        '/* darwin-drm(xaga); hakios.mali610.cpp */\n')
+            source.write_text(upstream)
+            builder.prepare_drm_source(source, destination)
+            self.assertEqual(source.read_text(), upstream)
+            self.assertIn('#define PEARL_GPU_SERVICE "MaliService"', destination.read_text())
+            self.assertIn('"pearl:render"', destination.read_text())
+            self.assertNotIn('hakios', destination.read_text().lower())
+            modified = destination.stat().st_mtime_ns
+            builder.prepare_drm_source(source, destination)
+            self.assertEqual(modified, destination.stat().st_mtime_ns)
+
     def prepare(self, root, count):
         source, patches = root / 'source', root / 'patches'
         (source / 'src').mkdir(parents=True)

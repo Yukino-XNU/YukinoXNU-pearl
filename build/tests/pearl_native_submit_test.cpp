@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include <initializer_list>
 constexpr unsigned kJobSlots=16,kJobBytes=128,kNoSlot=~0u;
-static unsigned post_mode,doorbells,barriers;static bool no_slot,no_cs;
+static unsigned post_mode,post_argument,short_queries,doorbells,barriers;static bool no_slot,no_cs;
 struct Mem{uint8_t *kva;};
 struct RingInput{uint64_t insert,extract;};struct RingOutput{uint64_t extract;uint32_t active;};
 struct JobRec{uint64_t seq,va;uint32_t size,flush;};
@@ -16,7 +16,20 @@ struct SlotView{};struct Control{uint32_t features;};struct CsView{Control *ctl;
 static Control control;
 static bool slotView(unsigned,SlotView &){return !no_slot;}
 static bool csView(SlotView &,unsigned,CsView &c){c.ctl=&control;return !no_cs;}
-static void PE_parse_boot_argn(const char *name,void *out,size_t n){assert(!strcmp(name,"mali-postflush")&&n==sizeof(unsigned));*static_cast<unsigned *>(out)=post_mode;}
+static bool PE_parse_boot_argn(const char *name,void *out,size_t n){
+ assert(n==sizeof(unsigned));
+ auto *value=static_cast<unsigned *>(out);
+ if(!strcmp(name,"mali-pre"))return false;
+ if(!strcmp(name,"mali-postflush")){
+  if(post_argument!=1&&post_argument!=3)return false;
+  *value=post_argument==1;
+  return true;
+ }
+ assert(!strcmp(name,"mpf"));++short_queries;
+ if(post_argument==0)return false;
+ *value=post_argument!=4;
+ return true;
+}
 constexpr unsigned kDoorbell0=0x80000;
 static void gpuWrite(unsigned address,unsigned value){assert(address==kDoorbell0+0x10000&&value==1);++doorbells;}
 ACTUAL_FLUSH
@@ -37,7 +50,8 @@ static void execute(const uint64_t *stream,unsigned regs){
  assert(fence);for(unsigned i=0;i<regs-4;++i)assert(r[i]==0xa5a50000+i);
 }
 int main(int argc,char **argv){
- assert(argc==2);post_mode=unsigned(atoi(argv[1]));assert(post_mode<=1);
+ assert(argc==2);post_argument=unsigned(atoi(argv[1]));assert(post_argument<=4);
+ post_mode=post_argument==1||post_argument==2;
  alignas(8) uint8_t ring[272],iface[8192]={};memset(ring,0xcc,sizeof(ring));
  Hw hw{};hw.iface[0].kva=iface;Group g{};g.queues=1;g.csg=0;g.hw=&hw;g.syncVa=0x7ff000000000;g.q[0].ring={ring+8};g.q[0].ringSize=256;
  auto *out=reinterpret_cast<RingOutput *>(iface+4096);auto *in=reinterpret_cast<RingInput *>(iface);
@@ -66,5 +80,6 @@ int main(int argc,char **argv){
  assert(!memcmp(before,ring,sizeof ring)&&doorbells==bell&&barriers==prior_barriers);
  out->extract=g.q[0].insert-256;control.features=6|(8<<8);full=true;
  assert(!groupSubmit(g,0,0x20000000,64,0,&seq,&full)&&!full);
+ assert(short_queries==(post_argument!=1&&post_argument!=3));
  puts("PASS: actual groupSubmit 60 wrapped jobs,8/16/96 registers, only last4 clobbered, cache clean+wait before system fence, increment restored1, no-flush control retains stale data; rejected paths/ring guards");
 }

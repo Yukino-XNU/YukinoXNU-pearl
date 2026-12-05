@@ -108,6 +108,70 @@ int main(int argc,char **argv){
 
 
 class NativeTests(unittest.TestCase):
+    def test_file_backed_copy_uses_each_pool_mapping(self):
+        source = (ROOT / 'application/gpu/pearl_native.cpp').read_text()
+        copy = function(source, 'static IOByteCount copyFileBackedBo(')
+        model = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+
+using IOByteCount = size_t;
+constexpr size_t kGranule = 0x200000;
+constexpr size_t tailSize = 4096;
+struct Bo { bool pooled; uint8_t *kva; size_t size; unsigned *poolIdx; unsigned poolCount; };
+struct PoolGranule { uint8_t *kva; };
+static struct { PoolGranule *g; } gBoPool;
+
+struct IOMemoryDescriptor {
+  unsigned calls = 0;
+  bool shortSecondRead = false;
+
+  IOByteCount readBytes(IOByteCount offset, void *destination, IOByteCount length) {
+    assert(destination && length && length <= kGranule);
+    assert(offset == calls * kGranule);
+    memset(destination, static_cast<int>(++calls), length);
+    return shortSecondRead && calls == 2 ? length - 1 : length;
+  }
+};
+
+ACTUAL
+
+int main() {
+  static uint8_t first[kGranule], second[kGranule], third[kGranule];
+  PoolGranule granules[] = {{second}, {third}, {first}};
+  unsigned indices[] = {2, 0, 1};
+  gBoPool.g = granules;
+  Bo poolCopy{true, nullptr, 2 * kGranule + tailSize, indices, 3};
+  IOMemoryDescriptor source;
+  assert(copyFileBackedBo(source, poolCopy) == poolCopy.size && source.calls == 3);
+  assert(first[0] == 1 && first[kGranule - 1] == 1);
+  assert(second[0] == 2 && second[kGranule - 1] == 2);
+  assert(third[0] == 3 && third[tailSize - 1] == 3 && third[tailSize] == 0);
+
+  IOMemoryDescriptor shortSource{0, true};
+  assert(copyFileBackedBo(shortSource, poolCopy) == 2 * kGranule - 1 && shortSource.calls == 2);
+  granules[0].kva = nullptr;
+  IOMemoryDescriptor missingSegment;
+  assert(copyFileBackedBo(missingSegment, poolCopy) == kGranule && missingSegment.calls == 1);
+
+  IOMemoryDescriptor ordinary;
+  Bo flatCopy{false, first, tailSize, nullptr, 0};
+  assert(copyFileBackedBo(ordinary, flatCopy) == tailSize && ordinary.calls == 1);
+  flatCopy.kva = nullptr;
+  assert(copyFileBackedBo(ordinary, flatCopy) == 0 && ordinary.calls == 1);
+}
+'''.replace('ACTUAL', copy)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / 'copy.cpp').write_text(model)
+            subprocess.run([
+                os.environ.get('HOST_CXX', 'c++'), '-std=c++17', '-Wall', '-Wextra',
+                '-Werror', '-fsanitize=address,undefined', str(path / 'copy.cpp'),
+                '-o', str(path / 'copy'),
+            ], check=True)
+            subprocess.run([str(path / 'copy')], check=True, timeout=15)
+
     def test_explicit_dma_cache_lines(self):
         src=(ROOT/'application/gpu/pearl_native.cpp').read_text()
         body=function(src,'void cpuDmaDrain(void *address, size_t size)')
@@ -291,25 +355,20 @@ int main(int argc,char **argv){
                     r=subprocess.run([str(p/'loader'),case,str(fw)],capture_output=True,text=True,timeout=15);self.assertEqual(r.returncode,0,r.stdout+r.stderr)
 
     def test_gpueb_native_context_survives_worker_return(self):
-        h=GPUEB_HARNESS.replace('static unsigned csf_calls;','static unsigned csf_calls,native_calls;\nstatic int (*saved_powered)(void *);static void *saved_cookie;')
-        h=h.replace('{ (void)powered;(void)cookie;assert(!"unexpected native path");return 0; }','{ assert(powered(cookie));++native_calls;saved_powered=powered;saved_cookie=cookie;return is("g8_skip")?0:is("g8_retained")?-1:1; }')
-        h=h.replace('!strncmp(scenario,"g3_",3) ||','!strncmp(scenario,"g8_",3) || !strncmp(scenario,"g3_",3) ||',1)
-        h=h.replace('pearl_gpueb_probe(!strncmp(scenario,"g6_",3)?7:', 'pearl_gpueb_probe(!strncmp(scenario,"g8_",3)?9:!strncmp(scenario,"g6_",3)?7:')
-        marker='    assert(gpu[0] == (is("invalid_id")'
-        i=h.index(marker)
-        h=h[:i]+'''    if(!strncmp(scenario,"g8_",3)){
-        assert(native_calls==1&&!csf_calls&&transmissions==(is("g8_skip")?3U:2U));
-        if(!is("g8_skip")){volatile uint32_t trash[8192];for(unsigned n=0;n<8192;++n)trash[n]=n;assert(trash[8191]==8191&&saved_powered(saved_cookie));}
-        assert(strstr(log_text,"GPU G8 native result="));return 0;
-    }
-'''+h[i:]
-        src=(ROOT/'devices/mediatek/xiaomi-pearl/xnu_gpueb.c').read_text();src='\n'.join(l for l in src.splitlines() if not l.startswith('#include'))
-        with tempfile.TemporaryDirectory() as d:
-            p=Path(d);(p/'eb.c').write_text(h.replace('/* actual probe */',src))
-            subprocess.run([os.environ.get('HOST_CC','cc'),'-std=c11','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-g',str(p/'eb.c'),'-o',str(p/'eb')],check=True)
-            for case in ['g8_active','g8_skip','g8_retained']:
+        source = (ROOT / 'devices/mediatek/xiaomi-pearl/xnu_gpueb.c').read_text()
+        source = '\n'.join(line for line in source.splitlines() if not line.startswith('#include'))
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / 'eb.c'
+            binary = Path(directory) / 'eb'
+            fixture.write_text(GPUEB_HARNESS.replace('/* actual probe */', source))
+            subprocess.run([os.environ.get('HOST_CC', 'cc'), '-std=c11', '-Wall', '-Wextra',
+                            '-Werror', '-fsanitize=address,undefined', '-g',
+                            '-I' + str(ROOT / 'application/include'), str(fixture), '-o', str(binary)],
+                           check=True)
+            for case in ['g8_active', 'g8_skip', 'g8_retained']:
                 with self.subTest(case=case):
-                    r=subprocess.run([str(p/'eb'),case],capture_output=True,text=True,timeout=15);self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+                    result = subprocess.run([str(binary), case], capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__=='__main__':unittest.main()

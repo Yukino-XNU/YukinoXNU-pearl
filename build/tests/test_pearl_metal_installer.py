@@ -7,7 +7,7 @@ class MetalInstallTests(unittest.TestCase):
  def test_captured_executable_upgrade_rollback_and_retry(self):
   capture=Path(os.environ.get('PEARL_GPU_UPGRADE_CAPTURE',str(ROOT/'out/pearl/u10-preflight/20261115-113209')))
   entries=json.loads((capture/'installed-assets.json').read_text())
-  entry=next(e for e in entries if e['remote'].endswith('/NativeMaliMetal'))
+  entry=next(e for e in entries if e['remote'].endswith('/PearlMetal'))
   previous=capture/entry['local'];old=previous.read_bytes()
   self.assertTrue(entry['complete']);self.assertEqual(len(old),16219600)
   self.assertEqual(hashlib.sha256(old).hexdigest(),'5141e8681214affb66874f7a320236e6daf38d900bd979da948fff82cbccb754')
@@ -86,13 +86,13 @@ int main(int argc,char **argv){
  assert(argc==4);scenario="setup";const char *which=argv[1];size_t oldbytes,foreignbytes;
  unsigned char *old=load(argv[2],&oldbytes);
  unsigned char *foreign=load(argv[3],&foreignbytes);
- const char *target="bundle/NativeMaliMetal",*backup="bundle/NativeMaliMetal.pearl-backup-u13",*stage="bundle/NativeMaliMetal.pearl-stage-u13",*restore="bundle/NativeMaliMetal.pearl-restore-u13";
+ const char *target="bundle/PearlMetal",*backup="bundle/PearlMetal.pearl-backup-u13",*stage="bundle/PearlMetal.pearl-stage-u13",*restore="bundle/PearlMetal.pearl-restore-u13";
  assert(!metal_directory("bundle"));
  int missing=!strcmp(which,"missing")||!strcmp(which,"resume_missing");
  if(!missing)assert(!app_file(target,old,oldbytes,0755));
  const unsigned char legacy[]={0xaa,0xbb,0xcc};
- const char *history[]={"bundle/NativeMaliMetal.pearl-previous","bundle/NativeMaliMetal.pearl-stage",
-  "bundle/NativeMaliMetal.pearl-backup-u10","bundle/NativeMaliMetal.pearl-stage-u10","bundle/NativeMaliMetal.pearl-restore-u10"};
+ const char *history[]={"bundle/PearlMetal.pearl-previous","bundle/PearlMetal.pearl-stage",
+  "bundle/PearlMetal.pearl-backup-u10","bundle/PearlMetal.pearl-stage-u10","bundle/PearlMetal.pearl-restore-u10"};
  struct stat history_stat[5];
  for(unsigned i=0;i<5;++i){assert(!app_file(history[i],legacy,sizeof legacy,0755));assert(!lstat(history[i],&history_stat[i]));}
  if(!strcmp(which,"resume")||!strcmp(which,"resume_missing")||!strcmp(which,"backup_existing")||!strcmp(which,"unknown_with_backup")){
@@ -207,17 +207,17 @@ int main(int argc,char **argv){assert(argc==2);const char *mode=argv[1];
  if(!strcmp(mode,"mode")){assert(!mkdir("bundle",0750));}
  if(!strcmp(mode,"info")||!strcmp(mode,"executable")){
   assert(!mkdir("bundle",0755));const unsigned char wrong[]={8,9};
-  assert(!app_file(!strcmp(mode,"info")?"bundle/Info.plist":"bundle/NativeMaliMetal",wrong,2,!strcmp(mode,"info")?0644:0755));}
+  assert(!app_file(!strcmp(mode,"info")?"bundle/Info.plist":"bundle/PearlMetal",wrong,2,!strcmp(mode,"info")?0644:0755));}
  if(!strcmp(mode,"testfails"))assert(!setenv("PEARL_TEST_FAIL","1",1));
  int rc=pearl_install_metal();
  if(!strcmp(mode,"success")){
-  assert(!rc&&access("executed",F_OK)==0);assert(!app_file("bundle/NativeMaliMetal",pearl_metal_executable,sizeof(pearl_metal_executable),0755));assert(!pearl_install_metal());
+  assert(!rc&&access("executed",F_OK)==0);assert(!app_file("bundle/PearlMetal",pearl_metal_executable,sizeof(pearl_metal_executable),0755));assert(!pearl_install_metal());
 
  }else if(!strcmp(mode,"testfails"))assert(rc<0&&access("executed",F_OK)==0);
  else assert(rc<0&&access("executed",F_OK)<0);
  return 0;
 }
-'''.replace('DATA',','.join(map(str,data))).replace('BODY',body).replace('HEADER',header.replace('#pragma once','').replace('/System/Library/Extensions/NativeMaliMetal.bundle','bundle')).replace('st.st_uid==0','st.st_uid==getuid()')
+'''.replace('DATA',','.join(map(str,data))).replace('BODY',body).replace('HEADER',header.replace('#pragma once','').replace('/System/Library/Extensions/PearlMetal.bundle','bundle')).replace('st.st_uid==0','st.st_uid==getuid()')
    (p/'test.c').write_text(source)
    subprocess.run(['cc','-std=gnu11','-O2','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(p/'test.c'),'-ldl','-o',str(p/'test')],check=True)
    for case in ['success','symlink','filedir','mode','info','executable','testfails']:
@@ -226,13 +226,13 @@ int main(int argc,char **argv){assert(argc==2);const char *mode=argv[1];
   print('PASS:real bundle writes/idempotence/conflicts/symlinks/modes and real dlopen selftest success/failure;no publication')
  def test_actual_signed_ios_bundle_and_exports(self):
   import json,hashlib,struct,math
-  folder=ROOT/'out/pearl/metal';record=json.loads((folder/'build.json').read_text());bundle=folder/'NativeMaliMetal.bundle'
+  folder=ROOT/'out/pearl/metal';record=json.loads((folder/'build.json').read_text());bundle=folder/'PearlMetal.bundle'
   self.assertTrue(record['success']);self.assertFalse(record['deployed']);self.assertFalse(record['hardware_verified'])
   for name,entry in record['plugin'].items():
    raw=(bundle/name).read_bytes();self.assertEqual(len(raw),entry['bytes']);self.assertEqual(hashlib.sha256(raw).hexdigest(),entry['sha256'])
   self.assertEqual(hashlib.sha256((ROOT/'build/pearl-metal/Plugin.mm').read_bytes()).hexdigest(),record['plugin_adapter_sha256'])
   self.assertEqual(hashlib.sha256((ROOT/'build/pearl-metal/phase.h').read_bytes()).hexdigest(),record['plugin_phase_header_sha256'])
-  data=(bundle/'NativeMaliMetal').read_bytes();magic,cpu,subtype,kind,count,size,flags,reserved=struct.unpack_from('<8I',data)
+  data=(bundle/'PearlMetal').read_bytes();magic,cpu,subtype,kind,count,size,flags,reserved=struct.unpack_from('<8I',data)
   self.assertEqual((magic,cpu,kind),(0xfeedfacf,0x100000c,8));self.assertTrue(flags&0x80)
   pos=32;signature=None;platform=None
   for _ in range(count):
@@ -254,8 +254,8 @@ int main(int argc,char **argv){assert(argc==2);const char *mode=argv[1];
   self.assertLessEqual(hashoffset+nslots*hashsize,total)
   for i in range(nslots):
    self.assertEqual(hashlib.sha256(data[i*(1<<shift):min((i+1)*(1<<shift),limit)]).digest(),directory[hashoffset+i*hashsize:hashoffset+(i+1)*hashsize])
-  exports=subprocess.check_output(['llvm-nm','-gU',str(bundle/'NativeMaliMetal')],text=True)
+  exports=subprocess.check_output(['llvm-nm','-gU',str(bundle/'PearlMetal')],text=True)
   self.assertEqual(sum(line.endswith(' _pearl_metal_selftest') for line in exports.splitlines()),1)
-  self.assertIn('_OBJC_CLASS_$_NativeMaliMetalDevice',exports)
+  self.assertIn('_OBJC_CLASS_$_PearlMetalDevice',exports)
   print('PASS:actual arm64 iOS16 Metal bundle,all code-signature pages,manifest hashes and discovery/selftest exports')
 if __name__=='__main__':unittest.main()

@@ -39,8 +39,8 @@ struct componentname {int cn_nameiop,cn_flags,cn_namelen,cn_pnlen;char *cn_namep
 #define VNODE_UPDATE_NAME 1
 #define VNODE_UPDATE_PARENT 2
 #define __DECONST(t,p) const_cast<t>(p)
-static const string dir="/System/Library/Extensions/NativeMaliMetal.bundle";
-static const string target=dir+"/NativeMaliMetal",stage=target+".pearl-coreimage-v5-stage";
+static const string dir="/System/Library/Extensions/PearlMetal.bundle";
+static const string target=dir+"/PearlMetal",stage=target+".pearl-coreimage-v5-stage";
 static const string backup=target+".pearl-coreimage-v5-original",marker=dir+"/.pearl-coreimage-v5-active";
 static map<string,Node *> paths;static vector<unique_ptr<Node>> nodes;
 static unsigned renames;static string fault;
