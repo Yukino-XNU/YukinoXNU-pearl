@@ -8,7 +8,8 @@
 #include <cstring>
 #include <vector>
 
-enum {YUKINO_FB_SWAP_REC_SIZE=0x46c,YUKINO_FB_LAYERS=4,YUKINO_FB_NOTIFY_VSYNC=5};
+enum {YUKINO_FB_SWAP_REC_SIZE=0x46c,YUKINO_FB_LAYERS=4,YUKINO_FB_NOTIFY_VSYNC=5,NSEC_PER_USEC=1000};
+#define __unused __attribute__((unused))
 struct OSObject {unsigned releases=0;void release(){++releases;}};
 struct IOService:OSObject {void free(){}};
 struct IOLock {unsigned depth=0;};
@@ -19,6 +20,7 @@ static void IOLockFree(IOLock *l){assert(l && !l->depth);}
 struct IOTimerEventSource:OSObject {
     uint64_t deadline=0;unsigned armed=0,cancelled=0;
     void wakeAtTime(uint64_t value){deadline=value;++armed;}
+    void setTimeoutUS(uint32_t value){wakeAtTime(value);}
     void cancelTimeout(){++cancelled;}
 };
 struct WorkLoop:OSObject {void removeEventSource(IOTimerEventSource *){}};
@@ -35,9 +37,10 @@ struct YukinoSurface:OSObject {
 };
 struct Buffer:OSObject {void *getBytesNoCopy(){return nullptr;}};
 #define OSSafeReleaseNULL(p) do {if(p){(p)->release();(p)=nullptr;}} while(0)
-static unsigned contiguous_frees,begin_calls,poll_calls,restore_calls,present_calls,last_present;
+static unsigned contiguous_frees,begin_calls,poll_calls,restore_calls,cancel_calls,present_calls,last_present;
 static uint64_t clock_now;
 static uint64_t mach_absolute_time(){return clock_now++;}
+static void clock_interval_to_absolutetime_interval(uint32_t value,uint32_t,uint64_t *time){*time=value;}
 static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns){*ns=t;}
 static void IOFreeContiguous(void *,size_t){++contiguous_frees;}
 static void IOLog(const char *,...){}
@@ -55,26 +58,38 @@ int pearl_display_scanout_begin(uint64_t from,uint64_t to,uint32_t,pearl_scanout
 {
     ++begin_calls;mock_report={};mock_report.generation=begin_calls;
     mock_report.from=from;mock_report.to=to;mock_report.phase=PEARL_SCANOUT_PENDING;
+    mock_report.period_us=16667;
     *r=mock_report;return PEARL_SCANOUT_WAITING;
 }
 int pearl_display_scanout_poll(pearl_scanout_report *r)
 {++poll_calls;*r=mock_report;return mock_result;}
 int pearl_display_scanout_restore(pearl_scanout_report *r)
 {++restore_calls;*r=mock_report;return mock_result;}
+int pearl_display_scanout_cancel(pearl_scanout_report *r)
+{
+    ++cancel_calls;
+    if(mock_report.phase==PEARL_SCANOUT_PENDING && !mock_report.touched){
+        mock_report.phase=PEARL_SCANOUT_FAILED;mock_report.error=PEARL_SCANOUT_ERROR_CANCELLED;
+        mock_result=PEARL_SCANOUT_REFUSED;*r=mock_report;return mock_result;
+    }
+    *r=mock_report;return mock_result;
+}
 
 struct AppleCLCD:IOService {
     struct ScanoutFrame {uintptr_t pixels;uint32_t stride,id;uint64_t begin,composed,scaled;} fPrepared{};
-    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL;
+    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0;
     uint32_t fWidth=1080,fHeight=2460,fRowBytes=4352;
-    uintptr_t fPixels=0,fBackPixels=0,fActivePhys=fPhys,fBackPhys=fBackStorePhys;
-    uint32_t fActivePitch=4352,fBackPitch=4352;
-    uint64_t fActiveBytes=0,fBackBytes=0;
-    void *fBackStore=nullptr;size_t fBackStoreSize=0;
-    YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSurface=nullptr;
+    uintptr_t fPixels=0,fBackPixels=0,fSparePixels=0,fActivePhys=fPhys,fBackPhys=fBackStorePhys,fSparePhys=0;
+    uint32_t fActivePitch=4352,fBackPitch=4352,fSparePitch=0;
+    uint64_t fActiveBytes=0,fBackBytes=0,fSpareBytes=0;
+    void *fBackStore=nullptr,*fSpareStore=nullptr;size_t fBackStoreSize=0,fSpareStoreSize=0;
+    YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSpare=nullptr,*fSurface=nullptr;
     Buffer *fScaled=nullptr,*fComposition=nullptr;
     IOLock *fLock=nullptr;Clients *fClients=nullptr;WorkLoop *fWorkLoop=nullptr;
-    IOTimerEventSource *fVsync=nullptr,*fScanoutTimer=nullptr;
-    bool fPageFlip=true,fPageFlipCandidate=true,fPageFlipProbed=true,fFlipPending=false;
+    IOTimerEventSource *fVsync=nullptr,*fScanoutTimer=nullptr,*fPresentTimer=nullptr;
+    uint32_t fPanelPeriodUs=0,fRequestedHz=0;
+    uint64_t fVsyncInterval=0,fNextVsync=0;
+    bool fPageFlip=true,fPageFlipCandidate=true,fPageFlipProbed=true,fFlipPending=false,fSpareReady=false;
     bool fScanoutRecovering=false,fScanoutQuarantined=false,fPowerOff=false,fConsolePaused=false;
     bool fDirty=false,fContentDirty=false,fTouchDebug=false;
     uint32_t fFlipId=0,fCompleted=0,fFadeStep=0,fFlushTicks=1;
@@ -86,22 +101,29 @@ struct AppleCLCD:IOService {
     uint8_t fPending[YUKINO_FB_SWAP_REC_SIZE]{};
     YukinoSurface *fPendingSurface[YUKINO_FB_LAYERS]{};
     bool scanoutBusy(void) const;
+    bool canStageSpare(void) const;
+    void stopBlitHelpers(void) {}
     bool copyToBack(const ScanoutFrame &);
+    bool copyToSpare(const ScanoutFrame &);
     bool prepareFlip(const ScanoutFrame &);
     void retireFlip(const pearl_scanout_report &);
-    void recoverScanout(void);
+    void recoverScanout(const pearl_scanout_report &);
     void complete(uint32_t);
     void free(void);
     static void scanoutFired(OSObject *,IOTimerEventSource *);
     static void vsyncFired(OSObject *,IOTimerEventSource *);
+    static void presentFired(OSObject *,IOTimerEventSource *);
+    void pumpPending(void);
+    void updateDisplayPeriod(uint32_t);
     void scheduleVsync(){fVsync->wakeAtTime(clock_now+16667);}
     bool touchOverlay(){return false;}
     void copyToScanout(const ScanoutFrame &,bool){assert(!scanoutBusy());assert(false && "unexpected fallback copy");}
     void present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &frame){
-        assert(!scanoutBusy());++present_calls;memcpy(&last_present,rec+0x50,4);
+        assert(!scanoutBusy() || canStageSpare());++present_calls;memcpy(&last_present,rec+0x50,4);
         if(frame[0])assert(frame[0]->displayUse==2 && frame[0]->refs==2);
     }
 };
+static AppleCLCD *gPearlDisplay;
 static uint32_t get32(const uint8_t *p,uint32_t offset){uint32_t x;memcpy(&x,p+offset,4);return x;}
 
 ACTUAL_FUNCTIONS
@@ -109,16 +131,16 @@ ACTUAL_FUNCTIONS
 struct Fixture {
     std::vector<unsigned char> front,back,source;
     YukinoSurface frontSurface,backSurface;
-    IOLock lock;Clients clients;WorkLoop workloop;IOTimerEventSource vsync,timer;
+    IOLock lock;Clients clients;WorkLoop workloop;IOTimerEventSource vsync,timer,presenter;
     AppleCLCD fb;
     Fixture():front(4352U*2460U,0x11),back(front.size(),0xa5),source(front.size(),0x42),
         frontSurface((uintptr_t)front.data()),backSurface((uintptr_t)back.data()) {
-        begin_calls=poll_calls=restore_calls=present_calls=last_present=contiguous_frees=0;
+        begin_calls=poll_calls=restore_calls=cancel_calls=present_calls=last_present=contiguous_frees=0;
         mock_result=PEARL_SCANOUT_WAITING;mock_report={};health_result=0;clock_now=10000;
         fb.fPixels=(uintptr_t)front.data();fb.fBackPixels=(uintptr_t)back.data();
         fb.fActiveBytes=fb.fBackBytes=fb.fBackStoreSize=front.size();fb.fBackStore=back.data();
         fb.fScanout=&frontSurface;fb.fBack=&backSurface;fb.fLock=&lock;fb.fClients=&clients;
-        fb.fWorkLoop=&workloop;fb.fVsync=&vsync;fb.fScanoutTimer=&timer;
+        fb.fWorkLoop=&workloop;fb.fVsync=&vsync;fb.fScanoutTimer=&timer;fb.fPresentTimer=&presenter;
         screenCapturePixels=fb.fPixels;
     }
     AppleCLCD::ScanoutFrame frame(unsigned id=10){return {(uintptr_t)source.data(),4352,id,1,2,3};}
@@ -149,7 +171,7 @@ int main()
         std::fill(f.source.begin(),f.source.end(),0x99);
         assert(!fb.prepareFlip(f.frame(11)) && f.back==saved && begin_calls==1);
         f.queued(12);auto *old=fb.fPendingSurface[0];assert(old->displayUse==1 && old->refs==1);
-        AppleCLCD::vsyncFired(&fb,&f.vsync);
+        AppleCLCD::presentFired(&fb,&f.presenter);
         assert(!present_calls && fb.fDirty && old->displayUse==1 && old->refs==1);
         f.queued(13);auto *latest=fb.fPendingSurface[0];
         mock_report.phase=PEARL_SCANOUT_SUBMITTED;mock_report.submitted_event=1;mock_report.touched=1;
@@ -161,7 +183,8 @@ int main()
         f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
         assert(!fb.scanoutBusy() && fb.fActivePhys==fb.fBackStorePhys && fb.fBackPhys==fb.fPhys);
         assert(fb.fCompleted==10 && fb.fFlips==1 && screenCapturePixels==(uintptr_t)f.back.data());
-        AppleCLCD::vsyncFired(&fb,&f.vsync);
+        assert(f.presenter.armed==1);
+        AppleCLCD::presentFired(&fb,&f.presenter);
         assert(present_calls==1 && last_present==13 && !fb.fDirty);
         assert(latest->displayUse==1 && latest->refs==1);
         assert(fb.prepareFlip(f.frame(14))); /* only now may old front be reused */
@@ -183,16 +206,89 @@ int main()
     {
         Fixture f;auto &fb=f.fb;assert(fb.prepareFlip(f.frame()));f.queued(15);fb.fPowerOff=true;
         AppleCLCD::vsyncFired(&fb,&f.vsync);
-        assert(restore_calls==1 && fb.fScanoutRecovering && fb.fFadeStep==0 && f.front[0]==0x11);
-        assert(fb.fCompleted==15 && !fb.copyToBack(f.frame()));
-        mock_result=PEARL_SCANOUT_RECOVERED;mock_report.phase=PEARL_SCANOUT_RESTORED;mock_report.touched=0;
-        AppleCLCD::scanoutFired(&fb,&f.timer);
-        assert(!fb.scanoutBusy() && !fb.fPageFlip && fb.fCompleted==15);
+        assert(cancel_calls==1 && !restore_calls && !fb.fScanoutRecovering && fb.fFadeStep==0 && f.front[0]==0x11);
+        assert(!fb.scanoutBusy() && fb.fPageFlip && fb.fCompleted==15);
         assert(fb.fBackPhys==fb.fBackStorePhys && fb.fBackPixels==(uintptr_t)f.back.data());
         assert(fb.fBackBytes==f.back.size() && screenCapturePixels==(uintptr_t)f.front.data());
         auto saved=f.back;AppleCLCD::vsyncFired(&fb,&f.vsync);
         assert(fb.fFadeStep==1 && f.back==saved); /* fade never touches pending/half buffers */
         fb.fPowerOff=false;AppleCLCD::vsyncFired(&fb,&f.vsync);assert(last_present==15);
+        assert(fb.prepareFlip(f.frame(16)));
+        f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fFlips==1 && fb.fActivePhys==fb.fBackStorePhys);
+        fb.free();assert(contiguous_frees==0 && !f.backSurface.releases);
+    }
+    {
+        Fixture f;auto &fb=f.fb;
+        assert(fb.prepareFlip(f.frame()));f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fActivePhys==fb.fBackStorePhys && screenCapturePixels==(uintptr_t)f.back.data());
+        for(unsigned i=0;i<12;++i){
+            assert(fb.prepareFlip(f.frame(20+i)));
+            auto current=f.back;fb.fPowerOff=true;
+            AppleCLCD::scanoutFired(&fb,&f.timer);
+            assert(!fb.scanoutBusy() && !fb.fScanoutQuarantined && fb.fPageFlip);
+            assert(fb.fCompleted==20+i && fb.fActivePhys==fb.fBackStorePhys);
+            assert(screenCapturePixels==(uintptr_t)f.back.data() && f.back==current && !restore_calls);
+            fb.fPowerOff=false;
+        }
+        assert(cancel_calls==12);fb.free();assert(!contiguous_frees);
+    }
+    {
+        Fixture f;auto &fb=f.fb;assert(fb.prepareFlip(f.frame(33)));
+        mock_report.phase=PEARL_SCANOUT_SUBMITTED;mock_report.touched=1;
+        auto saved=f.back;fb.fPowerOff=true;
+        for(unsigned i=0;i<8;++i){AppleCLCD::scanoutFired(&fb,&f.timer);}
+        assert(cancel_calls==8 && !restore_calls && !poll_calls);
+        assert(fb.fFlipPending && !fb.fScanoutRecovering && !fb.fScanoutQuarantined && f.back==saved);
+        fb.fPowerOff=false;f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fFlips==1 && !fb.scanoutBusy() && fb.fActivePhys==fb.fBackStorePhys);
+        fb.free();assert(!contiguous_frees);
+    }
+    {
+        Fixture f;auto &fb=f.fb;assert(fb.prepareFlip(f.frame()));
+        f.queued(16);
+        mock_report.phase=PEARL_SCANOUT_RESTORED;mock_report.error=PEARL_SCANOUT_ERROR_TIMEOUT;
+        mock_result=PEARL_SCANOUT_RECOVERED;
+        AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(!fb.scanoutBusy() && fb.fPageFlip && fb.fPageFlipCandidate);
+        assert(fb.fPixels==(uintptr_t)f.front.data() && f.front[0]==0x11);
+        AppleCLCD::vsyncFired(&fb,&f.vsync);
+        assert(last_present==16 && !fb.fDirty);
+        assert(fb.prepareFlip(f.frame(16)) && f.front[0]==0x11);
+        f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fFlips==1 && fb.fActivePhys==fb.fBackStorePhys);
+        fb.free();assert(!contiguous_frees && !f.backSurface.releases);
+    }
+    {
+        /* A health-triggered restore disables the enable bit temporarily,
+         * but must retain the ability to resume private-buffer flips. */
+        Fixture f;auto &fb=f.fb;
+        for(unsigned cycle=0;cycle<3;++cycle){
+            assert(fb.prepareFlip(f.frame(40+cycle)));f.observed();
+            health_result=1;mock_result=PEARL_SCANOUT_WAITING;
+            fb.retireFlip(mock_report);
+            assert(!fb.fPageFlip && fb.fPageFlipCandidate && fb.fScanoutRecovering);
+            assert(fb.scanoutBusy() && !fb.fFlips && restore_calls==cycle+1);
+            mock_report.phase=PEARL_SCANOUT_RESTORED;
+            mock_report.error=PEARL_SCANOUT_ERROR_CANCELLED;
+            mock_result=PEARL_SCANOUT_RECOVERED;health_result=0;
+            AppleCLCD::scanoutFired(&fb,&f.timer);
+            assert(!fb.scanoutBusy() && fb.fPageFlip && fb.fPageFlipCandidate);
+            assert(fb.fActivePhys==fb.fPhys && fb.fBackPhys==fb.fBackStorePhys);
+            assert(f.front[0]==0x11 && fb.fFlipRecoveries==cycle+1);
+        }
+        assert(fb.prepareFlip(f.frame(44)));f.observed();
+        AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fFlips==1 && fb.fActivePhys==fb.fBackStorePhys);
+        assert(screenCapturePixels==(uintptr_t)f.back.data() && f.front[0]==0x11);
+        fb.free();assert(!contiguous_frees);
+    }
+    {
+        Fixture f;auto &fb=f.fb;assert(fb.prepareFlip(f.frame()));
+        mock_report.phase=PEARL_SCANOUT_RESTORED;mock_report.error=PEARL_SCANOUT_ERROR_IO;
+        mock_result=PEARL_SCANOUT_RECOVERED;
+        AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(!fb.scanoutBusy() && !fb.fPageFlip && !fb.fPageFlipCandidate);
         fb.free();assert(contiguous_frees==1 && f.backSurface.releases==1);
     }
     {
@@ -213,5 +309,47 @@ int main()
     {
         Fixture f;f.fb.free();assert(contiguous_frees==1 && !restore_calls);
     }
-    puts("AppleCLCD production lifecycle: no pending overwrite, retained/coalesced surfaces, fresh retirement/screenshot, monotonic cancellation, full-size recovery and teardown pinning PASS");
+    {
+        Fixture f;auto &fb=f.fb;
+        fb.updateDisplayPeriod(16667);
+        assert(fb.fVsyncInterval==16667 && fb.fVblankPollInterval==500);
+        fb.updateDisplayPeriod(11112);
+        assert(fb.fVsyncInterval==11112 && fb.fVblankPollInterval==50);
+        fb.updateDisplayPeriod(0);
+        assert(fb.fVsyncInterval==11112);
+        fb.fRequestedHz=30;fb.updateDisplayPeriod(16667);
+        assert(fb.fFlushTicks==2);
+        f.queued(17);AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(fb.fDirty && !present_calls);
+        fb.fRequestedHz=0;fb.updateDisplayPeriod(11112);fb.fPowerOff=true;
+        AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(fb.fDirty && !present_calls);
+        fb.fPowerOff=false;AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(!fb.fDirty && last_present==17);
+        fb.free();
+    }
+    {
+        /* Pipelined triple buffering: stage into fSpare while fBack flip is in
+         * flight, launch immediately on retirement, and retain active spare on free. */
+        Fixture f;auto &fb=f.fb;
+        std::vector<unsigned char> spare(f.front.size(),0x77);
+        YukinoSurface spareSurface((uintptr_t)spare.data());
+        fb.fSpare=&spareSurface;fb.fSpareStore=spare.data();fb.fSpareStoreSize=spare.size();
+        fb.fSpareStorePhys=0x56000000ULL;fb.fSparePhys=fb.fSpareStorePhys;
+        fb.fSparePixels=(uintptr_t)spare.data();fb.fSparePitch=4352;fb.fSpareBytes=spare.size();
+        assert(fb.prepareFlip(f.frame(50)) && fb.fFlipPending && fb.canStageSpare());
+        std::fill(f.source.begin(),f.source.end(),0x88);
+        assert(fb.copyToSpare(f.frame(51)) && fb.fSpareReady && !fb.canStageSpare());
+        assert(fb.fCompleted==51 && spare[0]==0x88 && f.back[0]==0x42 && f.front[0]==0x11);
+        f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fFlips==1 && fb.fActivePhys==fb.fBackStorePhys && fb.fFlipPending);
+        assert(fb.fBackPhys==fb.fSpareStorePhys && fb.fSparePhys==fb.fPhys && !fb.fSpareReady);
+        assert(begin_calls==2);
+        mock_report.from=fb.fActivePhys;mock_report.to=fb.fBackPhys;f.observed();
+        AppleCLCD::scanoutFired(&fb,&f.timer);
+        assert(fb.fFlips==2 && fb.fActivePhys==fb.fSpareStorePhys && !fb.fFlipPending);
+        assert(screenCapturePixels==(uintptr_t)spare.data());
+        fb.free();assert(contiguous_frees==1 && f.backSurface.releases==1 && !spareSurface.releases);
+    }
+    puts("AppleCLCD production lifecycle: no pending overwrite, retained/coalesced surfaces, fresh retirement/screenshot, monotonic cancellation, triple-buffer pipeline, full-size recovery and teardown pinning PASS");
 }

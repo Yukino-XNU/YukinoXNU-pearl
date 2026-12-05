@@ -24,5 +24,13 @@ int lk_fb_xr10_vector_supported(void);
 int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *dst,lk_u64 src,lk_u64 src_size,
                               lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
                               int dx,int dy,int dw,int dh);
+int lk_fb_convert_xr10_scaled_rows(const struct lk_framebuffer *dst,lk_u64 src,lk_u64 src_size,
+                                   lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
+                                   int dx,int dy,int dw,int dh,int y_begin,int y_end);
+void lk_fb_xr10_prepare_maps(lk_u32 sw,lk_u32 sh,int dx,int dy,int dw,int dh,
+                             lk_u32 width,lk_u32 height);
 int lk_fb_blit_scaled(const struct lk_framebuffer *dst,const struct lk_framebuffer *src,
                      int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend);
+int lk_fb_blit_scaled_rows(const struct lk_framebuffer *dst,const struct lk_framebuffer *src,
+                           int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend,
+                           int y_begin,int y_end);

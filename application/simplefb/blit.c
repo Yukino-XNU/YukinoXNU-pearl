@@ -75,6 +75,24 @@ static unsigned build_opaque_runs(struct opaque_run *runs, unsigned capacity,
 
 static void copy_opaque_run(lk_u32 *target, const lk_u32 *source, unsigned length)
 {
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+    /* The native framebuffer workloop can use caller-saved SIMD registers.
+     * Bitwise operations leave FP status untouched. */
+    unsigned blocks = length / 4;
+    if (blocks) {
+        __asm__ volatile(
+            "movi v1.4s, #255, lsl #24\n"
+            "1:\n"
+            "ldr q0, [%[source]], #16\n"
+            "orr v0.16b, v0.16b, v1.16b\n"
+            "str q0, [%[target]], #16\n"
+            "subs %w[blocks], %w[blocks], #1\n"
+            "b.ne 1b\n"
+            : [source] "+&r"(source), [target] "+&r"(target), [blocks] "+&r"(blocks)
+            : : "v0", "v1", "cc", "memory");
+        length &= 3;
+    }
+#else
     /* Independent adjacent words let the integer-only kernel use paired
      * loads and stores. Each pixel still gets the expected opaque alpha. */
     while (length >= 4) {
@@ -86,14 +104,15 @@ static void copy_opaque_run(lk_u32 *target, const lk_u32 *source, unsigned lengt
         target += 4;
         length -= 4;
     }
+#endif
     for (unsigned x = 0; x < length; ++x)
         target[x] = source[x] | 0xff000000U;
 }
 
-int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
-                     int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend)
+int lk_fb_blit_scaled_rows(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
+                           int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend,
+                           int y_begin,int y_end)
 {
-    if(sw==dw && sh==dh)return lk_fb_blit(d,s,sx,sy,dx,dy,dw,dh,blend);
     if(!valid(d) || !valid(s))return -1;
     if(d->base<s->base+s->size && s->base<d->base+d->size)return -1;
     if(sw<=0 || sh<=0 || dw<=0 || dh<=0)return 0;
@@ -101,7 +120,11 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer
     long long right=(long long)dx+dw,bottom=(long long)dy+dh;
     if(right>d->width)right=d->width;
     if(bottom>d->height)bottom=d->height;
+    if(y_begin>top)top=y_begin;
+    if(y_end<bottom)bottom=y_end;
     if(right<=left || bottom<=top)return 0;
+    if(sw==dw && sh==dh)
+        return lk_fb_blit(d,s,sx,sy+(int)(top-dy),dx,(int)top,dw,(int)(bottom-top),blend);
     int reverse=(s->format==LK_PIXEL_XBGR8888 || s->format==LK_PIXEL_ABGR8888) !=
                 (d->format==LK_PIXEL_XBGR8888 || d->format==LK_PIXEL_ABGR8888);
     int alpha=blend && (s->format==LK_PIXEL_ARGB8888 || s->format==LK_PIXEL_ABGR8888),changed=0;
@@ -170,6 +193,13 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer
         }
     }
     return changed;
+}
+
+int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
+                     int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend)
+{
+    if(!d)return -1;
+    return lk_fb_blit_scaled_rows(d,s,sx,sy,sw,sh,dx,dy,dw,dh,blend,0,(int)d->height);
 }
 
 static unsigned xr10_to_8(lk_u32 code)
@@ -324,9 +354,17 @@ xr10_build_maps(lk_u32 sw,lk_u32 sh,int dx,int dy,int dw,int dh,
     return 1;
 }
 
-int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size,
-                              lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
-                              int dx,int dy,int dw,int dh)
+void lk_fb_xr10_prepare_maps(lk_u32 sw,lk_u32 sh,int dx,int dy,int dw,int dh,
+                             lk_u32 width,lk_u32 height)
+{
+    (void)xr10_lookup();
+    if(sw && sh && dw>0 && dh>0)
+        (void)xr10_build_maps(sw,sh,dx,dy,dw,dh,width,height);
+}
+
+int lk_fb_convert_xr10_scaled_rows(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size,
+                                   lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
+                                   int dx,int dy,int dw,int dh,int y_begin,int y_end)
 {
     if(!valid(d) || !src || !sw || !sh || sw>16384 || sh>16384 ||
        (d->format!=LK_PIXEL_XRGB8888 && d->format!=LK_PIXEL_ARGB8888) ||
@@ -337,11 +375,15 @@ int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *d,lk_u64 src,lk_u64 s
     long long right=(long long)dx+dw,bottom=(long long)dy+dh;
     if(right>d->width)right=d->width;
     if(bottom>d->height)bottom=d->height;
+    int full_frame=(left==0 && top==0 && right==(long long)d->width && bottom==(long long)d->height);
+    if(y_begin>top)top=y_begin;
+    if(y_end<bottom)bottom=y_end;
     if(right<=left || bottom<=top)return 0;
     const unsigned char *lut=xr10_lookup();
-    if(left==0 && top==0 && right==(long long)d->width && bottom==(long long)d->height &&
-       xr10_build_maps(sw,sh,dx,dy,dw,dh,d->width,d->height)){
-        for(lk_u32 y=0;y<d->height;++y){
+    if(full_frame && xr10_map_valid && xr10_map_dx==dx && xr10_map_dy==dy &&
+       xr10_map_dw==dw && xr10_map_dh==dh && xr10_map_sw==sw && xr10_map_sh==sh &&
+       xr10_map_width==d->width && xr10_map_height==d->height){
+        for(lk_u32 y=(lk_u32)top;y<(lk_u32)bottom;++y){
             const lk_u32 *in=(const void *)(lk_uptr)(src+(lk_u64)xr10_ymap[y]*src_stride);
             lk_u32 *out=(void *)(lk_uptr)(d->base+(lk_u64)y*d->stride);
 #if defined(__aarch64__) && defined(LK_XR10_NEON)
@@ -391,4 +433,13 @@ int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *d,lk_u64 src,lk_u64 s
         }
     }
     return (int)changed;
+}
+
+int lk_fb_convert_xr10_scaled(const struct lk_framebuffer *d,lk_u64 src,lk_u64 src_size,
+                              lk_u32 src_stride,lk_u32 sw,lk_u32 sh,
+                              int dx,int dy,int dw,int dh)
+{
+    if(!d)return -1;
+    lk_fb_xr10_prepare_maps(sw,sh,dx,dy,dw,dh,d->width,d->height);
+    return lk_fb_convert_xr10_scaled_rows(d,src,src_size,src_stride,sw,sh,dx,dy,dw,dh,0,(int)d->height);
 }

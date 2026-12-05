@@ -82,7 +82,8 @@ class Xr10ConvertTests(unittest.TestCase):
         self.assertIn('#define YUKINO_FB_FORMAT_B3A8            0x62336138', fb)
         self.assertIn('surface->pixelFormat==YUKINO_FB_FORMAT_B3A8 && surface->planeCount==2', body)
         self.assertIn('lk_fb_convert_xr10(&dst,address+start', body)
-        self.assertIn('lk_fb_convert_xr10_scaled(&scaled,address+start', body)
+        self.assertIn('lk_fb_convert_xr10_scaled_rows(', fb)
+        self.assertIn('job.isXr10 = true;', body)
         # Checked before the BGRA path, which skips planar surfaces.
         self.assertLess(body.index('YUKINO_FB_FORMAT_B3A8'), body.index('!surface->planeCount'))
 

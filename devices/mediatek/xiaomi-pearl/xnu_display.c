@@ -69,19 +69,29 @@ static int write32(lk_u64 base, lk_u32 offset, lk_u32 value)
     return -1;
 }
 
-/* Called by the serialized framebuffer workloop. Both OVL fetches and both
- * RDMA outputs must have reached the active height. This only identifies the
- * blanking interval; the presenter must detect its leading edge. */
-int pearl_display_scanout_blank(void)
+static int scanout_lines(lk_u32 lines[4])
 {
     struct pearl_display_timing sample;
-    const lk_u32 height=2460;
     if (pearl_display_timing_capture(read32,&scanout_mappings,&sample) ||
         !sample.stable || sample.dsi_state!=PEARL_DISP_COMPLETE ||
         sample.dsi_mode!=1 || sample.rdma_line_valid_mask!=3 ||
         (sample.ovl_roi_valid_mask&0xaU)!=0xaU) return -1;
 
+    lines[0]=(sample.ovl_roi[1]>>16)&0x1fffU;
+    lines[1]=(sample.ovl_roi[3]>>16)&0x1fffU;
+    lines[2]=sample.rdma_out_line[0];
+    lines[3]=sample.rdma_out_line[1];
+    for (unsigned i=0;i<4;++i)
+        if (lines[i]>PEARL_SCANOUT_HEIGHT) return -1;
+    return 0;
+}
+
+/* Both OVL fetches and both RDMA outputs must have reached active height.
+ * This identifies blanking; the presenter must detect its leading edge. */
+int pearl_display_scanout_blank(void)
+{
     lk_u32 con, mode, vsa, vbp, vfp, vact, hfp;
+    lk_u32 lines[4];
     if (read32(&scanout_mappings,0x14017000,0x10,&con) ||
         read32(&scanout_mappings,0x14017000,0x14,&mode) ||
         read32(&scanout_mappings,0x14017000,0x20,&vsa) ||
@@ -89,13 +99,11 @@ int pearl_display_scanout_blank(void)
         read32(&scanout_mappings,0x14017000,0x28,&vfp) ||
         read32(&scanout_mappings,0x14017000,0x2c,&vact) ||
         read32(&scanout_mappings,0x14017000,0x58,&hfp) ||
-        !pearl_scanout_period_us(con,mode,vsa,vbp,vfp,vact,hfp)) return -1;
-
-    lk_u32 left=(sample.ovl_roi[1]>>16)&0x1fffU;
-    lk_u32 right=(sample.ovl_roi[3]>>16)&0x1fffU;
-    lk_u32 out0=sample.rdma_out_line[0],out1=sample.rdma_out_line[1];
-    if (left>height || right>height || out0>height || out1>height) return -1;
-    return left==height && right==height && out0==height && out1==height;
+        !pearl_scanout_period_us(con,mode,vsa,vbp,vfp,vact,hfp) ||
+        scanout_lines(lines)) return -1;
+    for (unsigned i=0;i<4;++i)
+        if (lines[i]!=PEARL_SCANOUT_HEIGHT) return 0;
+    return 1;
 }
 
 /* The panel is driven by two OVL blocks on the DSI0 pipe (dual pipe).
@@ -355,6 +363,9 @@ int pearl_display_scanout_query(lk_u64 physical, struct pearl_display_scanout *i
     }
     candidate.physical = physical;
     candidate.original_physical = physical;
+    int vblank_gate = 0;
+    PE_parse_boot_argn("fb-vblank-gate", &vblank_gate, sizeof(vblank_gate));
+    candidate.shadow_latch = vblank_gate == 1 ? 0U : 1U;
     scanout_flip = candidate;
     *info = found;
     return 0;
@@ -380,8 +391,25 @@ static int scanout_blank(void *context)
     return pearl_display_scanout_blank();
 }
 
+static int scanout_active(void *context)
+{
+    (void)context;
+    lk_u32 lines[4];
+    if (scanout_lines(lines)) return -1;
+    /* A wrapped counter alone can be a reset during blank. Require pixels
+     * to have reached RDMA output on both sides, with both OVLs in-frame. */
+    for (unsigned i=0;i<4;++i)
+        if (!lines[i] || lines[i]>=PEARL_SCANOUT_HEIGHT) return 0;
+    return 1;
+}
+
 static const struct pearl_scanout_ops scanout_ops = {
-    read32, scanout_write, scanout_now_ns, scanout_blank, &scanout_mappings
+    .read = read32,
+    .write = scanout_write,
+    .now_ns = scanout_now_ns,
+    .blank = scanout_blank,
+    .context = &scanout_mappings,
+    .active = scanout_active,
 };
 
 static lk_u32 scanout_period_us(void)
@@ -442,9 +470,15 @@ int pearl_display_scanout_restore(struct pearl_scanout_report *out)
     return scanout_report(pearl_scanout_restore(&scanout_flip, &scanout_ops), out);
 }
 
+int pearl_display_scanout_cancel(struct pearl_scanout_report *out)
+{
+    return scanout_report(pearl_scanout_cancel(&scanout_flip, &scanout_ops), out);
+}
+
 int pearl_display_scanout_health(void)
 {
     int bad = 0;
+    static unsigned reports;
     /* The one-time preparation discards inherited underflow status. Check
      * only our active planes, once per genuinely observed presented frame. */
     for (unsigned i = 0; i < scanout_flip.count; ++i) {
@@ -456,44 +490,137 @@ int pearl_display_scanout_health(void)
         lk_u32 owned = status & PEARL_OVL_UNDERFLOW;
         if (!owned) continue;
         bad = 1;
+        if (reports++ < 8)
+            printf("YukinoXNU: DISP HEALTH gen=%llu base=%llx layer=%u status=%08x underflow=%08x\n",
+                (unsigned long long)scanout_flip.report.generation,
+                (unsigned long long)p->base,p->layer,status,owned);
         if (write32_scanout(p->base,PEARL_OVL_INTSTA,~owned)) return -1;
     }
     return bad;
 }
 
-/* Stage A1: 60 -> 90 Hz is a pure VFP change on this panel.  Do not touch
- * DCS, PLL/clock, DSC, OVL, RDMA or MUTEX here.  One write per boot, and only
- * after every inherited 60 Hz timing field matches.  A failed precondition
- * leaves the panel at 60 Hz. */
-static void pearl_display_apply_boot_refresh(void)
+static int dsi_poll_idle(lk_u64 base, unsigned timeout_us)
+{
+    lk_u32 sta = 0;
+    lk_u64 start = mach_absolute_time();
+    for (unsigned iter = 0; iter < 500000; ++iter) {
+        if (read32(NULL, base, 0x0c, &sta)) return -1;
+        if (!(sta & 0x80000000U)) return 0;
+        uint64_t elapsed_ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed_ns);
+        if (elapsed_ns >= (uint64_t)timeout_us * 1000ULL) break;
+    }
+    return -1;
+}
+
+static int dsi_send_dcs2(lk_u64 base, unsigned char cmd, unsigned char param)
+{
+    /* MT6895 DSI CMDQ short write with 1 param (mtk_dsi_cmdq_gce, mtk_dsi.c:4700):
+     *   DSI_CMDQ0 (0xd00) = (param << 24) | (cmd << 16) | (0x15 << 8) | SHORT_PACKET(0)
+     *   DSI_CMDQ_SIZE (0x60) = CMDQ_SIZE(1) | CMDQ_SIZE_SEL(BIT(15)) = 0x8001 */
+    lk_u32 word = ((lk_u32)param << 24) | ((lk_u32)cmd << 16) | (0x15U << 8);
+    if (dsi_poll_idle(base, 50000)) return -1;
+    if (write32(base, 0xd00, word) ||
+        write32(base, 0x60, 0x8001U) ||
+        write32(base, 0x00, 0U) ||
+        write32(base, 0x00, 1U)) return -1;
+    return dsi_poll_idle(base, 50000);
+}
+
+/* Stage A1 (phz=90): pure VFP change (1330 -> 60), no DCS/stop/start.
+ * Stage B1 (phz=120): vendor MT6895 HFP+DCS sequence (mtk_dsi_vdo_timing_change):
+ *   stop VDO -> poll idle -> VFP=60, HFP=380 -> DCS FF 25 / FB 01 / 18 21 /
+ *   FF 10 / FB 01 -> start VDO + dual-pipe MUTEX_EN(0) + DSI_START=1.
+ * Same DSI PLL (1100/550) and identical DSC params; one attempt per boot. */
+int pearl_display_apply_boot_refresh(void)
 {
     static lk_u32 attempted;
     int hz = 0;
-    if (!PE_parse_boot_argn("panel-hz", &hz, sizeof(hz)) || hz != 90) return;
-    if (__atomic_exchange_n(&attempted, 1, __ATOMIC_ACQ_REL)) return;
+    if (!PE_parse_boot_argn("panel-hz", &hz, sizeof(hz)) &&
+        !PE_parse_boot_argn("phz", &hz, sizeof(hz))) return 0;
+    if (hz != 90 && hz != 120) return 0;
+    if (__atomic_exchange_n(&attempted, 1, __ATOMIC_ACQ_REL)) return 0;
 
     const lk_u64 base = 0x14017000;
-    lk_u32 con, mode, vsa, vbp, vfp, vact, hfp;
+    lk_u32 con, mode, vsa, vbp, vfp, vact, hsa, hbp, hfp;
     if (read32(NULL, base, 0x10, &con) || read32(NULL, base, 0x14, &mode) ||
         read32(NULL, base, 0x20, &vsa) || read32(NULL, base, 0x24, &vbp) ||
         read32(NULL, base, 0x28, &vfp) || read32(NULL, base, 0x2c, &vact) ||
+        read32(NULL, base, 0x50, &hsa) || read32(NULL, base, 0x54, &hbp) ||
         read32(NULL, base, 0x58, &hfp)) {
-        printf("PearlPanel: 90Hz read failed; staying at 60Hz\n");
-        return;
+        printf("PearlPanel: %dHz read failed; staying at 60Hz\n", hz);
+        return 0;
     }
-    if (!(con & 2) || mode != 1 || vsa != 8 || vbp != 12 ||
-        vfp != 1330 || vact != 2460 || hfp != 972) {
-        printf("PearlPanel: 90Hz precondition mismatch con=%08x mode=%u vsa=%u vbp=%u vfp=%u vact=%u hfp=%u; staying at 60Hz\n",
-            con, mode, vsa, vbp, vfp, vact, hfp);
-        return;
+    if (!((con & 7U) == 2U || con == 0x01000000U) || mode != 1 ||
+        vsa != 8 || vbp != 12 || vfp != 1330 || vact != 2460 ||
+        hsa != 20 || hbp != 28 || hfp != 972) {
+        printf("PearlPanel: %dHz precondition mismatch con=%08x mode=%u vsa=%u vbp=%u vfp=%u vact=%u hsa=%u hbp=%u hfp=%u; staying at 60Hz\n",
+            hz, con, mode, vsa, vbp, vfp, vact, hsa, hbp, hfp);
+        return 0;
     }
-    if (write32(base, 0x28, 60)) {
-        printf("PearlPanel: 90Hz VFP write failed; staying at 60Hz\n");
-        return;
+    if (hz == 90) {
+        if (write32(base, 0x28, 60)) {
+            printf("PearlPanel: 90Hz VFP write failed; staying at 60Hz\n");
+            return 0;
+        }
+        lk_u32 after = 0;
+        read32(NULL, base, 0x28, &after);
+        printf("PearlPanel: 90Hz VFP %u -> %u (DSI timing only)\n", vfp, after);
+        return after == 60 ? 90 : 0;
     }
-    lk_u32 after = 0;
-    read32(NULL, base, 0x28, &after);
-    printf("PearlPanel: 90Hz VFP %u -> %u (DSI timing only)\n", vfp, after);
+
+    /* Wait briefly for VFP blanking boundary before stopping video mode. */
+    lk_u32 dbg7 = 0;
+    lk_u64 vfp_start = mach_absolute_time();
+    for (unsigned i = 0; i < 250000; ++i) {
+        if (!read32(NULL, base, 0x164, &dbg7) && (dbg7 & (1U << 12))) break;
+        uint64_t elapsed_ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - vfp_start, &elapsed_ns);
+        if (elapsed_ns >= 25000000ULL) break;
+    }
+    if (write32(base, 0x14, 0U) || write32(base, 0x00, 0U) ||
+        dsi_poll_idle(base, 50000)) {
+        printf("PearlPanel: 120Hz stop VDO timed out; restoring 60Hz\n");
+        (void)write32(base, 0x14, 1U);
+        (void)write32(base, 0x00, 1U);
+        return 0;
+    }
+    static const unsigned char dcs120[5][2] = {
+        {0xff, 0x25}, {0xfb, 0x01}, {0x18, 0x21}, {0xff, 0x10}, {0xfb, 0x01},
+    };
+    unsigned sent = 0;
+    int dcs_err = 0;
+    if (write32(base, 0x28, 60U) || write32(base, 0x58, 380U)) {
+        dcs_err = -1;
+    } else {
+        for (unsigned i = 0; i < 5; ++i) {
+            if (dsi_send_dcs2(base, dcs120[i][0], dcs120[i][1])) {
+                dcs_err = -2;
+                break;
+            }
+            ++sent;
+        }
+    }
+    if (dcs_err) {
+        /* Roll back timings to 60Hz before restarting VDO. */
+        (void)write32(base, 0x28, 1330U);
+        (void)write32(base, 0x58, 972U);
+    }
+    (void)write32(base, 0x00, 0U);
+    (void)write32(base, 0x14, 1U);
+    (void)write32(0x14001000ULL, 0x20, 1U);
+    (void)write32(0x14401000ULL, 0x20, 1U);
+    (void)write32(base, 0x00, 1U);
+
+    lk_u32 after_vfp = 0, after_hfp = 0, sta = 0, gmc0 = 0, gmc1 = 0;
+    read32(NULL, base, 0x28, &after_vfp);
+    read32(NULL, base, 0x58, &after_hfp);
+    read32(NULL, base, 0x0c, &sta);
+    read32(NULL, 0x14006000ULL, 0x30, &gmc0);
+    read32(NULL, 0x14406000ULL, 0x30, &gmc1);
+    printf("PearlPanel: 120Hz VFP %u->%u HFP %u->%u DCS=%u/5 err=%d intsta=%08x rdma_gmc=%08x/%08x\n",
+        vfp, after_vfp, hfp, after_hfp, sent, dcs_err, sta, gmc0, gmc1);
+    return (!dcs_err && after_vfp == 60 && after_hfp == 380) ? 120 : 0;
 }
 
 static void timing_schedule(unsigned usec)

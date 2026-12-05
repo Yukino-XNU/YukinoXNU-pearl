@@ -26,8 +26,9 @@ class ScanoutLifetimeTests(unittest.TestCase):
     def test_actual_framebuffer_ownership(self):
         source = (ROOT / 'application/xnu/kernel_framebuffer.cpp').read_text()
         functions = '\n'.join(method(source, name) for name in (
-            'scanoutBusy', 'copyToBack', 'prepareFlip', 'complete',
+            'scanoutBusy', 'canStageSpare', 'copyToBack', 'copyToSpare', 'prepareFlip', 'complete',
             'recoverScanout', 'retireFlip', 'scanoutFired', 'vsyncFired', 'free',
+            'updateDisplayPeriod', 'pumpPending', 'presentFired',
         ))
         harness = (ROOT / 'build/tests/pearl_scanout_lifetime_test.cpp').read_text()
         with tempfile.TemporaryDirectory() as directory:

@@ -18,7 +18,12 @@ lk_u32 pearl_scanout_period_us(lk_u32 con, lk_u32 mode, lk_u32 vsa,
      * active fetch/blank and independently acknowledged EOFs gate writes. */
     if (((con & 7U) != 2U && con != 0x01000000U) || con == 0xffffffffU ||
         mode != 1U || vsa != 8U || vbp != 12U ||
-        vact != PEARL_SCANOUT_HEIGHT || hfp != 972U || vfp > 5160U) return 0;
+        vact != PEARL_SCANOUT_HEIGHT) return 0;
+
+    /* Stock 120 Hz uses its own horizontal timing and clock. This is the
+     * nominal period of an inherited mode, not an EOF interval measurement. */
+    if (hfp == 380U && vfp == 60U) return 8334U;
+    if (hfp != 972U || vfp > 5160U) return 0;
     lk_u32 lines = vsa + vbp + vfp + vact;
     return (lk_u32)(((lk_u64)lines * 1000000ULL + 228599U) / 228600ULL);
 }
@@ -30,8 +35,11 @@ static int valid_ops(const struct pearl_scanout_ops *ops)
 
 static lk_u64 frame_limit(const struct pearl_scanout_transaction *t)
 {
-    /* Three frame periods allow timer/workloop jitter, bounded to 100 ms. */
+    /* Allow at least 50 ms (3 frames at 60 Hz, 4.5 at 90 Hz, 6 at 120 Hz)
+     * so high-refresh narrow VFP blanking windows during wake/load do not
+     * spuriously time out and quarantine scanout. Bounded to 100 ms. */
     lk_u64 ns = (lk_u64)t->report.period_us * 3000ULL;
+    if (ns < 50000000ULL) ns = 50000000ULL;
     return ns > 100000000ULL ? 100000000ULL : ns;
 }
 
@@ -100,6 +108,7 @@ static int request_restore(struct pearl_scanout_transaction *t,
 {
     t->report.error = error;
     t->report.phase = PEARL_SCANOUT_RESTORE_PENDING;
+    t->paused = 0;
     t->deadline_ns = ops->now_ns(ops->context) + frame_limit(t);
     t->result = PEARL_SCANOUT_WAITING;
     /* Discard everything that could predate restoration. */
@@ -126,6 +135,8 @@ int pearl_scanout_begin(struct pearl_scanout_transaction *t,
     report.started_ns = ops->now_ns(ops->context);
     report.period_us = period_us;
     t->report = report;
+    t->paused = 0;
+    t->shadow_submitted = 0;
     t->result = PEARL_SCANOUT_WAITING;
     if (!t->count || t->count > PEARL_SCANOUT_PLANES || from != t->physical ||
         !to || from == to || (to & 0xfU) || pitch < PEARL_SCANOUT_WIDTH * 4U ||
@@ -145,8 +156,12 @@ int pearl_scanout_begin(struct pearl_scanout_transaction *t,
     return PEARL_SCANOUT_WAITING;
 }
 
+/* Return 1 if blank closed before any stores, or a negative error if the
+ * operation failed. Readback may continue into active scanout. When
+ * require_blank is 0, target OVL address registers are hardware shadow-buffered
+ * and latch cleanly at the next VSync without waiting for the narrow VFP window. */
 static int program_planes(struct pearl_scanout_transaction *t,
-    const struct pearl_scanout_ops *ops, int restoring)
+    const struct pearl_scanout_ops *ops, int restoring, int require_blank)
 {
     lk_u32 high[PEARL_SCANOUT_PLANES], pitch_high[PEARL_SCANOUT_PLANES];
     lk_u32 pitch_low[PEARL_SCANOUT_PLANES];
@@ -158,20 +173,22 @@ static int program_planes(struct pearl_scanout_transaction *t,
             ops->read(ops->context, p->base, OVL_PITCH(p->layer), &pitch_low[i]))
             return -PEARL_SCANOUT_ERROR_IO;
     }
+    if (require_blank && ops->blank(ops->context) != 1) return 1;
     for (unsigned i = 0; i < t->count; ++i) {
         const struct pearl_scanout_plane *p = &t->plane[i];
         lk_u64 address = restoring ? p->orig_source : t->report.to + p->x * 4U;
         lk_u32 pitch = restoring ? p->orig_pitch : t->target_pitch;
+        lk_u32 addr_hi = (high[i] & ~0xfU) | (lk_u32)((address >> 32) & 0xfU);
+        lk_u32 pitch_hi = (pitch_high[i] & ~0xfU) | ((pitch >> 16) & 0xfU);
+        lk_u32 pitch_lo = (pitch_low[i] & ~0xffffU) | (pitch & 0xffffU);
         t->report.touched = 1;
         if (ops->write(ops->context, p->base, OVL_ADDR(p->layer), (lk_u32)address) ||
-            ops->write(ops->context, p->base, OVL_ADDR_HIGH(p->layer),
-                (high[i] & ~0xfU) | (lk_u32)((address >> 32) & 0xfU)) ||
-            ops->write(ops->context, p->base, OVL_PITCH_HIGH(p->layer),
-                (pitch_high[i] & ~0xfU) | ((pitch >> 16) & 0xfU)) ||
-            ops->write(ops->context, p->base, OVL_PITCH(p->layer),
-                (pitch_low[i] & ~0xffffU) | (pitch & 0xffffU)))
+            (addr_hi != high[i] && ops->write(ops->context, p->base, OVL_ADDR_HIGH(p->layer), addr_hi)) ||
+            (pitch_hi != pitch_high[i] && ops->write(ops->context, p->base, OVL_PITCH_HIGH(p->layer), pitch_hi)) ||
+            (pitch_lo != pitch_low[i] && ops->write(ops->context, p->base, OVL_PITCH(p->layer), pitch_lo)))
             return -PEARL_SCANOUT_ERROR_IO;
     }
+    if (require_blank && ops->blank(ops->context) != 1) return -PEARL_SCANOUT_ERROR_TIMEOUT;
     return check_planes(t, ops, 1, restoring);
 }
 
@@ -193,6 +210,30 @@ int pearl_scanout_restore(struct pearl_scanout_transaction *t, const struct pear
     return request_restore(t, ops, PEARL_SCANOUT_ERROR_CANCELLED);
 }
 
+int pearl_scanout_cancel(struct pearl_scanout_transaction *t, const struct pearl_scanout_ops *ops)
+{
+    if (!t || !valid_ops(ops) || !t->count) return PEARL_SCANOUT_UNSAFE;
+    if (t->result == PEARL_SCANOUT_UNSAFE) return t->result;
+    if (t->report.phase == PEARL_SCANOUT_PENDING && !t->report.touched) {
+        /* No address write belongs to this generation. Rewinding a previous,
+         * already-confirmed allocated front would add a needless EOF-dependent
+         * transaction just as the screen goes off. Keep both buffers retained. */
+        int checked = check_planes(t, ops, 0, 0);
+        if (checked < 0) {
+            t->report.touched = 1; /* uncertain external ownership: pin both */
+            return fail(t, (unsigned)-checked);
+        }
+        return fail(t, PEARL_SCANOUT_ERROR_CANCELLED);
+    }
+    if (t->result == PEARL_SCANOUT_WAITING) {
+        /* Both allocations stay retained. The controller can stop producing
+         * EOFs during sleep; do not write restore addresses or age an active
+         * frame deadline while it is off. poll() resumes the same transaction. */
+        t->paused = 1;
+    }
+    return t->result;
+}
+
 int pearl_scanout_poll(struct pearl_scanout_transaction *t, const struct pearl_scanout_ops *ops)
 {
     if (!t || !valid_ops(ops)) return PEARL_SCANOUT_UNSAFE;
@@ -201,6 +242,10 @@ int pearl_scanout_poll(struct pearl_scanout_transaction *t, const struct pearl_s
     if (phase == PEARL_SCANOUT_IDLE) return PEARL_SCANOUT_REFUSED;
     int restoring = phase >= PEARL_SCANOUT_RESTORE_PENDING && phase <= PEARL_SCANOUT_RESTORE_OBSERVED;
     lk_u64 now = ops->now_ns(ops->context);
+    if (t->paused) {
+        t->paused = 0;
+        t->deadline_ns = now + frame_limit(t);
+    }
     if (now > t->deadline_ns) {
         if (t->report.touched && !restoring)
             return request_restore(t, ops, PEARL_SCANOUT_ERROR_TIMEOUT);
@@ -224,20 +269,54 @@ int pearl_scanout_poll(struct pearl_scanout_transaction *t, const struct pearl_s
         t->result = restoring ? PEARL_SCANOUT_RECOVERED : PEARL_SCANOUT_PRESENTED;
         return t->result;
     }
+    /* On MT6895 OVL4/OVL6, layer address registers are hardware shadow-buffered
+     * and latch cleanly at the next VSync. After flip #1 establishes EOF health
+     * (events > 0), submit shadow writes immediately without waiting for the
+     * narrow 197 us VFP blanking window, then retire on the next real post-write EOF. */
+    if (phase == PEARL_SCANOUT_PENDING && t->shadow_latch && t->report.events > 0) {
+        int checked = check_planes(t, ops, 0, 0);
+        if (!checked) checked = program_planes(t, ops, 0, 0);
+        if (checked < 0) {
+            if (t->report.touched) return request_restore(t, ops, (unsigned)-checked);
+            return fail(t, (unsigned)-checked);
+        }
+        int drained = take_eof(t, ops);
+        if (drained < 0) return request_restore(t, ops, (unsigned)-drained);
+        t->shadow_submitted = 1;
+        t->report.submitted_event = t->report.events;
+        t->report.submitted_ns = ops->now_ns(ops->context);
+        t->deadline_ns = t->report.submitted_ns + frame_limit(t);
+        t->report.phase = PEARL_SCANOUT_SUBMITTED;
+        return PEARL_SCANOUT_WAITING;
+    }
     int edge = take_eof(t, ops);
     if (edge < 0) {
         if (t->report.touched && !restoring) return request_restore(t, ops, (unsigned)-edge);
         return fail(t, (unsigned)-edge);
     }
-    if (!edge) return PEARL_SCANOUT_WAITING;
+    if (!edge) {
+        /* The post-write sample was still in blank. Once both pipelines have
+         * advanced into active scanout, the old front can be retired without
+         * waiting a whole frame. Applies to blank-submitted flips and restores
+         * only; shadow-submitted flips must wait for a genuine post-write EOF. */
+        if (((phase == PEARL_SCANOUT_SUBMITTED && !t->shadow_submitted) ||
+             phase == PEARL_SCANOUT_RESTORE_SUBMITTED) &&
+            ops->active && ops->active(ops->context) == 1) {
+            t->report.observed_active = 1;
+            t->report.observed_event = t->report.events;
+            t->report.observed_ns = ops->now_ns(ops->context);
+            t->report.phase = restoring ? PEARL_SCANOUT_RESTORE_OBSERVED : PEARL_SCANOUT_OBSERVED;
+        }
+        return PEARL_SCANOUT_WAITING;
+    }
     t->edge_ns = ops->now_ns(ops->context);
     if (phase == PEARL_SCANOUT_PENDING || phase == PEARL_SCANOUT_RESTORE_PENDING) {
         /* Polling can observe a latched EOF late. Both pipes must still be
          * in the blank interval before direct writes are allowed. */
         if (ops->blank(ops->context) != 1) return PEARL_SCANOUT_WAITING;
         int checked = check_planes(t, ops, 0, restoring);
-        if (!checked) checked = program_planes(t, ops, restoring);
-        if (!checked && ops->blank(ops->context) != 1) checked = -PEARL_SCANOUT_ERROR_TIMEOUT;
+        if (!checked) checked = program_planes(t, ops, restoring, 1);
+        if (checked > 0) return PEARL_SCANOUT_WAITING;
         if (checked < 0) {
             if (t->report.touched && !restoring) return request_restore(t, ops, (unsigned)-checked);
             return fail(t, (unsigned)-checked);

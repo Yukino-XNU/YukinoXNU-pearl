@@ -12,7 +12,8 @@ struct fixture {
     lk_u32 regs[2][1024], status;
     lk_u64 ns;
     unsigned reads, writes, plane_writes, fail_write, race_write;
-    int blank, sticky;
+    unsigned end_blank_read, end_blank_write;
+    int blank, active, sticky, end_blank_on_readback;
 };
 
 static unsigned pipe(lk_u64 base)
@@ -24,6 +25,9 @@ static int read32(void *context, lk_u64 base, lk_u32 offset, lk_u32 *out)
 {
     struct fixture *f = context;
     ++f->reads;
+    if (f->reads == f->end_blank_read ||
+        (f->end_blank_on_readback && f->plane_writes && base != PEARL_SCANOUT_DSI_BASE))
+        f->blank = 0;
     assert(!(offset & 3U) && offset < 4096U);
     if (base == PEARL_SCANOUT_DSI_BASE) {
         assert(offset == PEARL_SCANOUT_DSI_INTSTA);
@@ -46,14 +50,16 @@ static int write32(void *context, lk_u64 base, lk_u32 offset, lk_u32 value)
     if (f->plane_writes == f->fail_write) return -1;
     assert(offset == 0xf40U || offset == 0xf4cU || offset == 0x40U || offset == 0x44U);
     f->regs[pipe(base)][offset / 4] = value;
+    if (f->plane_writes == f->end_blank_write) f->blank = 0;
     if (f->plane_writes == f->race_write) f->status |= PEARL_SCANOUT_FRAME_DONE;
     return 0;
 }
 static lk_u64 now_ns(void *context) { return ((struct fixture *)context)->ns++; }
 static int blank(void *context) { return ((struct fixture *)context)->blank; }
+static int active(void *context) { return ((struct fixture *)context)->active; }
 static struct pearl_scanout_ops ops(struct fixture *f)
 {
-    struct pearl_scanout_ops o = {read32, write32, now_ns, blank, f};
+    struct pearl_scanout_ops o = {read32, write32, now_ns, blank, f, active};
     return o;
 }
 static struct pearl_scanout_transaction setup(struct fixture *f)
@@ -120,6 +126,10 @@ int main(void)
     assert(pearl_scanout_period_us(0x01000000,1,8,12,1330,2460,972) == 16667);
     assert(!pearl_scanout_period_us(0x01000001,1,8,12,1330,2460,972));
     assert(pearl_scanout_period_us(2,1,8,12,60,2460,972) == 11112);
+    assert(pearl_scanout_period_us(2,1,8,12,60,2460,380) == 8334);
+    assert(pearl_scanout_period_us(0x01000000,1,8,12,60,2460,380) == 8334);
+    assert(!pearl_scanout_period_us(2,1,8,12,1330,2460,380));
+    assert(!pearl_scanout_period_us(2,1,8,12,60,2460,80));
     assert(!pearl_scanout_period_us(0,1,8,12,1330,2460,972));
     assert(!pearl_scanout_period_us(2,0,8,12,1330,2460,972));
     assert(!pearl_scanout_period_us(2,1,8,12,1330,2460,973));
@@ -157,7 +167,7 @@ int main(void)
     assert(pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,16667) == PEARL_SCANOUT_REFUSED);
     assert(t.report.error == PEARL_SCANOUT_ERROR_ACK && !f.plane_writes);
 
-    t=setup(&f);o=ops(&f);f.race_write=8;
+    t=setup(&f);o=ops(&f);f.race_write=2;
     submit(&t,&f);
     assert(t.report.events == 2); /* submit edge plus edge racing the writes */
     assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_SUBMITTED);
@@ -174,7 +184,27 @@ int main(void)
     assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_RESTORE_PENDING && t.report.touched);
     recover(&t,&f,55000);
 
-    t=setup(&f);o=ops(&f);f.fail_write=5;
+    t=setup(&f);o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,11112));
+    f.end_blank_read=f.reads+4; /* blank closes during the layout reads */
+    eof(&f,1000);
+    assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_PENDING);
+    assert(!t.report.touched && !f.plane_writes);
+    f.blank=1;f.end_blank_on_readback=1;
+    eof(&f,12000);
+    assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_SUBMITTED);
+    assert(f.plane_writes == 2 && !f.blank && t.physical == FRONT);
+    eof(&f,23000);assert(!poll(&t,&f));
+    assert(poll(&t,&f) == PEARL_SCANOUT_PRESENTED && t.physical == BACK);
+
+    t=setup(&f);o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,11112));
+    f.end_blank_write=2;eof(&f,1000);
+    assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_RESTORE_PENDING);
+    assert(t.report.error == PEARL_SCANOUT_ERROR_TIMEOUT && t.report.touched);
+    f.blank=1;recover(&t,&f,12000);
+
+    t=setup(&f);o=ops(&f);f.fail_write=2;
     assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,16667));eof(&f,1000);
     assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_RESTORE_PENDING && t.report.touched);
     assert(f.regs[0][0xf40/4] == (lk_u32)BACK && f.regs[1][0xf40/4] == (lk_u32)(FRONT+2160));
@@ -200,5 +230,74 @@ int main(void)
     t=setup(&f);o=ops(&f);
     assert(pearl_scanout_begin(&t,&o,FRONT,BACK,2160,16667) == PEARL_SCANOUT_REFUSED);
     assert(!f.plane_writes);
-    puts("MT6895 CPU scanout: owned W0C, stale/racing EOF, delayed frame, bounded polling, partial writes, timeout and cancellation PASS");
+
+    t=setup(&f);o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,11112));
+    eof(&f,1000);
+    assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_SUBMITTED);
+    assert(t.physical == FRONT && f.plane_writes == 2);
+    assert(!poll(&t,&f) && t.physical == FRONT); /* still blank */
+    f.blank=0;f.active=1;f.ns=1300ULL*1000;
+    assert(!poll(&t,&f) && t.report.phase == PEARL_SCANOUT_OBSERVED);
+    assert(t.report.observed_active && t.report.observed_ns > t.report.submitted_ns);
+    assert(poll(&t,&f) == PEARL_SCANOUT_PRESENTED && t.physical == BACK);
+    /* Sleep while a new generation is pending on an already-confirmed BACK.
+     * No new EOF is available: preserve that front without restoration writes. */
+    unsigned writes=f.plane_writes;
+    assert(!pearl_scanout_begin(&t,&o,BACK,FRONT,PITCH,11112));
+    f.ns+=1000000000ULL;
+    assert(pearl_scanout_cancel(&t,&o) == PEARL_SCANOUT_REFUSED);
+    assert(t.report.error == PEARL_SCANOUT_ERROR_CANCELLED && !t.report.touched);
+    assert(t.physical == BACK && f.plane_writes == writes);
+    assert(!pearl_scanout_begin(&t,&o,BACK,FRONT,PITCH,11112));
+    assert(pearl_scanout_cancel(&t,&o) == PEARL_SCANOUT_REFUSED);
+    assert(t.physical == BACK && f.plane_writes == writes);
+    /* Teardown still requires confirmed restoration of that allocated front. */
+    assert(!pearl_scanout_restore(&t,&o));
+    f.blank=1;f.active=0;recover(&t,&f,(unsigned)(f.ns/1000)+1000);
+
+    t=setup(&f);o=ops(&f);submit(&t,&f);
+    assert(!pearl_scanout_cancel(&t,&o));
+    assert(t.report.phase == PEARL_SCANOUT_SUBMITTED && t.report.touched && t.paused);
+    writes=f.plane_writes;f.ns+=1000000000ULL;
+    assert(!pearl_scanout_cancel(&t,&o) && t.paused && f.plane_writes==writes);
+    assert(!poll(&t,&f) && !t.paused && t.report.phase==PEARL_SCANOUT_SUBMITTED);
+    eof(&f,(unsigned)(f.ns/1000)+17000);assert(!poll(&t,&f));
+    assert(poll(&t,&f)==PEARL_SCANOUT_PRESENTED && t.physical==BACK);
+    assert(f.plane_writes==writes); /* wake retires the submitted front, no rewind */
+    t=setup(&f);o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,11112));
+    f.regs[0][0xf40/4]+=16;
+    assert(pearl_scanout_cancel(&t,&o) == PEARL_SCANOUT_UNSAFE && t.report.touched);
+    assert(pearl_scanout_cancel(&t,&o) == PEARL_SCANOUT_UNSAFE);
+    /* 90 Hz / 120 Hz restore keeps a 50 ms floor and confirms via active scanout. */
+    t=setup(&f);o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,11112));
+    eof(&f,1000);assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_SUBMITTED);
+    assert(!pearl_scanout_restore(&t,&o));
+    f.ns=45000ULL*1000;assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_RESTORE_PENDING);
+    eof(&f,46000);assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_RESTORE_SUBMITTED);
+    f.blank=0;f.active=1;f.ns=46400ULL*1000;
+    assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_RESTORE_OBSERVED && t.report.observed_active);
+    assert(poll(&t,&f)==PEARL_SCANOUT_RECOVERED && t.physical==FRONT && !t.report.touched);
+    /* MT6895 shadow-register immediate flip: flip #1 establishes events > 0 via
+     * blank+EOF; flip #2 submits immediately during active scanout (no VFP wait),
+     * refuses premature active-scanout retirement, and retires only on post-write EOF. */
+    t=setup(&f);t.shadow_latch=1;o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,8334));
+    eof(&f,1000);assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_SUBMITTED && !t.shadow_submitted);
+    eof(&f,9334);assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_OBSERVED);
+    assert(poll(&t,&f)==PEARL_SCANOUT_PRESENTED && t.physical==BACK && t.report.events>=2);
+    f.blank=0;f.active=1;f.ns=12000ULL*1000;
+    assert(!pearl_scanout_begin(&t,&o,BACK,FRONT,PITCH,8334));
+    assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_SUBMITTED && t.shadow_submitted);
+    assert(t.report.submitted_event>=2);
+    /* Must NOT retire via active scanout before a genuine post-write EOF. */
+    f.ns=13000ULL*1000;
+    assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_SUBMITTED && !t.report.observed_active);
+    eof(&f,17668);
+    assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_OBSERVED && !t.report.observed_active);
+    assert(t.report.observed_event > t.report.submitted_event);
+    assert(poll(&t,&f)==PEARL_SCANOUT_PRESENTED && t.physical==FRONT);
+    puts("MT6895 CPU scanout: owned W0C, stale/racing EOF, delayed frame, bounded polling, partial writes, timeout, sleep cancellation, 90Hz restore active-confirm, shadow-latch flip and teardown restoration PASS");
 }

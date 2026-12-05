@@ -66,7 +66,9 @@ int pearl_display_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 to_pitch,
     struct pearl_scanout_report *);
 int pearl_display_scanout_poll(struct pearl_scanout_report *);
 int pearl_display_scanout_restore(struct pearl_scanout_report *);
+int pearl_display_scanout_cancel(struct pearl_scanout_report *);
 int pearl_display_scanout_health(void);
+int pearl_display_apply_boot_refresh(void);
 void pearl_display_probe_present(void);
 
 #ifdef __cplusplus

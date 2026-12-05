@@ -83,8 +83,8 @@ enum {
 	kYukinoSurfaceTrapDecrementUse   = 1,
 	kYukinoSurfaceTrapLock           = 2,
 	kYukinoSurfaceTrapUnlock         = 3,
-	kYukinoSurfaceTrapRelease        = 4,
-	kYukinoSurfaceTrapReleaseFailed  = 5,
+	kYukinoSurfaceTrapDetach         = 4,
+	kYukinoSurfaceTrapRelease        = 5,
 };
 
 #define YUKINO_SURFACE_RESULT_SIZE       0xa68
@@ -96,13 +96,27 @@ enum {
 #define YUKINO_SURFACE_TIMESTAMPS        0x800   /* offset in the state page */
 #define YUKINO_SURFACE_STATE_SEED        0xc     /* u32 in the state page */
 #define kIOSurfaceLockReadOnly          0x1
+#define kIOSurfaceLockAvoidSync         0x2
+#define YUKINO_SURFACE_LOCK_WAIT_MS     500
 
 static IOLock       *yukino_surface_lock;
 static YukinoSurface *yukino_surface_table[YUKINO_SURFACE_MAX_ID];
+
 static uint32_t      yukino_surface_next_id = 1;
 static uint32_t      yukino_surface_creates_logged;
 static uint64_t      yukino_surface_wired;       /* bytes of buffer surfaces */
 #define YUKINO_SURFACE_WIRED_MAX         (1536ull << 20)
+static uint32_t      yukino_surface_live __attribute__((unused)); /* surfaces with storage */
+
+/* The wired total: a bring-up board's memory is small enough that a leak of these shows in the
+ * user client's own footprint long before the process runs out. Nothing is logged from the paths
+ * that allocate or free a surface: they run under the surface lock, and a log there can deadlock
+ * against the log's own locks. */
+static uint64_t yukino_surface_wired_bytes(void) __attribute__((unused));
+static uint64_t yukino_surface_wired_bytes(void)
+{
+	return (uint64_t)OSAddAtomic64(0, (volatile SInt64 *)&yukino_surface_wired);
+}
 
 OSDefineMetaClassAndStructors(YukinoSurface, OSObject);
 
@@ -118,6 +132,9 @@ YukinoSurface::free()
     }
 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&yukino_surface_wired);
+	}
+	if (memory != NULL) {
+		OSAddAtomic(-1, (volatile SInt32 *)&yukino_surface_live);
 	}
 	OSSafeReleaseNULL(kernelMap);
 	OSSafeReleaseNULL(memory);
@@ -195,6 +212,14 @@ void YukinoSurface::beginDisplayUse()
 {if(lk_surface_use_adjust(yukino_surface_use(this),1,1))panic("IOSurface display use overflow");}
 void YukinoSurface::endDisplayUse()
 {if(lk_surface_use_adjust(yukino_surface_use(this),1,-1))panic("IOSurface display use underflow");}
+
+/* The platform GPU supplies the strong implementation. CPU-only builds have
+ * no outstanding producer fence. A nonblocking poll keeps the display workloop
+ * available for sleep/wake and vsync while a GPU frame is still being drawn. */
+extern "C" __attribute__((weak,noinline)) bool pearl_surface_gpu_drawn(uint64_t *,uint64_t)
+{return true;}
+bool YukinoSurface::gpuReady()
+{return pearl_surface_gpu_drawn(&maliSeq,0);}
 
 /*
  * Assign a weak identity slot. Mappings, Mach send rights and pending display
@@ -319,6 +344,7 @@ static IOReturn yukino_surface_storage(YukinoSurface *s)
         return kIOReturnNoMemory;
     }
     bzero(mem->getBytesNoCopy(),s->allocSize);
+    OSAddAtomic(1, (volatile SInt32 *)&yukino_surface_live);
     s->memory=mem;s->mapCache=yukino_surface_user_cache(s->allocSize);
     if(yukino_surface_cache_logged++<128)
         IOLog("YUKINO SURF: cache bytes=%u mode=%x\n",s->allocSize,(unsigned)s->mapCache);
@@ -455,18 +481,152 @@ public:
 	YukinoSurface *surface;
 	IOMemoryMap  *data;
 	IOMemoryMap  *state;
-	uint32_t      count;
+	bool          detached;
     uint8_t       useCategories;
 
 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 };
 
+static void yukino_surface_mapping_remove(YukinoSurfaceRef *ref);
+
 OSDefineMetaClassAndStructors(YukinoSurfaceRef, OSObject);
+
+/*
+ * Reverse map from a client's surface mapping to the surface.  The GPU's
+ * host-BO import gets the address the Metal client passes (IOSurface's user
+ * mapping), but that mapping's cache mode makes the generic address-range
+ * wire fail.  Looking the mapping up here lets the GPU use the surface's own
+ * IOMemoryDescriptor instead: the same physical pages, no copy and no UPL
+ * over a cache-mode mapping.
+ *
+ * Entries are added and removed with the reference that owns the mapping, so
+ * a surface pointer is valid while its entry exists.  Protected by
+ * yukino_surface_lock, like the id table.
+ */
+#define YUKINO_SURFACE_MAP_LIMIT 512u
+
+struct yukino_surface_mapping {
+	YukinoSurfaceRef *ref;
+	task_t            task;
+	mach_vm_address_t address;
+	mach_vm_size_t    length;
+	YukinoSurface    *surface;
+};
+
+static struct yukino_surface_mapping gSurfaceMappings[YUKINO_SURFACE_MAP_LIMIT];
+
+static void
+yukino_surface_mapping_add(YukinoSurfaceRef *ref, task_t task)
+{
+	if (yukino_surface_lock == NULL || ref == NULL || ref->data == NULL) {
+		return;
+	}
+	IOLockLock(yukino_surface_lock);
+	for (unsigned int i = 0; i < YUKINO_SURFACE_MAP_LIMIT; i++) {
+		if (gSurfaceMappings[i].ref != NULL) {
+			continue;
+		}
+		gSurfaceMappings[i].ref = ref;
+		gSurfaceMappings[i].task = task;
+		gSurfaceMappings[i].address = (mach_vm_address_t)ref->data->getAddress();
+		gSurfaceMappings[i].length = (mach_vm_size_t)ref->data->getLength();
+		gSurfaceMappings[i].surface = ref->surface;
+		break;
+	}
+	IOLockUnlock(yukino_surface_lock);
+}
+
+static void
+yukino_surface_mapping_remove(YukinoSurfaceRef *ref)
+{
+	if (yukino_surface_lock == NULL || ref == NULL) {
+		return;
+	}
+	IOLockLock(yukino_surface_lock);
+	for (unsigned int i = 0; i < YUKINO_SURFACE_MAP_LIMIT; i++) {
+		if (gSurfaceMappings[i].ref == ref) {
+			bzero(&gSurfaceMappings[i], sizeof(gSurfaceMappings[i]));
+			break;
+		}
+	}
+	IOLockUnlock(yukino_surface_lock);
+}
+
+YukinoSurface *
+yukino_surface_for_address(task_t task, mach_vm_address_t address,
+    mach_vm_size_t size, mach_vm_address_t *base)
+{
+	YukinoSurface *result = NULL;
+
+	if (task == TASK_NULL || size == 0 || yukino_surface_lock == NULL ||
+	    address > ~(mach_vm_address_t)0 - size) {
+		return NULL;
+	}
+	IOLockLock(yukino_surface_lock);
+	for (unsigned int i = 0; i < YUKINO_SURFACE_MAP_LIMIT; i++) {
+		struct yukino_surface_mapping *entry = &gSurfaceMappings[i];
+		if (entry->ref == NULL || entry->task != task || size > entry->length) {
+			continue;
+		}
+		if (address < entry->address || address - entry->address > entry->length - size) {
+			continue;
+		}
+		if (entry->surface != NULL && entry->surface->taggedTryRetain(NULL)) {
+			result = entry->surface;
+			if (base != NULL) {
+				*base = entry->address;
+			}
+			break;
+		}
+	}
+	IOLockUnlock(yukino_surface_lock);
+	return result;
+}
+
+void
+yukino_surface_probe_address(task_t task, mach_vm_address_t address,
+    mach_vm_size_t size, struct yukino_surface_address_probe *out)
+{
+	if (out == NULL) return;
+	bzero(out, sizeof(*out));
+	if (task == TASK_NULL || size == 0 || yukino_surface_lock == NULL ||
+	    address > ~(mach_vm_address_t)0 - size) return;
+	const mach_vm_address_t end = address + size;
+	IOLockLock(yukino_surface_lock);
+	for (unsigned int i = 0; i < YUKINO_SURFACE_MAP_LIMIT; i++) {
+		struct yukino_surface_mapping *entry = &gSurfaceMappings[i];
+		if (entry->ref == NULL) continue;
+		out->occupied++;
+		if (entry->task != task) continue;
+		out->task_entries++;
+		if (entry->length == 0 ||
+		    entry->address > ~(mach_vm_address_t)0 - entry->length) continue;
+		const mach_vm_address_t entry_end = entry->address + entry->length;
+		if (address >= entry_end || entry->address >= end) continue;
+		out->overlapping++;
+		const bool covers = address >= entry->address && end <= entry_end;
+		if (covers) out->covering++;
+		/* Prefer a covering entry; copy numbers while the owner is protected. */
+		if (out->overlapping == 1 || (covers && out->covering == 1)) {
+			out->base = entry->address;
+			out->length = entry->length;
+			out->surface_id = out->alloc_size = out->pixel_format = out->cache_mode = 0;
+			if (entry->surface != NULL) {
+				out->surface_id = entry->surface->id;
+				out->alloc_size = entry->surface->allocSize;
+				out->pixel_format = entry->surface->pixelFormat;
+				out->cache_mode = entry->surface->cacheMode;
+			}
+		}
+	}
+	IOLockUnlock(yukino_surface_lock);
+}
 
 void
 YukinoSurfaceRef::free()
 {
+	yukino_surface_mapping_remove(this);
 	OSSafeReleaseNULL(data);
 	OSSafeReleaseNULL(state);
 	if (surface != NULL) {
@@ -511,7 +671,7 @@ class IOSurfaceRootUserClient : public IOUserClient {
 	IOLock  *fLock;
 	OSArray *fRefs;
 
-	YukinoSurfaceRef *findRef(uint32_t id, unsigned int *index);
+	YukinoSurfaceRef *findRef(uint32_t id, unsigned int *index, bool detached = false);
 	IOReturn addRef(YukinoSurface *s, YukinoSurfaceRef **refOut, bool *existing);
 	IOReturn returnSurface(YukinoSurface *s, IOExternalMethodArguments *args);
 	IOReturn create(IOExternalMethodArguments *args);
@@ -531,6 +691,7 @@ public:
 	IOReturn attachments(uint32_t selector,IOExternalMethodArguments *args);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
+	IOReturn trapDetach(void *id, void *, void *, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
 };
 
@@ -585,11 +746,11 @@ IOSurfaceRootUserClient::clientClose(void)
 
 /* Lock held. */
 YukinoSurfaceRef *
-IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
+IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index, bool detached)
 {
 	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
 		YukinoSurfaceRef *ref = (YukinoSurfaceRef *)fRefs->getObject(i);
-		if (ref->surface->id == id) {
+		if (ref->surface->id == id && ref->detached == detached) {
 			if (index != NULL) {
 				*index = i;
 			}
@@ -632,17 +793,18 @@ IOSurfaceRootUserClient::addRef(YukinoSurface *s, YukinoSurfaceRef **refOut, boo
 	}
 	s->retain();
 	ref->surface = s;
-	ref->count = 1;
+	ref->detached = false;
 	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
 	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
 	if (ref->data == NULL || ref->state == NULL) {
 		ref->release();
 		return kIOReturnVMError;
 	}
+	yukino_surface_mapping_add(ref, fTask);
 	IOLockLock(fLock);
 	YukinoSurfaceRef *raced = findRef(s->id, NULL);
 	if (raced != NULL && raced->surface == s) {
-		/* Another thread mapped it meanwhile: count there, drop ours. */
+		/* Another thread mapped it meanwhile: reuse its client, drop ours. */
 		raced->retain();
 		*existing=true;
 		IOLockUnlock(fLock);
@@ -742,16 +904,28 @@ IOSurfaceRootUserClient::returnSurface(YukinoSurface *s, IOExternalMethodArgumen
 		ret = kIOReturnNoMemory;
 	} else {
 		yukino_surface_fill_result(s, ref, out);
-		if (existing) {
-			put64(out, 0x00, ~0ULL);        /* "already yours": use the cached client */
-		}
+		/* IOSurfaceClientLookupFromMachPort treats -1 as a cached-client reply.
+		 * Returning its real address again constructs a second IOSurfaceClient
+		 * for one kernel mapping; releasing either invalidates the other's state
+		 * page (GetBulkAttachments reads it directly, without a kernel call). */
+		if (existing) put64(out, 0x00, ~0ULL);
 		ret = yukino_struct_out(args, out, YUKINO_SURFACE_RESULT_SIZE);
 		IOFreeData(out, YUKINO_SURFACE_RESULT_SIZE);
 	}
-	ref->release();
 	if (ret != kIOReturnSuccess && !existing) {
-		/* The caller never learns the id: undo this create/lookup. */
-		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
+		/* Remove this exact mapping: an older detached client of the same id
+		 * may still be waiting for trap 5. The local retain defers destruction. */
+		IOLockLock(fLock);
+		for (unsigned i = 0; i < fRefs->getCount(); ++i) {
+			if (fRefs->getObject(i) == ref) { fRefs->removeObject(i); break; }
+		}
+		IOLockUnlock(fLock);
+	}
+	ref->release();
+	if (ret == kIOReturnSuccess && existing) {
+		static uint32_t reused;
+		if (__atomic_fetch_add(&reused, 1, __ATOMIC_RELAXED) < 8)
+			IOLog("YUKINO SURF: cached client reused id=%u\n", s->id);
 	}
 	return ret;
 }
@@ -994,7 +1168,7 @@ yukino_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
 	IOLockLock(lock);
 	for (unsigned int i = 0; i < refs->getCount(); i++) {
 		YukinoSurfaceRef *ref = (YukinoSurfaceRef *)refs->getObject(i);
-		if (ref->surface->id == id) {
+		if (ref->surface->id == id && !ref->detached) {
 			s = ref->surface;
 			s->retain();
 			break;
@@ -1004,13 +1178,39 @@ yukino_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
 	return s;
 }
 
+/* The Mali is not coherent with the CPU: a client locking a surface to read
+ * what the GPU wrote must not see the line the CPU still has.  The display
+ * composition path flushes too; a client's IOSurfaceLock is its own handover. */
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+static uint32_t yukino_surface_lock_sync_logged;
+
 IOReturn
-IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOut,
+IOSurfaceRootUserClient::trapLock(void *id, void *options, void *seedOut,
     void *, void *, void *)
 {
 	YukinoSurface *s = yukino_surface_held(fLock, fRefs, (uint32_t)(uintptr_t)id);
 	if (s == NULL) {
 		return kIOReturnNotFound;
+	}
+	/* Cache maintenance cannot complete a GPU producer. Do not expose its
+	 * partially written contents to CPU snapshots or effect readbacks. The
+	 * retained surface survives the wait; fLock is no longer held here. */
+	uint64_t pending = __atomic_load_n(&s->maliSeq, __ATOMIC_ACQUIRE);
+	uint64_t wait = ((uintptr_t)options & kIOSurfaceLockAvoidSync) ? 0 :
+	    YUKINO_SURFACE_LOCK_WAIT_MS;
+	bool ready = pearl_surface_gpu_drawn(&s->maliSeq, wait);
+	if (pending && __atomic_fetch_add(&yukino_surface_lock_sync_logged, 1,
+	    __ATOMIC_RELAXED) < 16)
+		IOLog("YUKINO SURF: CPU lock producer id=%u options=%lx wait-ms=%llu ready=%u\n",
+		    s->id, (unsigned long)(uintptr_t)options,
+		    (unsigned long long)wait, ready);
+	if (!ready) {
+		s->release();
+		return kIOReturnCannotLock;
+	}
+	uintptr_t pixels = s->kernelAddress();
+	if (pixels != 0 && s->allocSize != 0) {
+		FlushPoC_DcacheRegion((vm_offset_t)pixels, s->allocSize);
 	}
 	IOReturn ret = yukino_surface_seed_out(s, seedOut, false);
 	s->release();
@@ -1032,16 +1232,35 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
 }
 
 IOReturn
+IOSurfaceRootUserClient::trapDetach(void *id, void *, void *, void *, void *, void *)
+{
+	IOLockLock(fLock);
+	YukinoSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, NULL);
+	if (ref != NULL) ref->detached = true;
+	IOLockUnlock(fLock);
+	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+/* IOSurfaceClientRelease calls trap 4 while holding its cache lock, then
+ * releases that lock and calls trap 5 after its cleanup callbacks. Keep both
+ * mappings until trap 5. A concurrent lookup must get a fresh mapping, and
+ * the old client's final release must not remove that new active client.
+ * A failed userspace constructor calls trap 5 without first detaching. */
+IOReturn
 IOSurfaceRootUserClient::trapRelease(void *id, void *, void *, void *, void *, void *)
 {
 	unsigned int index;
 	IOLockLock(fLock);
-	YukinoSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index);
-	if (ref != NULL && --ref->count == 0) {
-		fRefs->removeObject(index);     /* unmaps and drops the mapping reference */
+	YukinoSurfaceRef *ref = findRef((uint32_t)(uintptr_t)id, &index, true);
+	if (ref == NULL) ref = findRef((uint32_t)(uintptr_t)id, &index);
+	if (ref != NULL) {
+		ref->retain();
+		fRefs->removeObject(index);
 	}
 	IOLockUnlock(fLock);
-	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+	IOReturn ret = ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+	OSSafeReleaseNULL(ref);
+	return ret;
 }
 
 static IOExternalTrap yukino_surface_traps[] = {
@@ -1049,8 +1268,8 @@ static IOExternalTrap yukino_surface_traps[] = {
 	[kYukinoSurfaceTrapDecrementUse]  = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDecrementUse },
 	[kYukinoSurfaceTrapLock]          = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapLock },
 	[kYukinoSurfaceTrapUnlock]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapUnlock },
+	[kYukinoSurfaceTrapDetach]        = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapDetach },
 	[kYukinoSurfaceTrapRelease]       = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
-	[kYukinoSurfaceTrapReleaseFailed] = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRelease },
 };
 
 IOExternalTrap *

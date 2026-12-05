@@ -80,7 +80,17 @@ extern "C" __attribute__((weak)) int pearl_display_scanout_poll(struct pearl_sca
     { return PEARL_SCANOUT_REFUSED; }
 extern "C" __attribute__((weak)) int pearl_display_scanout_restore(struct pearl_scanout_report *)
     { return PEARL_SCANOUT_UNSAFE; }
+extern "C" __attribute__((weak)) int pearl_display_scanout_cancel(struct pearl_scanout_report *out)
+    { return pearl_display_scanout_restore(out); }
 extern "C" __attribute__((weak)) int pearl_display_scanout_health(void) { return 0; }
+extern "C" __attribute__((weak)) int pearl_display_apply_boot_refresh(void) { return 0; }
+
+/* The Mali is not cache-coherent with the CPU: a surface the GPU has written
+ * still has the CPU's old lines in cache.  The display reads the surface in
+ * software, so it must clean and invalidate those lines first or it presents
+ * whatever the CPU last cached (the temporary kernel paint made that visible
+ * as a screen that stayed magenta after the GPU had drawn). */
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t, size_t);
 
 extern "C" {
 #include <lk/xnu_console.h>
@@ -102,6 +112,7 @@ extern "C" __attribute__((weak)) void yukino_touch_display_power(int on)
 #include <IOKit/system.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <sys/proc.h>
 
 /* Last UI-session failure remains visible after a respring in diagnostic
@@ -196,7 +207,14 @@ enum {
 	kYukinoFBIsMainDisplay           = 18,
 	kYukinoFBGetDotPitch             = 28,
 	kYukinoFBNotifications           = 72,
+	kYukinoFBChangeFrameInfo         = 73,
+	kYukinoFBSupportedFrameInfo      = 74,
+	kYukinoFBGetCurrentAbsoluteTime  = 77,
+	kYukinoFBGetBlock                = 79,
 };
+
+#define YUKINO_FB_TIMING_ID              1U
+#define YUKINO_FB_COLOR_ID               1U
 
 #define YUKINO_FB_SWAP_REC_SIZE          0x46c
 #define YUKINO_FB_LAYERS                 4
@@ -223,6 +241,8 @@ class AppleCLCD : public IOMobileFramebuffer {
 	IOTimerEventSource *fVsync;
 	uint64_t            fVsyncCount, fNextVsync, fVsyncInterval;
     IOTimerEventSource *fScanoutTimer;
+    IOTimerEventSource *fPresentTimer;
+    uint32_t fPanelPeriodUs, fRequestedHz;
     struct ScanoutFrame {
         uintptr_t pixels;
         uint32_t stride, id;
@@ -233,21 +253,50 @@ class AppleCLCD : public IOMobileFramebuffer {
     uint64_t fVblankCopies, fVblankFallbacks, fVblankDrops, fVblankOverruns, fMaxVblankWait;
     uint64_t fFlips, fFlipFails, fFlipRecoveries, fFlipGeneration;
     uint64_t fFlipPendingNs, fFlipConfirmNs, fMaxFlipWaitNs;
-    uintptr_t fActivePhys, fBackPhys, fBackPixels;
-    uint64_t fActiveBytes, fBackBytes;
-    uint32_t fActivePitch, fBackPitch;
-    bool fPageFlipCandidate, fPageFlipProbed, fPageFlip, fFlipPending;
-    bool fScanoutRecovering, fScanoutQuarantined;
+    uintptr_t fActivePhys, fBackPhys, fBackPixels, fSparePhys, fSparePixels;
+    uint64_t fActiveBytes, fBackBytes, fSpareBytes;
+    uint32_t fActivePitch, fBackPitch, fSparePitch;
+    bool fPageFlipCandidate, fPageFlipProbed, fPageFlip, fFlipPending, fSpareReady;
+    bool fScanoutRecovering, fScanoutQuarantined, fPanelRefreshApplied;
     uint32_t fFlipId;
+
+    static constexpr unsigned kBlitWorkersMax = 4;
+    struct BlitJob {
+        bool isXr10;
+        struct lk_framebuffer dst;
+        struct lk_framebuffer src;
+        uint64_t xrSrc, xrSize;
+        uint32_t xrStride, xrW, xrH;
+        uintptr_t flushBase;
+        uint64_t flushBytes;
+        uint32_t flushStride, flushHeight;
+        int vx, vy, vw, vh;
+        int32_t changed;
+    };
+    IOLock   *fBlitLock;
+    BlitJob  *fBlitJob;
+    uint32_t  fBlitGen, fBlitBusy, fBlitHelpers, fBlitAlive, fBlitNextRank;
+    bool      fBlitStop;
+
+    static void blitHelperMain(void *param, wait_result_t);
+    void startBlitHelpers(void);
+    void stopBlitHelpers(void);
+    void runBlitSlice(BlitJob *job, unsigned rank, unsigned total);
+    bool runParallelBlit(BlitJob *job);
 
 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
     static void scanoutFired(OSObject *owner, IOTimerEventSource *sender);
+    static void presentFired(OSObject *owner, IOTimerEventSource *sender);
+    void updateDisplayPeriod(uint32_t period);
+    void publishModes(uint32_t hz);
     void copyToScanout(const ScanoutFrame &frame, bool atVblank);
     bool copyToBack(const ScanoutFrame &frame);
+    bool copyToSpare(const ScanoutFrame &frame);
+    bool canStageSpare(void) const;
     bool scanoutBusy(void) const;
     bool prepareFlip(const ScanoutFrame &frame);
     void retireFlip(const struct pearl_scanout_report &report);
-    void recoverScanout(void);
+    void recoverScanout(const struct pearl_scanout_report &report);
     bool flipReady(void);
 	void scheduleVsync(void);
 
@@ -267,6 +316,10 @@ public:
     void         *fBackStore;        /* contiguous allocation backing fBack */
     uint64_t      fBackStorePhys;
     vm_size_t     fBackStoreSize;
+    YukinoSurface *fSpare;           /* third full-panel buffer for pipelined triple buffering */
+    void         *fSpareStore;
+    uint64_t      fSpareStorePhys;
+    vm_size_t     fSpareStoreSize;
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID, fCompleted;
@@ -288,6 +341,7 @@ public:
 	void removeClient(IOMobileFramebufferUserClient *client);
 	IOReturn swap(const uint8_t *rec);
 	void present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &);
+    void pumpPending(void);
     void complete(uint32_t id);
 	bool touchOverlay(void);
     void displayStats(struct pearl_display_stats *out);
@@ -360,6 +414,12 @@ AppleCLCD::start(IOService *provider)
     fBackStorePhys = 0;
     fBackStoreSize = 0;
     fBackPixels = 0; fBackPhys = 0; fBackPitch = 0; fBackBytes = 0;
+    fSpare = NULL;
+    fSpareStore = NULL;
+    fSpareStorePhys = 0;
+    fSpareStoreSize = 0;
+    fSparePixels = 0; fSparePhys = 0; fSparePitch = 0; fSpareBytes = 0;
+    fSpareReady = false;
     fActivePhys = fPhys; fActivePitch = fRowBytes; fActiveBytes = canvas.size;
     fScanout=yukino_surface_create_physical(fPhys,fWidth,fHeight,fRowBytes,YUKINO_FB_FORMAT_BGRA);
     fPixels=fScanout ? fScanout->kernelAddress():0;
@@ -390,10 +450,8 @@ AppleCLCD::start(IOService *provider)
 		IOLog("YUKINO FB: no vsync timer\n");
 		return false;
 	}
-	uint32_t hz = 60;
-	PE_parse_boot_argn("yukino-fb-hz", &hz, sizeof(hz));
-	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
-    clock_interval_to_absolutetime_interval(YUKINO_FB_VSYNC_US,NSEC_PER_USEC,&fVsyncInterval);
+    PE_parse_boot_argn("yukino-fb-hz", &fRequestedHz, sizeof(fRequestedHz));
+    updateDisplayPeriod(YUKINO_FB_VSYNC_US);
     int synchronizeScanout = 0;
     PE_parse_boot_argn("fb-vblank", &synchronizeScanout, sizeof(synchronizeScanout));
     if (fPhys == 0xfe14f000 && fWidth == 1080 && fHeight == 2460 && fRowBytes == 4352 &&
@@ -401,9 +459,13 @@ AppleCLCD::start(IOService *provider)
         fScanoutTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::scanoutFired);
         if (fScanoutTimer && fWorkLoop->addEventSource(fScanoutTimer) != kIOReturnSuccess)
             OSSafeReleaseNULL(fScanoutTimer);
+        if (fScanoutTimer) {
+            fPresentTimer = IOTimerEventSource::timerEventSource(this, &AppleCLCD::presentFired);
+            if (fPresentTimer && fWorkLoop->addEventSource(fPresentTimer) != kIOReturnSuccess)
+                OSSafeReleaseNULL(fPresentTimer);
+        }
         clock_interval_to_absolutetime_interval(1250, NSEC_PER_USEC, &fVblankEdgeWindow);
         clock_interval_to_absolutetime_interval(22000, NSEC_PER_USEC, &fVblankWaitLimit);
-        clock_interval_to_absolutetime_interval(500, NSEC_PER_USEC, &fVblankPollInterval);
         IOLog("YUKINO FB: vblank copy timer %s\n", fScanoutTimer ? "on" : "unavailable");
         /* The inherited right output at 0xfeb89000 is only 540 pixels wide.
          * Allocate a full-panel contiguous back buffer so a complete frame
@@ -438,12 +500,50 @@ AppleCLCD::start(IOService *provider)
             IOLog("YUKINO FB: page-flip back buffer alloc failed\n");
         }
         fPageFlipCandidate = (fBack != NULL && fBackPixels != 0 && fBackStorePhys != 0);
-        IOLog("YUKINO FB: page-flip candidate=%u; vblank copy remains fallback\n",
-            fPageFlipCandidate);
+        if (fPageFlipCandidate) {
+            fSpareStoreSize = (vm_size_t)fRowBytes * fHeight;
+            IOPhysicalAddress sparePhys = 0;
+            fSpareStore = IOMallocContiguous(fSpareStoreSize, page_size, &sparePhys);
+            if (fSpareStore && sparePhys && sparePhys < (1ULL << 36) &&
+                fSpareStoreSize <= (1ULL << 36) - sparePhys) {
+                fSpare = yukino_surface_create_physical((uintptr_t)sparePhys,
+                    fWidth, fHeight, fRowBytes, YUKINO_FB_FORMAT_BGRA);
+                if (fSpare && fSpare->kernelAddress()) {
+                    fSparePixels = fSpare->kernelAddress();
+                    fSparePhys = (uintptr_t)sparePhys;
+                    fSparePitch = fRowBytes;
+                    fSpareBytes = fSpareStoreSize;
+                    fSpareStorePhys = (uint64_t)sparePhys;
+                    IOLog("YUKINO FB: triple-buffer spare bytes=%llu phys=%llx pitch=%u\n",
+                        (unsigned long long)fSpareStoreSize,
+                        (unsigned long long)fSpareStorePhys, fSparePitch);
+                } else {
+                    if (fSpare) OSSafeReleaseNULL(fSpare);
+                    IOFreeContiguous(fSpareStore, fSpareStoreSize);
+                    fSpareStore = NULL; fSpareStoreSize = 0; fSpareStorePhys = 0;
+                }
+            } else if (fSpareStore) {
+                IOFreeContiguous(fSpareStore, fSpareStoreSize);
+                fSpareStore = NULL; fSpareStoreSize = 0; fSpareStorePhys = 0;
+            }
+        }
+        IOLog("YUKINO FB: page-flip candidate=%u triple-buffer=%u; vblank copy remains fallback\n",
+            fPageFlipCandidate, fSpare != NULL && fSparePixels != 0);
 
     }
+    startBlitHelpers();
+    if (!fPanelRefreshApplied) {
+        fPanelRefreshApplied = true;
+        int hz = pearl_display_apply_boot_refresh();
+        if (hz == 120) updateDisplayPeriod(8334);
+        else if (hz == 1 || hz == 90) updateDisplayPeriod(11112);
+        if (hz > 0)
+            IOLog("YUKINO FB: %d Hz DSI timing active\n", hz == 1 ? 90 : hz);
+    }
+    uint32_t advertisedHz = fPanelPeriodUs ? (1000000U + fPanelPeriodUs / 2U) / fPanelPeriodUs : 60U;
+    publishModes(advertisedHz);
     fNextVsync=mach_absolute_time();scheduleVsync();
-    IOLog("YUKINO FB: target-hz=%u cached-scale=%u\n",60/fFlushTicks,fScaled!=NULL);
+    IOLog("YUKINO FB: cached-scale=%u swap-driven=%u\n",fScaled!=NULL,fPresentTimer!=NULL);
     IOLog("YUKINO FB: xr10-vector=%u\n",lk_fb_xr10_vector_supported());
 
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
@@ -472,23 +572,35 @@ AppleCLCD::start(IOService *provider)
 
 void AppleCLCD::free(void)
 {
-    if(gPearlDisplay==this)gPearlDisplay=NULL;    if(screenCaptureLock){IOLockLock(screenCaptureLock);
+    if(gPearlDisplay==this)gPearlDisplay=NULL;
+    if(screenCaptureLock){IOLockLock(screenCaptureLock);
         if(screenCapturePixels==fPixels || screenCapturePixels==fBackPixels ||
+           (fSparePixels && screenCapturePixels==fSparePixels) ||
            (fScaled && screenCapturePixels==(uintptr_t)fScaled->getBytesNoCopy()))
             screenCapturePixels=0;
         IOLockUnlock(screenCaptureLock);}
+    if (fPresentTimer) {
+        fPresentTimer->cancelTimeout();
+        if (fWorkLoop) fWorkLoop->removeEventSource(fPresentTimer);
+        OSSafeReleaseNULL(fPresentTimer);
+    }
     if (fScanoutTimer) {
         fScanoutTimer->cancelTimeout();
         if (fWorkLoop) fWorkLoop->removeEventSource(fScanoutTimer);
         OSSafeReleaseNULL(fScanoutTimer);
     }
+    stopBlitHelpers();
     bool retainBack = fBackStore && (fScanoutQuarantined || fFlipPending ||
         fScanoutRecovering || fActivePhys == fBackStorePhys);
-    if (retainBack && fPageFlipProbed && !fScanoutQuarantined) {
+    bool retainSpare = fSpareStore && (fScanoutQuarantined || fFlipPending ||
+        fScanoutRecovering || fActivePhys == fSpareStorePhys);
+    if ((retainBack || retainSpare) && fPageFlipProbed && !fScanoutQuarantined) {
         struct pearl_scanout_report report = {};
         /* A pending restore cannot be awaited after removing the workloop.
          * Only an already-confirmed original front permits freeing here. */
-        retainBack = pearl_display_scanout_restore(&report) != PEARL_SCANOUT_RECOVERED;
+        bool stillPinned = pearl_display_scanout_restore(&report) != PEARL_SCANOUT_RECOVERED;
+        if (retainBack) retainBack = stillPinned;
+        if (retainSpare) retainSpare = stillPinned;
     }
     if (retainBack)
         IOLog("YUKINO FB: retained active/unconfirmed scanout allocation on teardown phys=%llx\n",
@@ -501,6 +613,18 @@ void AppleCLCD::free(void)
         fBackStore = NULL;
         fBackStorePhys = 0;
         fBackStoreSize = 0;
+    }
+    if (retainSpare)
+        IOLog("YUKINO FB: retained active/unconfirmed spare allocation on teardown phys=%llx\n",
+            (unsigned long long)fSpareStorePhys);
+    if (fSpare && !retainSpare) {
+        OSSafeReleaseNULL(fSpare);
+    }
+    if (fSpareStore && !retainSpare) {
+        IOFreeContiguous(fSpareStore, fSpareStoreSize);
+        fSpareStore = NULL;
+        fSpareStorePhys = 0;
+        fSpareStoreSize = 0;
     }
     if(fVsync){fVsync->cancelTimeout();if(fWorkLoop)fWorkLoop->removeEventSource(fVsync);}
     OSSafeReleaseNULL(fVsync);OSSafeReleaseNULL(fWorkLoop);
@@ -542,6 +666,81 @@ extern "C" int pearl_display_stats(struct pearl_display_stats *out)
     return 0;
 }
 
+static void fbSetNumber(OSDictionary *dict, const char *key, uint64_t value)
+{
+    OSNumber *n = OSNumber::withNumber(value, 32);
+    if (n != NULL) {
+        dict->setObject(key, n);
+        n->release();
+    }
+}
+
+void AppleCLCD::publishModes(uint32_t hz)
+{
+    if (hz < 30U || hz > 240U) hz = 60U;
+    OSDictionary *timing = OSDictionary::withCapacity(8);
+    OSDictionary *horizontal = OSDictionary::withCapacity(4);
+    OSDictionary *vertical = OSDictionary::withCapacity(4);
+    OSDictionary *color = OSDictionary::withCapacity(8);
+    OSArray *timings = OSArray::withCapacity(1);
+    OSArray *colors = OSArray::withCapacity(1);
+    const uint32_t rate = hz << 16; /* 16.16 fixed point */
+
+    if (timing && horizontal && vertical && color && timings && colors) {
+        fbSetNumber(color, "ID", YUKINO_FB_COLOR_ID);
+        fbSetNumber(color, "PixelEncoding", 0);
+        fbSetNumber(color, "Depth", 8);
+        fbSetNumber(color, "Colorimetry", 1);
+        fbSetNumber(color, "EOTF", 1);
+        fbSetNumber(color, "DynamicRange", 0);
+        fbSetNumber(color, "Score", 1);
+        color->setObject("IsVirtual", kOSBooleanFalse);
+        colors->setObject(color);
+
+        fbSetNumber(horizontal, "Active", fLogicalW);
+        fbSetNumber(horizontal, "Total", fLogicalW);
+        fbSetNumber(horizontal, "SyncRate", rate);
+        fbSetNumber(horizontal, "PreciseSyncRate", rate);
+        fbSetNumber(vertical, "Active", fLogicalH);
+        fbSetNumber(vertical, "Total", fLogicalH);
+        fbSetNumber(vertical, "SyncRate", rate);
+        fbSetNumber(vertical, "PreciseSyncRate", rate);
+        fbSetNumber(timing, "ID", YUKINO_FB_TIMING_ID);
+        fbSetNumber(timing, "Score", 1);
+        timing->setObject("IsVirtual", kOSBooleanFalse);
+        timing->setObject("IsOverscanned", kOSBooleanFalse);
+        timing->setObject("HorizontalAttributes", horizontal);
+        timing->setObject("VerticalAttributes", vertical);
+        timing->setObject("ColorModes", colors);
+        timings->setObject(timing);
+
+        setProperty("TimingElements", timings);
+        setProperty("ColorElements", colors);
+        IOLog("YUKINO FB: published TimingElements %ux%u@%uHz\n", fLogicalW, fLogicalH, hz);
+    }
+    OSSafeReleaseNULL(timings);
+    OSSafeReleaseNULL(colors);
+    OSSafeReleaseNULL(timing);
+    OSSafeReleaseNULL(horizontal);
+    OSSafeReleaseNULL(vertical);
+    OSSafeReleaseNULL(color);
+}
+
+void AppleCLCD::updateDisplayPeriod(uint32_t period)
+{
+    if (period < 5000 || period > 33334 || period == fPanelPeriodUs) return;
+    fPanelPeriodUs = period;
+    uint32_t panelHz = (1000000U + period / 2) / period;
+    fFlushTicks = fRequestedHz && fRequestedHz < panelHz
+        ? (panelHz + fRequestedHz - 1) / fRequestedHz : 1;
+    clock_interval_to_absolutetime_interval(period, NSEC_PER_USEC, &fVsyncInterval);
+    /* The 90 Hz mode's blanking is only about 0.26 ms. */
+    clock_interval_to_absolutetime_interval(period <= 12000 ? 50 : 500,
+        NSEC_PER_USEC, &fVblankPollInterval);
+    fNextVsync = mach_absolute_time();
+    IOLog("YUKINO FB: vsync period-us=%u flush-every=%u\n", period, fFlushTicks);
+}
+
 void AppleCLCD::scheduleVsync(void)
 {
     uint64_t now=mach_absolute_time();
@@ -556,10 +755,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	AppleCLCD *fb = (AppleCLCD *)owner;
 	uint64_t now = mach_absolute_time();
 	uint64_t count = ++fb->fVsyncCount;
+	/* 20H392 IOMobileFramebufferVsyncNotifyFunc decodes three pairs of
+	 * 32-bit halves: refresh time, presentation time, then the counter.
+	 * Putting the counter first feeds CoreAnimation a near-zero timestamp. */
 	uint64_t values[6] = {
-		(uint32_t)count, (uint32_t)(count >> 32),
 		(uint32_t)now, (uint32_t)(now >> 32),
-		0, 0,
+		(uint32_t)now, (uint32_t)(now >> 32),
+		(uint32_t)count, (uint32_t)(count >> 32),
 	};
 
 	IOLockLock(fb->fLock);
@@ -617,8 +819,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
     }
 	bool redraw=fb->fContentDirty;
     /* Coalesce swaps in their retained shared slots while a scanout owns the
-     * back buffer. Do not compose, snapshot or overwrite an in-flight frame. */
-    bool flush=fb->fDirty && !fb->scanoutBusy() && (!redraw || (count%fb->fFlushTicks)==0);
+     * back buffer; when a third spare buffer is free, stage into it now. */
+    bool flush=fb->fDirty && (!fb->scanoutBusy() || fb->canStageSpare()) && (!redraw || (count%fb->fFlushTicks)==0);
         uint8_t rec[YUKINO_FB_SWAP_REC_SIZE];
         YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> frame;
         if(flush){
@@ -681,10 +883,9 @@ void AppleCLCD::complete(uint32_t id)
 static uint64_t yukino_fb_swap_count;
 
 /*
- * A swap only records the frame: copying 10 MB into the panel on every
- * swap (backboardd presents at 60 Hz) took the whole CPU. The vsync timer
- * shows the latest frame every fFlushTicks ticks (boot-arg yukino-fb-hz,
- * default 10 Hz).
+ * Queue the latest surface delta. For hardware flips the presenter can
+ * prepare the idle back buffer now, while EOF still gates the address write.
+ * Software copies and explicitly capped presentation retain the vsync path.
  */
 IOReturn
 AppleCLCD::swap(const uint8_t *rec)
@@ -700,13 +901,66 @@ AppleCLCD::swap(const uint8_t *rec)
         frame.adopt(i,yukino_surface_copy(id));
         if(!frame[i])return kIOReturnNotFound;
     }
+	/* Did the surface the compositor was handed carry pixels? Sampled before the lock is
+	 * taken: a log inside it can deadlock against the log's own locks. */
+	{
+		static uint32_t samples;
+		static uint64_t swaps;
+		++swaps;
+		/* 24 early samples, then one every 120 swaps, so a probe's colour is seen in the
+		 * steady state and not only in the first frames. */
+		if (samples < 240u && (samples < 24u || (swaps % 120u) == 0u)) {
+			samples++;
+			for (unsigned i = 0; i < YUKINO_FB_LAYERS; ++i) {
+				YukinoSurface *s = frame[i];
+				if (!s) {
+					continue;
+				}
+				if (!s->gpuReady()) continue;
+				uintptr_t px = s->kernelAddress();
+				if (!px) {
+					printf("PearlFB: layer %u surface %u %ux%u no kernel map\n",
+					    i, s->id, s->width, s->height);
+					continue;
+				}
+				/* Read what the GPU left in memory, not an old CPU line. */
+				FlushPoC_DcacheRegion((vm_offset_t)px, s->allocSize);
+				const uint32_t *words = (const uint32_t *)px;
+				uint32_t total = s->allocSize / 4u;
+				uint32_t step = total / 1024u;
+				if (step == 0u) {
+					step = 1u;
+				}
+				uint32_t nonzero = 0u;
+				uint32_t gray = 0u, green = 0u;
+				for (uint32_t k = 0; k < total && k / step < 1024u; k += step) {
+					if (words[k] != 0u) {
+						nonzero++;
+					}
+					if (words[k] == 0x3f3f3f3fu) {
+						gray++;
+					} else if (words[k] == 0xff00ff00u) {
+						green++;
+					}
+				}
+				printf("PearlFB: layer %u surface %u %ux%u first=%#x mid=%#x nonzero=%u/1024 gray=%u green=%u\n",
+				    i, s->id, s->width, s->height, words[0],
+				    words[(s->height / 2u) * (s->bytesPerRow / 4u) + s->width / 2u], nonzero, gray, green);
+				/* The paint probe is over: it proved the panel reads these bytes.
+				 * It also left the whole surface dirty in the CPU cache, which hid
+				 * whatever the GPU wrote; the display flushes the surface below. */
+			}
+		}
+	}
 	IOLockLock(fLock);
     for(unsigned i=0;i<YUKINO_FB_LAYERS;++i)
         if(mask&(1U<<i))frame.exchangeSlot(i,fPendingSurface);
     lk_xnu_swap_merge(fPending,rec);
 	fDirty = true;
     if(mask)fContentDirty=true;
+	bool kick = mask && !fPowerOff && fPresentTimer;
 	IOLockUnlock(fLock);
+    if (kick) fPresentTimer->setTimeoutUS(1);
 	uint64_t count=__atomic_add_fetch(&yukino_fb_swap_count,1,__ATOMIC_RELAXED);
     if ((count % 1000) == 0) {
 		IOLog("YUKINO FB: %llu swaps\n", count);
@@ -714,21 +968,188 @@ AppleCLCD::swap(const uint8_t *rec)
     return kIOReturnSuccess;
 }
 
+static bool yukino_frame_gpu_ready(const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &frame)
+{
+    for (unsigned layer=0; layer<YUKINO_FB_LAYERS; ++layer)
+        if (frame[layer] && !frame[layer]->gpuReady()) return false;
+    return true;
+}
+
+void AppleCLCD::runBlitSlice(BlitJob *job, unsigned rank, unsigned total)
+{
+    int y0 = (int)((uint64_t)job->dst.height * rank / total);
+    int y1 = (int)((uint64_t)job->dst.height * (rank + 1) / total);
+    if (y1 <= y0) return;
+    if (job->flushBase && job->flushBytes && job->flushStride && job->flushHeight && job->vh > 0) {
+        long long s0 = ((long long)y0 - job->vy) * job->flushHeight / job->vh;
+        long long s1 = ((long long)(y1 - 1) - job->vy) * job->flushHeight / job->vh + 1;
+        if (s0 < 0) s0 = 0;
+        if (s1 > (long long)job->flushHeight) s1 = job->flushHeight;
+        if (s1 > s0) {
+            uint64_t off0 = ((uint64_t)s0 * job->flushStride) & ~63ULL;
+            uint64_t off1 = (((uint64_t)s1 * job->flushStride) + 63ULL) & ~63ULL;
+            if (off1 > job->flushBytes) off1 = job->flushBytes;
+            if (off1 > off0)
+                FlushPoC_DcacheRegion((vm_offset_t)(job->flushBase + off0), (size_t)(off1 - off0));
+        }
+    }
+    int rc;
+    if (job->isXr10) {
+        rc = lk_fb_convert_xr10_scaled_rows(&job->dst, job->xrSrc, job->xrSize,
+            job->xrStride, job->xrW, job->xrH, job->vx, job->vy, job->vw, job->vh, y0, y1);
+    } else {
+        rc = lk_fb_blit_scaled_rows(&job->dst, &job->src, 0, 0,
+            (int)job->src.width, (int)job->src.height,
+            job->vx, job->vy, job->vw, job->vh, 0, y0, y1);
+    }
+    if (rc > 0) __atomic_store_n(&job->changed, 1, __ATOMIC_RELEASE);
+}
+
+void AppleCLCD::blitHelperMain(void *param, __unused wait_result_t wres)
+{
+    AppleCLCD *fb = static_cast<AppleCLCD *>(param);
+    IOLockLock(fb->fBlitLock);
+    unsigned rank = ++fb->fBlitNextRank;
+    uint32_t seen = fb->fBlitGen;
+    for (;;) {
+        while (!fb->fBlitStop && fb->fBlitGen == seen)
+            IOLockSleep(fb->fBlitLock, &fb->fBlitGen, THREAD_UNINT);
+        if (fb->fBlitStop) break;
+        seen = fb->fBlitGen;
+        BlitJob *job = fb->fBlitJob;
+        unsigned total = fb->fBlitHelpers + 1;
+        IOLockUnlock(fb->fBlitLock);
+        if (job) fb->runBlitSlice(job, rank, total);
+        IOLockLock(fb->fBlitLock);
+        if (--fb->fBlitBusy == 0)
+            IOLockWakeup(fb->fBlitLock, &fb->fBlitBusy, true);
+    }
+    if (--fb->fBlitAlive == 0)
+        IOLockWakeup(fb->fBlitLock, &fb->fBlitAlive, true);
+    IOLockUnlock(fb->fBlitLock);
+}
+
+void AppleCLCD::startBlitHelpers(void)
+{
+    fBlitLock = IOLockAlloc();
+    if (!fBlitLock) return;
+    unsigned wanted = kBlitWorkersMax - 1;
+    for (unsigned i = 0; i < wanted; ++i) {
+        thread_t t = THREAD_NULL;
+        if (kernel_thread_start(&AppleCLCD::blitHelperMain, this, &t) != KERN_SUCCESS) break;
+        thread_deallocate(t);
+        ++fBlitHelpers;
+        ++fBlitAlive;
+    }
+    IOLog("YUKINO FB: parallel blit threads=%u\n", fBlitHelpers + 1);
+}
+
+void AppleCLCD::stopBlitHelpers(void)
+{
+    if (!fBlitLock) return;
+    IOLockLock(fBlitLock);
+    fBlitStop = true;
+    ++fBlitGen;
+    IOLockWakeup(fBlitLock, &fBlitGen, false);
+    while (fBlitAlive != 0)
+        IOLockSleep(fBlitLock, &fBlitAlive, THREAD_UNINT);
+    IOLockUnlock(fBlitLock);
+    IOLockFree(fBlitLock);
+    fBlitLock = NULL;
+    fBlitHelpers = 0;
+}
+
+bool AppleCLCD::runParallelBlit(BlitJob *job)
+{
+    if (job->isXr10)
+        lk_fb_xr10_prepare_maps(job->xrW, job->xrH, job->vx, job->vy, job->vw, job->vh,
+            job->dst.width, job->dst.height);
+    if (!fBlitLock || !fBlitHelpers) {
+        runBlitSlice(job, 0, 1);
+        return __atomic_load_n(&job->changed, __ATOMIC_ACQUIRE) > 0;
+    }
+    unsigned total = fBlitHelpers + 1;
+    IOLockLock(fBlitLock);
+    fBlitJob = job;
+    fBlitBusy = fBlitHelpers;
+    ++fBlitGen;
+    IOLockWakeup(fBlitLock, &fBlitGen, false);
+    IOLockUnlock(fBlitLock);
+    runBlitSlice(job, 0, total);
+    IOLockLock(fBlitLock);
+    while (fBlitBusy != 0)
+        IOLockSleep(fBlitLock, &fBlitBusy, THREAD_UNINT);
+    fBlitJob = NULL;
+    IOLockUnlock(fBlitLock);
+    return __atomic_load_n(&job->changed, __ATOMIC_ACQUIRE) > 0;
+}
+
 void
 AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &frame)
 {
-        if (scanoutBusy()) {
+        if (!fPanelRefreshApplied) {
+            fPanelRefreshApplied = true;
+            int hz = pearl_display_apply_boot_refresh();
+            if (hz > 0)
+                IOLog("YUKINO FB: %d Hz DSI timing active\n", hz == 1 ? 90 : hz);
+        }
+        if (scanoutBusy() && !canStageSpare()) {
             IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
+        }
+        /* A scheduled command buffer may still be drawing. Only read/flush
+         * producer pixels after its real CSF completion; retain the pending
+         * frame and leave the last confirmed scanout visible until then. */
+        if (!yukino_frame_gpu_ready(frame)) {
+            IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);
+            static uint32_t deferred;
+            if (__atomic_fetch_add(&deferred,1,__ATOMIC_RELAXED)<8)
+                IOLog("YUKINO FB: deferred unfinished GPU producer\n");
+            return;
+        }
+        if (fScanoutTimer && !fPageFlipProbed) {
+            fPageFlipProbed = true;
+            int prepared = pearl_display_prepare(fPhys);
+            IOLog("YUKINO FB: display prepare result=%d\n", prepared);
+            struct pearl_display_scanout probe;
+            int probeOK = pearl_display_scanout_query(fPhys,&probe);
+            IOLog("YUKINO FB: scanout query ok=%d layers=%x\n",
+                probeOK,probeOK==0?probe.layers:0);
+            if (fPageFlipCandidate && fBackPixels)
+                fPageFlip = flipReady();
         }
         uint64_t begin=mach_absolute_time();
         uint32_t mask=get32(rec,0x104)&((1U<<YUKINO_FB_LAYERS)-1);int changed=0;
-        uintptr_t staging=(uintptr_t)fComposition->getBytesNoCopy();
-        struct lk_framebuffer dst={staging,(uint64_t)fLogicalStride*fLogicalH,fLogicalW,fLogicalH,fLogicalStride,LK_PIXEL_XRGB8888};
-        /* GPU composition's common case is one whole-screen b3a8 layer. Decode
-         * it straight into the scaled panel buffer: the logical canvas and a
-         * second full-frame scale each cost more than the decode itself. */
+        /* Direct-to-scanout fast path: when page flipping is active and the
+         * viewport covers the entire panel, write the single opaque layer
+         * straight into the inactive Write-Combine back/spare buffer across
+         * parallel worker threads — eliminating the 10.6 MiB intermediate copy. */
+        const bool fullCover = fViewport.x <= 0 && fViewport.y <= 0 &&
+            fViewport.x + fViewport.width >= (int)fWidth &&
+            fViewport.y + fViewport.height >= (int)fHeight;
+        int directMode = 0; /* 0=fScaled, 1=fBack direct, 2=fSpare direct */
+        uintptr_t targetPixels = fScaled ? (uintptr_t)fScaled->getBytesNoCopy() : 0;
+        uint32_t targetPitch = fRowBytes;
+        uint64_t targetBytes = (uint64_t)fRowBytes * fHeight;
+        const uint64_t minRow = (uint64_t)fWidth * 4;
+        if (fPageFlip && fullCover && fHeight && mask == 1U && get32(rec,0x54) != 0 && frame[0]) {
+            if (!scanoutBusy() && fBackPixels && fBackPhys != fActivePhys &&
+                (fBackPhys == fPhys || fBackPhys == fBackStorePhys || (fSpareStorePhys && fBackPhys == fSpareStorePhys)) &&
+                fBackPitch >= minRow && (uint64_t)(fHeight - 1) * fBackPitch + minRow <= fBackBytes) {
+                directMode = 1;
+                targetPixels = fBackPixels;
+                targetPitch = fBackPitch;
+                targetBytes = fBackBytes;
+            } else if (canStageSpare() && fSparePhys != fActivePhys && fSparePhys != fBackPhys &&
+                (fSparePhys == fPhys || fSparePhys == fBackStorePhys || fSparePhys == fSpareStorePhys) &&
+                fSparePitch >= minRow && (uint64_t)(fHeight - 1) * fSparePitch + minRow <= fSpareBytes) {
+                directMode = 2;
+                targetPixels = fSparePixels;
+                targetPitch = fSparePitch;
+                targetBytes = fSpareBytes;
+            }
+        }
         bool fused=false;
-        if(fScaled && mask==1U && get32(rec,0x54)!=0 && frame[0]){
+        if(targetPixels && mask==1U && get32(rec,0x54)!=0 && frame[0]){
             YukinoSurface *surface=frame[0];
             uintptr_t address=surface->kernelAddress();
             if(address && surface->pixelFormat==YUKINO_FB_FORMAT_B3A8 && surface->planeCount==2 &&
@@ -737,24 +1158,28 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
                 uint32_t row=p0->bytesPerRow ? p0->bytesPerRow:surface->bytesPerRow;
                 uint64_t start=(uint64_t)surface->offset+p0->offset;
                 if(start<surface->allocSize){
-                    struct lk_framebuffer scaled={(uintptr_t)fScaled->getBytesNoCopy(),
-                        (uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,LK_PIXEL_XRGB8888};
-                    fused=lk_fb_convert_xr10_scaled(&scaled,address+start,
-                        surface->allocSize-start,row,surface->width,surface->height,
-                        fViewport.x,fViewport.y,fViewport.width,fViewport.height)>0;
+                    BlitJob job = {};
+                    job.isXr10 = true;
+                    job.dst = {targetPixels, targetBytes, fWidth, fHeight, targetPitch, LK_PIXEL_XRGB8888};
+                    job.xrSrc = address + start;
+                    job.xrSize = surface->allocSize - start;
+                    job.xrStride = row;
+                    job.xrW = surface->width;
+                    job.xrH = surface->height;
+                    job.flushBase = address + start;
+                    job.flushBytes = surface->allocSize - start;
+                    job.flushStride = row;
+                    job.flushHeight = surface->height;
+                    job.vx = fViewport.x; job.vy = fViewport.y;
+                    job.vw = fViewport.width; job.vh = fViewport.height;
+                    fused = runParallelBlit(&job);
                     if(fused && fB3a8Frames++<3)
-                        IOLog("YUKINO FB: b3a8 fused %ux%u row %u -> %ux%u viewport %dx%d%+d%+d\n",
-                            surface->width,surface->height,row,fWidth,fHeight,
-                            fViewport.width,fViewport.height,fViewport.x,fViewport.y);
+                        IOLog("YUKINO FB: b3a8 fused %ux%u row %u -> %ux%u direct=%d threads=%u\n",
+                            surface->width,surface->height,row,fWidth,fHeight,directMode,fBlitHelpers+1);
                 }
             }
         }
-        /* The 8-bit CA framebuffer preference makes the render server hand
-         * back an opaque full-screen BGRA surface.  Scale it once into the
-         * panel-sized buffer; the generic path would first scale into the
-         * logical canvas and then scale again, and would blend the final
-         * opaque layer as if it carried meaningful alpha. */
-        if(!fused && fScaled && mask==1U && get32(rec,0x54)!=0 && frame[0]){
+        if(!fused && targetPixels && mask==1U && get32(rec,0x54)!=0 && frame[0]){
             YukinoSurface *surface=frame[0];
             uintptr_t address=surface->kernelAddress();
             if(address && surface->pixelFormat==YUKINO_FB_FORMAT_BGRA &&
@@ -763,20 +1188,58 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
                surface->width==fLogicalW && surface->height==fLogicalH &&
                surface->offset<surface->allocSize){
                 uint32_t row=surface->bytesPerRow;
-                struct lk_framebuffer src={address+surface->offset,
-                    surface->allocSize-surface->offset,surface->width,surface->height,
-                    row,(enum lk_pixel_format)LK_PIXEL_ARGB8888};
-                struct lk_framebuffer scaled={(uintptr_t)fScaled->getBytesNoCopy(),
-                    (uint64_t)fRowBytes*fHeight,fWidth,fHeight,fRowBytes,
-                    (enum lk_pixel_format)LK_PIXEL_XRGB8888};
-                fused=lk_fb_blit_scaled(&scaled,&src,0,0,surface->width,surface->height,
-                    fViewport.x,fViewport.y,fViewport.width,fViewport.height,0)>0;
+                BlitJob job = {};
+                job.isXr10 = false;
+                job.dst = {targetPixels, targetBytes, fWidth, fHeight, targetPitch, LK_PIXEL_XRGB8888};
+                job.src = {address + surface->offset, surface->allocSize - surface->offset,
+                    surface->width, surface->height, row, (enum lk_pixel_format)LK_PIXEL_ARGB8888};
+                job.flushBase = address + surface->offset;
+                job.flushBytes = surface->allocSize - surface->offset;
+                job.flushStride = row;
+                job.flushHeight = surface->height;
+                job.vx = fViewport.x; job.vy = fViewport.y;
+                job.vw = fViewport.width; job.vh = fViewport.height;
+                fused = runParallelBlit(&job);
                 if(fused && fBgraFrames++<3)
-                    IOLog("YUKINO FB: bgra fused %ux%u row %u -> %ux%u viewport %dx%d%+d%+d\n",
-                        surface->width,surface->height,row,fWidth,fHeight,
-                        fViewport.width,fViewport.height,fViewport.x,fViewport.y);
+                    IOLog("YUKINO FB: bgra fused %ux%u row %u -> %ux%u direct=%d threads=%u\n",
+                        surface->width,surface->height,row,fWidth,fHeight,directMode,fBlitHelpers+1);
             }
         }
+        if (fused && directMode != 0) {
+            __asm__ volatile("dsb sy" ::: "memory");
+            uint64_t done = mach_absolute_time();
+            yukino_console_set_graphics(1);
+            ++fCpuFrames;
+            fComposeTicks += done - begin;
+            if (done - begin > fMaxFrameTicks) fMaxFrameTicks = done - begin;
+            uint32_t frameId = get32(rec, 0x50);
+            if (directMode == 2) {
+                fSpareReady = true;
+                complete(frameId);
+                return;
+            }
+            fPrepared = {};
+            fFlipPending = true;
+            fFlipId = 0;
+            complete(frameId);
+            struct pearl_scanout_report report = {};
+            (void)pearl_display_scanout_begin(fActivePhys, fBackPhys, fBackPitch, &report);
+            updateDisplayPeriod(report.period_us);
+            fFlipGeneration = report.generation;
+            scanoutFired(this, fScanoutTimer);
+            return;
+        }
+        if (!fused) {
+            for (unsigned layer = 0; layer < YUKINO_FB_LAYERS; ++layer) {
+                YukinoSurface *surface = frame[layer];
+                uintptr_t address = surface != NULL ? surface->kernelAddress() : 0;
+                if (address != 0 && surface->allocSize != 0) {
+                    FlushPoC_DcacheRegion((vm_offset_t)address, surface->allocSize);
+                }
+            }
+        }
+        uintptr_t staging=(uintptr_t)fComposition->getBytesNoCopy();
+        struct lk_framebuffer dst={staging,(uint64_t)fLogicalStride*fLogicalH,fLogicalW,fLogicalH,fLogicalStride,LK_PIXEL_XRGB8888};
         /* Compose against black, never the previous scanout. Removed/moving
          * layers must not leave stale pixels, and blending must not read WC RAM.
          * The cached default surface remains an independent input here. */
@@ -851,6 +1314,10 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
                     fPageFlip = flipReady();
             }
             if (fPageFlip) {
+                if (fFlipPending) {
+                    if (copyToSpare(next)) return;
+                    IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);return;
+                }
                 if (prepareFlip(next)) {
                     scanoutFired(this,fScanoutTimer);
                     return;
@@ -868,6 +1335,38 @@ AppleCLCD::present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO
         } else {
             copyToScanout(next,false);
         }
+}
+
+void AppleCLCD::presentFired(OSObject *owner, __unused IOTimerEventSource *sender)
+{
+    static_cast<AppleCLCD *>(owner)->pumpPending();
+}
+
+void
+AppleCLCD::pumpPending(void)
+{
+    if (!fPageFlip || (scanoutBusy() && !canStageSpare()) || fFlushTicks != 1) return;
+    uint8_t rec[YUKINO_FB_SWAP_REC_SIZE];
+    YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> frame;
+    bool flush = false, redraw = false;
+    IOLockLock(fLock);
+    if (fDirty && !fPowerOff) {
+        memcpy(rec, fPending, sizeof(rec));
+        redraw = fContentDirty;
+        if (redraw) frame.snapshot(fPendingSurface);
+        fDirty = false;
+        fContentDirty = false;
+        flush = true;
+    }
+    IOLockUnlock(fLock);
+    if (!flush) return;
+    if (redraw) {
+        present(rec, frame);
+    } else if (fPrepared.pixels) {
+        fPrepared.id = get32(rec, 0x50);
+    } else {
+        complete(get32(rec, 0x50));
+    }
 }
 
 bool AppleCLCD::flipReady(void)
@@ -895,12 +1394,19 @@ bool AppleCLCD::scanoutBusy(void) const
     return fFlipPending || fScanoutRecovering || fScanoutQuarantined;
 }
 
+bool AppleCLCD::canStageSpare(void) const
+{
+    return fPageFlip && fFlipPending && !fScanoutRecovering && !fScanoutQuarantined &&
+        !fSpareReady && fSparePixels != 0 && fSparePhys != 0;
+}
+
 bool AppleCLCD::copyToBack(const ScanoutFrame &frame)
 {
     const uint64_t row = (uint64_t)fWidth * 4;
     const uint64_t needed = fHeight ? (uint64_t)(fHeight - 1) * fBackPitch + row : 0;
     if (scanoutBusy() || !fBackPixels || !frame.pixels || !fHeight ||
-        fBackPhys == fActivePhys || (fBackPhys != fPhys && fBackPhys != fBackStorePhys) ||
+        fBackPhys == fActivePhys ||
+        (fBackPhys != fPhys && fBackPhys != fBackStorePhys && (!fSpareStorePhys || fBackPhys != fSpareStorePhys)) ||
         fBackPitch < row || frame.stride < row || needed > fBackBytes) return false;
     yukino_console_set_graphics(1);
     uint64_t copyStart=mach_absolute_time();
@@ -919,6 +1425,31 @@ bool AppleCLCD::copyToBack(const ScanoutFrame &frame)
     return true;
 }
 
+bool AppleCLCD::copyToSpare(const ScanoutFrame &frame)
+{
+    const uint64_t row = (uint64_t)fWidth * 4;
+    const uint64_t needed = fHeight ? (uint64_t)(fHeight - 1) * fSparePitch + row : 0;
+    if (!canStageSpare() || !frame.pixels || !fHeight ||
+        fSparePhys == fActivePhys || fSparePhys == fBackPhys ||
+        (fSparePhys != fPhys && fSparePhys != fBackStorePhys && fSparePhys != fSpareStorePhys) ||
+        fSparePitch < row || frame.stride < row || needed > fSpareBytes) return false;
+    yukino_console_set_graphics(1);
+    uint64_t copyStart=mach_absolute_time();
+    for(uint32_t y=0;y<fHeight;++y)
+        memcpy((void *)(fSparePixels+(uint64_t)y*fSparePitch),
+            (void *)(frame.pixels+(uint64_t)y*frame.stride),fWidth*4);
+    uint64_t copied=mach_absolute_time();
+    ++fCpuFrames;
+    fComposeTicks+=frame.composed-frame.begin;
+    fScaleTicks+=frame.scaled-frame.composed;
+    fCopyTicks+=copied-copyStart;
+    uint64_t work=frame.scaled-frame.begin+copied-copyStart;
+    if(work>fMaxFrameTicks)fMaxFrameTicks=work;
+    fSpareReady = true;
+    complete(frame.id);
+    return true;
+}
+
 bool AppleCLCD::prepareFlip(const ScanoutFrame &frame)
 {
     if (!copyToBack(frame)) return false;
@@ -932,11 +1463,12 @@ bool AppleCLCD::prepareFlip(const ScanoutFrame &frame)
     complete(frame.id);
     struct pearl_scanout_report report = {};
     (void)pearl_display_scanout_begin(fActivePhys,fBackPhys,fBackPitch,&report);
+    updateDisplayPeriod(report.period_us);
     fFlipGeneration = report.generation;
     return true;
 }
 
-void AppleCLCD::recoverScanout(void)
+void AppleCLCD::recoverScanout(const struct pearl_scanout_report &report)
 {
     /* Called only after restoration has itself seen a fresh post-write EOF. */
     fPixels = fScanout ? fScanout->kernelAddress() : 0;
@@ -945,6 +1477,10 @@ void AppleCLCD::recoverScanout(void)
     fBackPixels = fBack ? fBack->kernelAddress() : 0;
     fBackPhys = (uintptr_t)fBackStorePhys; fBackPitch = fRowBytes;
     fBackBytes = fBackStoreSize;
+    fSparePixels = fSpare ? fSpare->kernelAddress() : 0;
+    fSparePhys = (uintptr_t)fSpareStorePhys; fSparePitch = fRowBytes;
+    fSpareBytes = fSpareStoreSize;
+    fSpareReady = false;
     if (screenCaptureLock) {
         IOLockLock(screenCaptureLock);
         screenCapturePixels = fPixels;
@@ -952,30 +1488,41 @@ void AppleCLCD::recoverScanout(void)
     }
     uint32_t cancelled = fFlipId ? fFlipId : fPrepared.id;
     fFlipId = 0; fFlipPending = false; fScanoutRecovering = false;
-    fPageFlip = false; fPageFlipCandidate = false; fPrepared = {}; fLastActive = 0;
+    /* retireFlip temporarily disables fPageFlip while a health-triggered
+     * restore owns both buffers. After the restore is confirmed, rearm from
+     * the retained capability, not that temporary enable state. Otherwise
+     * one underflow permanently falls back to copying into the live front. */
+    fPageFlip = fPageFlipCandidate &&
+        (report.error == PEARL_SCANOUT_ERROR_CANCELLED ||
+         report.error == PEARL_SCANOUT_ERROR_TIMEOUT);
+    fPageFlipCandidate = fPageFlip;
+    fPrepared = {}; fLastActive = 0;
     ++fFlipRecoveries;
     complete(cancelled);
     IOLockLock(fLock);fDirty=true;fContentDirty=true;IOLockUnlock(fLock);
-    IOLog("YUKINO FB: fresh EOF confirmed inherited scanout restoration; full back buffer retained\n");
+    IOLog("YUKINO FB: inherited scanout restored; error=%u page flip eligible=%u\n",
+          report.error,fPageFlip);
 }
 
 void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
 {
+    const bool confirmed = report.observed_active
+        ? report.observed_event == report.submitted_event && report.observed_ns > report.submitted_ns
+        : report.observed_event > report.submitted_event && report.observed_ns >= report.submitted_ns;
     if (!fFlipPending || report.generation != fFlipGeneration ||
         report.phase != PEARL_SCANOUT_RETIRED || report.from != fActivePhys ||
-        report.to != fBackPhys || !report.submitted_event ||
-        report.observed_event <= report.submitted_event || report.touched ||
-        report.observed_ns < report.submitted_ns || report.retired_ns < report.observed_ns) {
-        fScanoutQuarantined = true; fPageFlip = false;
+        report.to != fBackPhys || !report.submitted_event || report.touched ||
+        report.retired_ns < report.observed_ns || !confirmed) {
+        fScanoutQuarantined = true; fPageFlip = false; fSpareReady = false;
         complete(fFlipId);fFlipId=0;fFlipPending=false;fPrepared={};
         IOLog("YUKINO FB: invalid EOF retirement; scanout buffers retained\n");
         return;
     }
     if (pearl_display_scanout_health() != 0) {
-        fPageFlip = false; fScanoutRecovering = true;
+        fPageFlip = false; fScanoutRecovering = true; fSpareReady = false;
         struct pearl_scanout_report restored = {};
         int result = pearl_display_scanout_restore(&restored);
-        if (result == PEARL_SCANOUT_RECOVERED) recoverScanout();
+        if (result == PEARL_SCANOUT_RECOVERED) recoverScanout(restored);
         else if (result < 0) {
             fScanoutQuarantined=true;fScanoutRecovering=false;
             complete(fFlipId);fFlipId=0;fFlipPending=false;fPrepared={};
@@ -983,8 +1530,8 @@ void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
         IOLog("YUKINO FB: OVL health failure; asynchronous restore result=%d\n",result);
         return;
     }
-    /* Publish all ownership and screenshot pointers together, after the new
-     * event generation was observed and both plane descriptors verified. */
+    /* Publish ownership and the screenshot together after active scanout or
+     * the next EOF confirms the flip and both plane descriptors verify. */
     if (screenCaptureLock) IOLockLock(screenCaptureLock);
     uintptr_t pixels=fPixels;fPixels=fBackPixels;fBackPixels=pixels;
     uintptr_t physical=fActivePhys;fActivePhys=fBackPhys;fBackPhys=physical;
@@ -1002,7 +1549,8 @@ void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
     uint64_t waited=report.retired_ns-report.started_ns;
     if (waited>fMaxFlipWaitNs) fMaxFlipWaitNs=waited;
     complete(id);
-    if(!fConsolePaused){fConsolePaused=true;IOLog("YukinoXNU: first iOS display frame confirmed by new EOF\n");}
+    if(!fConsolePaused){fConsolePaused=true;IOLog("YukinoXNU: first iOS display frame confirmed by %s\n",
+        report.observed_active ? "active scanout" : "new EOF");}
     if (fFrames == 1 || fFrames % 120 == 0) {
         uint64_t composeNs,scaleNs,copyNs,maxNs;
         absolutetime_to_nanoseconds(fComposeTicks/fCpuFrames,&composeNs);
@@ -1016,6 +1564,30 @@ void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
             fFlipConfirmNs/fFlips/1000,fMaxFlipWaitNs/1000,fFlipGeneration,
             report.submitted_event,report.observed_event);
     }
+    /* Launch a pre-staged triple-buffer frame immediately for the next EOF
+     * without waiting for another CPU compose/copy cycle. */
+    if (fSpareReady && fPageFlip && !fScanoutRecovering && !fScanoutQuarantined) {
+        bool off = false;
+        IOLockLock(fLock); off = fPowerOff; IOLockUnlock(fLock);
+        if (!off) {
+            uintptr_t spPx=fBackPixels;fBackPixels=fSparePixels;fSparePixels=spPx;
+            uintptr_t spPh=fBackPhys;fBackPhys=fSparePhys;fSparePhys=spPh;
+            uint32_t spPi=fBackPitch;fBackPitch=fSparePitch;fSparePitch=spPi;
+            uint64_t spBy=fBackBytes;fBackBytes=fSpareBytes;fSpareBytes=spBy;
+            fSpareReady=false;
+            fFlipPending=true;
+            fFlipId=0;
+            struct pearl_scanout_report nextReport = {};
+            (void)pearl_display_scanout_begin(fActivePhys,fBackPhys,fBackPitch,&nextReport);
+            updateDisplayPeriod(nextReport.period_us);
+            fFlipGeneration=nextReport.generation;
+            if (fScanoutTimer) fScanoutTimer->wakeAtTime(mach_absolute_time()+fVblankPollInterval);
+        } else {
+            fSpareReady=false;
+        }
+    }
+    /* A swap received while all buffers were busy can now be staged or flipped. */
+    if (fPresentTimer) fPresentTimer->setTimeoutUS(1);
 }
 
 void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
@@ -1028,9 +1600,8 @@ void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
     if (fb->fFlipPending || fb->fScanoutRecovering) {
         struct pearl_scanout_report report = {};
         int result;
-        if (off && !fb->fScanoutRecovering) {
-            fb->fPageFlip=false;fb->fScanoutRecovering=true;
-            result=pearl_display_scanout_restore(&report);
+        if (off) {
+            result=pearl_display_scanout_cancel(&report);
         } else result=pearl_display_scanout_poll(&report);
         if (result == PEARL_SCANOUT_WAITING) {
             sender->wakeAtTime(mach_absolute_time()+fb->fVblankPollInterval);
@@ -1043,20 +1614,25 @@ void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
             return;
         }
         if (result == PEARL_SCANOUT_RECOVERED && report.phase == PEARL_SCANOUT_RESTORED) {
-            fb->recoverScanout();
+            fb->recoverScanout(report);
             return;
         }
         ++fb->fFlipFails;
-        fb->fPageFlip=false;fb->fPageFlipCandidate=false;
-        fb->fFlipPending=false;fb->fScanoutRecovering=false;
-        if (result != PEARL_SCANOUT_REFUSED || report.touched) {
+        const bool retry = result == PEARL_SCANOUT_REFUSED && !report.touched;
+        if (!retry) {
+            fb->fPageFlip=false;fb->fPageFlipCandidate=false;
+        }
+        fb->fFlipPending=false;fb->fScanoutRecovering=false;fb->fSpareReady=false;
+        if (!retry) {
             fb->fScanoutQuarantined=true;
             fb->complete(fb->fFlipId);fb->fFlipId=0;fb->fPrepared={};
             IOLog("YUKINO FB: scanout confirmation/restore failed; buffers pinned, CPU writes stopped error=%u\n",report.error);
             return;
         }
-        fb->fFlipId=0;
-        IOLog("YUKINO FB: scanout refused before address writes; confirmed front remains copy fallback error=%u\n",report.error);
+        fb->complete(fb->fFlipId);
+        fb->fFlipId=0;fb->fPrepared={};fb->fLastActive=0;
+        IOLog("YUKINO FB: scanout refused before address writes; retrying page flip next frame error=%u\n",report.error);
+        return;
     }
     if (!fb->fPrepared.pixels) return;
     if (off) {
@@ -1397,6 +1973,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
         IOReturn ret = kIOReturnSuccess;
 	uint64_t out[2] = { 0, 0 };
 	uint32_t outCount = 0;
+	bool structFilled = false;
 
 	switch (selector) {
 	case kYukinoFBGetLayerDefaultSurface:
@@ -1453,8 +2030,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kYukinoFBRequestPowerChange:
 		if (args->scalarInputCount >= 1) {
 			bool off = args->scalarInput[0] == 0;
+            bool woke = false;
 			IOLockLock(fFB->fLock);
 			if (off != fFB->fPowerOff) {
+                woke = !off;
 				fFB->fPowerOff = off;
 				fFB->fFadeStep = 0;
 				fFB->fDirty = true;     /* on: redraw the latest frame */
@@ -1465,6 +2044,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
             __atomic_store_n(&screenCaptureOff,(unsigned)off,__ATOMIC_RELEASE);
             pearl_backlight_power(!off);
             yukino_touch_display_power(!off);
+            /* Discard stale OVL underflow status accumulated during sleep/wake
+             * before the first post-wake hardware flip retires. */
+            if (woke) (void)pearl_display_scanout_health();
 		}
 		break;
         case kYukinoFBSwapWait:
@@ -1480,6 +2062,35 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
                 IOLockUnlock(fFB->fLock);
             }
             break;
+        case kYukinoFBChangeFrameInfo:
+            break;
+        case kYukinoFBSupportedFrameInfo:
+            if (args->scalarOutputCount >= 1) {
+                out[0] = 0;
+                outCount = 1;
+            }
+            break;
+        case kYukinoFBGetCurrentAbsoluteTime:
+            if (args->scalarOutputCount < 1) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            out[0] = mach_absolute_time();
+            outCount = 1;
+            break;
+        case kYukinoFBGetBlock:
+            if (args->structureOutput == NULL) {
+                ret = kIOReturnBadArgument;
+                break;
+            }
+            bzero(args->structureOutput, args->structureOutputSize);
+            if (args->scalarInputCount >= 1 && args->scalarInput[0] == 0x40 &&
+                args->structureOutputSize >= 12) {
+                uint32_t ids[2] = { YUKINO_FB_COLOR_ID, YUKINO_FB_TIMING_ID };
+                memcpy((uint8_t *)args->structureOutput + 4, ids, sizeof(ids));
+            }
+            structFilled = true;
+            break;
         default:
             ret=kIOReturnUnsupported;
             break;
@@ -1490,7 +2101,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		args->scalarOutput[i] = i < outCount ? out[i] : 0;
 	}
 	args->scalarOutputCount=outCount;
-	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+	if (!structFilled && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
 		bzero(args->structureOutput, args->structureOutputSize);
 	}
     bool log=selector<128 ? !(__atomic_fetch_or(&yukino_fb_logged[selector/64],1ULL<<(selector%64),

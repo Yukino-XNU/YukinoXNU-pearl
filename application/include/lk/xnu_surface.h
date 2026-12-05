@@ -66,18 +66,41 @@ public:
 	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 	OSDictionary             *values;       /* bounded per-surface attachments */
+	uint64_t                  maliSeq;      /* shared by every GPU import of this surface */
 
-	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+	bool init() APPLE_KEXT_OVERRIDE { maliSeq=0; return OSObject::init(); }
 	void free() APPLE_KEXT_OVERRIDE;
 
 	/* Kernel address of the pixels (mapped on first use), or 0. */
 	uintptr_t kernelAddress();
     void beginDisplayUse();
     void endDisplayUse();
+    bool gpuReady();
 };
 
 /* Retained surface for an id, or NULL. */
 YukinoSurface *yukino_surface_copy(uint32_t id);
+
+/*
+ * Retained surface whose per-client mapping in `task` covers
+ * [address, address + size), or NULL.  `base` receives the mapping's first
+ * address, so the caller can recover the offset it asked about.  Used by the
+ * GPU's host-BO import: a surface's user mapping is a cache-mode mapping the
+ * generic address-range wire cannot pin, but the surface's own descriptor can
+ * be handed to the GPU directly.
+ */
+YukinoSurface *yukino_surface_for_address(task_t task, mach_vm_address_t address,
+    mach_vm_size_t size, mach_vm_address_t *base);
+
+/* Observations only: the registry can change after a failed host import. */
+struct yukino_surface_address_probe {
+	uint32_t occupied, task_entries, covering, overlapping;
+	uint32_t surface_id, alloc_size, pixel_format, cache_mode;
+	mach_vm_address_t base;
+	mach_vm_size_t length;
+};
+void yukino_surface_probe_address(task_t task, mach_vm_address_t address,
+    mach_vm_size_t size, struct yukino_surface_address_probe *out);
 
 /*
  * Publish physical memory (the panel framebuffer) as a surface. Returns a

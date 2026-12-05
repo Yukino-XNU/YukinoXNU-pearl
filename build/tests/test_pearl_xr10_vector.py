@@ -21,6 +21,7 @@ class Xr10VectorTests(unittest.TestCase):
             result = subprocess.run(['qemu-aarch64', '-L', '/usr/aarch64-linux-gnu', str(output)],
                                     capture_output=True, text=True, check=True, timeout=30)
             self.assertIn('XR10 vector PASS', result.stdout)
+            self.assertIn('BGRA vector PASS', result.stdout)
             self.assertIn('signal preemptions', result.stdout)
             print(result.stdout.strip())
 if __name__ == '__main__':

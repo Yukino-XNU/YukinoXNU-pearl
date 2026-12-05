@@ -39,6 +39,28 @@ static void run(unsigned sw,unsigned sh,unsigned pw,unsigned ph,int dx,int dy,in
  for(unsigned y=0;y<ph;y++)for(size_t i=pw*4;i<ds;i++)assert(storage[64+y*ds+i]==0xa5);
  free(storage);free(source);
 }
+static void bgra_panel(void){
+ const unsigned sw=1125,sh=2562,pw=1080,ph=2460,ss=4608,ds=4352;
+ uint8_t *source=malloc(ss*sh),*storage=malloc(ds*ph+128);
+ assert(source&&storage);
+ memset(storage,0xa5,ds*ph+128);
+ for(unsigned y=0;y<sh;y++)for(unsigned x=0;x<sw;x++)
+  ((uint32_t *)(source+y*ss))[x]=y*0x01072119U+x*0x03050711U;
+ struct lk_framebuffer s={(uintptr_t)source,ss*sh,sw,sh,ss,LK_PIXEL_ARGB8888};
+ struct lk_framebuffer d={(uintptr_t)(storage+64),ds*ph,pw,ph,ds,LK_PIXEL_XRGB8888};
+ setfpsr(UINT64_C(0x0800009f));set_canaries();
+ assert(lk_fb_blit_scaled(&d,&s,0,0,sw,sh,0,0,pw,ph,0)==1);
+ assert(fpsr()==UINT64_C(0x0800009f));check_canaries();
+ for(unsigned y=0;y<ph;y++){
+  const uint32_t *in=(const void *)(source+(y*sh/ph)*ss);
+  const uint32_t *out=(const void *)(storage+64+y*ds);
+  for(unsigned x=0;x<pw;x++)assert(out[x]==(in[x*sw/pw]|0xff000000U));
+  for(unsigned x=pw*4;x<ds;x++)assert(storage[64+y*ds+x]==0xa5);
+ }
+ for(unsigned i=0;i<64;i++)assert(storage[i]==0xa5&&storage[ds*ph+64+i]==0xa5);
+ free(storage);free(source);
+ puts("BGRA vector PASS: Pearl canvas -> panel, pixels, padding, FPSR and d8-d15");
+}
 int main(){
  assert(lk_fb_xr10_vector_supported()==1);
  signal(SIGALRM,interrupt_test);struct itimerval timer={{0,500},{0,500}};assert(!setitimer(ITIMER_REAL,&timer,NULL));
@@ -49,6 +71,7 @@ int main(){
  run(32,32,15,15,0,0,15,15,0);
  run(5,5,11,11,2,2,7,7,0);
  for(unsigned w=1;w<34;w++)run(w,9,w,9,0,0,w,9,0);
+ bgra_panel();
  timer=(struct itimerval){{0,0},{0,0}};assert(!setitimer(ITIMER_REAL,&timer,NULL));assert(signals>0);
  printf("XR10 vector PASS: >3.7M pixel reference checks, row/alloc guards, clipping and tails, d8-d15/FPSR, %d signal preemptions\n",signals);
 }

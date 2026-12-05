@@ -78,8 +78,9 @@ int yukino_console_graphics_active(void){return graphics;}
 int yukino_console_framebuffer(struct lk_framebuffer *fb){
  *fb=(struct lk_framebuffer){.base=0xfe14f000,.size=4352ULL*2460,.width=1080,.height=2460,.stride=4352};return 0;}
 int PE_parse_boot_argn(const char *name,void *v,int size){
- if(!strcmp(name,"panel-hz"))return 0;
- assert(!strcmp(name,"disp-probe") && size==4);memcpy(v,&enabled,4);return 1;}
+ assert(size==4);
+ if(!strcmp(name,"panel-hz") || !strcmp(name,"phz"))return 0;
+ assert(!strcmp(name,"disp-probe"));memcpy(v,&enabled,4);return 1;}
 int SecureDTLookupEntry(void *root,const char *path,DTEntry *entry){
  (void)root;assert(!strcmp(path,"/yukino-framebuffer"));*entry=(void *)1;return 0;}
 int SecureDTGetProperty(DTEntry node,const char *name,const void **v,unsigned *size){
@@ -115,6 +116,11 @@ int main(int argc,char **argv){assert(argc==2);int mode=atoi(argv[1]);enabled=(m
   right_rdma_page[0x12c/4]=2460;
   dsi_page[0x28/4]=60;
   assert(pearl_display_scanout_blank()==1);
+  dsi_page[0x58/4]=380;
+  assert(pearl_display_scanout_blank()==1);
+  dsi_page[0x28/4]=1330;
+  assert(pearl_display_scanout_blank()==-1);
+  dsi_page[0x28/4]=60;
   dsi_page[0x58/4]=973;
   assert(pearl_display_scanout_blank()==-1);
   return 0;
