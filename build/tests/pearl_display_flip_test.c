@@ -59,7 +59,7 @@ static int blank(void *context) { return ((struct fixture *)context)->blank; }
 static int active(void *context) { return ((struct fixture *)context)->active; }
 static struct pearl_scanout_ops ops(struct fixture *f)
 {
-    struct pearl_scanout_ops o = {read32, write32, now_ns, blank, f, active};
+    struct pearl_scanout_ops o = {read32, write32, now_ns, blank, f, active, NULL, NULL};
     return o;
 }
 static struct pearl_scanout_transaction setup(struct fixture *f)
@@ -299,5 +299,27 @@ int main(void)
     assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_OBSERVED && !t.report.observed_active);
     assert(t.report.observed_event > t.report.submitted_event);
     assert(poll(&t,&f)==PEARL_SCANOUT_PRESENTED && t.physical==FRONT);
-    puts("MT6895 CPU scanout: owned W0C, stale/racing EOF, delayed frame, bounded polling, partial writes, timeout, sleep cancellation, 90Hz restore active-confirm, shadow-latch flip and teardown restoration PASS");
+
+    /* Fast VFP 1-flip-per-VSync chaining: retire immediately on EOF #2 and
+     * allow a pre-staged next flip to submit in the exact same VFP window
+     * (within 120 us), while refusing same-VFP submit if blank closed or stale. */
+    t=setup(&f);t.fast_vfp=1;o=ops(&f);
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,8334));
+    eof(&f,1000);
+    assert(!poll(&t,&f) && t.report.phase==PEARL_SCANOUT_SUBMITTED);
+    eof(&f,9334);
+    assert(poll(&t,&f)==PEARL_SCANOUT_PRESENTED && t.physical==BACK);
+    assert(t.report.phase==PEARL_SCANOUT_RETIRED && t.vfp_eof_ns!=0);
+    /* Pre-staged flip begins 20 us later in the same VFP: submits immediately. */
+    f.ns=9354ULL*1000;f.blank=1;
+    assert(!pearl_scanout_begin(&t,&o,BACK,FRONT,PITCH,8334));
+    assert(t.report.phase==PEARL_SCANOUT_SUBMITTED && t.report.touched && t.vfp_eof_ns==0);
+    assert(f.regs[0][0xf40/4]==(lk_u32)FRONT);
+    /* Next EOF retires FRONT immediately; a late begin (>120 us) stays PENDING. */
+    eof(&f,17668);
+    assert(poll(&t,&f)==PEARL_SCANOUT_PRESENTED && t.physical==FRONT);
+    f.ns=17850ULL*1000;f.blank=1;
+    assert(!pearl_scanout_begin(&t,&o,FRONT,BACK,PITCH,8334));
+    assert(t.report.phase==PEARL_SCANOUT_PENDING && !t.report.touched);
+    puts("MT6895 CPU scanout: owned W0C, stale/racing EOF, delayed frame, bounded polling, partial writes, timeout, sleep cancellation, 90Hz restore active-confirm, shadow-latch flip, fast-VFP 120Hz chaining and teardown restoration PASS");
 }

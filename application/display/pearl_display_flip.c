@@ -104,6 +104,11 @@ static int check_planes(const struct pearl_scanout_transaction *t,
 }
 
 static int request_restore(struct pearl_scanout_transaction *t,
+    const struct pearl_scanout_ops *ops, unsigned error);
+static int program_planes(struct pearl_scanout_transaction *t,
+    const struct pearl_scanout_ops *ops, int restoring, int require_blank);
+
+static int request_restore(struct pearl_scanout_transaction *t,
     const struct pearl_scanout_ops *ops, unsigned error)
 {
     t->report.error = error;
@@ -150,9 +155,33 @@ int pearl_scanout_begin(struct pearl_scanout_transaction *t,
     t->report.phase = PEARL_SCANOUT_PENDING;
     t->deadline_ns = t->report.started_ns + frame_limit(t);
     /* The request never consumes an inherited old status as its submission
-     * boundary. New EOFs are serviced by subsequent timer polls. */
+     * boundary. New EOFs are serviced by subsequent timer polls, except when
+     * fast_vfp chains a pre-staged flip within the same fresh VFP blanking
+     * window that just retired the previous front (<= 120 us after its EOF). */
     int edge = take_eof(t, ops);
     if (edge < 0) return fail(t, (unsigned)-edge);
+    if (t->fast_vfp && t->vfp_eof_ns != 0 &&
+        t->report.started_ns >= t->vfp_eof_ns &&
+        (t->report.started_ns - t->vfp_eof_ns) <= 120000ULL &&
+        ops->blank(ops->context) == 1) {
+        int programmed = program_planes(t, ops, 0, 1);
+        if (programmed == 0) {
+            int drained = take_eof(t, ops);
+            if (drained < 0) return request_restore(t, ops, (unsigned)-drained);
+            t->vfp_eof_ns = 0;
+            t->report.submitted_event = t->report.events;
+            t->report.submitted_ns = ops->now_ns(ops->context);
+            t->deadline_ns = t->report.submitted_ns + frame_limit(t);
+            t->report.phase = PEARL_SCANOUT_SUBMITTED;
+            return PEARL_SCANOUT_WAITING;
+        }
+        if (programmed < 0) {
+            t->vfp_eof_ns = 0;
+            if (t->report.touched) return request_restore(t, ops, (unsigned)-programmed);
+            return fail(t, (unsigned)-programmed);
+        }
+    }
+    t->vfp_eof_ns = 0;
     return PEARL_SCANOUT_WAITING;
 }
 
@@ -173,7 +202,12 @@ static int program_planes(struct pearl_scanout_transaction *t,
             ops->read(ops->context, p->base, OVL_PITCH(p->layer), &pitch_low[i]))
             return -PEARL_SCANOUT_ERROR_IO;
     }
-    if (require_blank && ops->blank(ops->context) != 1) return 1;
+    int irq_state = 0;
+    if (ops->irq_disable) irq_state = ops->irq_disable(ops->context);
+    if (require_blank && ops->blank(ops->context) != 1) {
+        if (ops->irq_restore) ops->irq_restore(ops->context, irq_state);
+        return 1;
+    }
     for (unsigned i = 0; i < t->count; ++i) {
         const struct pearl_scanout_plane *p = &t->plane[i];
         lk_u64 address = restoring ? p->orig_source : t->report.to + p->x * 4U;
@@ -185,10 +219,14 @@ static int program_planes(struct pearl_scanout_transaction *t,
         if (ops->write(ops->context, p->base, OVL_ADDR(p->layer), (lk_u32)address) ||
             (addr_hi != high[i] && ops->write(ops->context, p->base, OVL_ADDR_HIGH(p->layer), addr_hi)) ||
             (pitch_hi != pitch_high[i] && ops->write(ops->context, p->base, OVL_PITCH_HIGH(p->layer), pitch_hi)) ||
-            (pitch_lo != pitch_low[i] && ops->write(ops->context, p->base, OVL_PITCH(p->layer), pitch_lo)))
+            (pitch_lo != pitch_low[i] && ops->write(ops->context, p->base, OVL_PITCH(p->layer), pitch_lo))) {
+            if (ops->irq_restore) ops->irq_restore(ops->context, irq_state);
             return -PEARL_SCANOUT_ERROR_IO;
+        }
     }
-    if (require_blank && ops->blank(ops->context) != 1) return -PEARL_SCANOUT_ERROR_TIMEOUT;
+    int still_blank = require_blank ? ops->blank(ops->context) : 1;
+    if (ops->irq_restore) ops->irq_restore(ops->context, irq_state);
+    if (require_blank && still_blank != 1) return -PEARL_SCANOUT_ERROR_TIMEOUT;
     return check_planes(t, ops, 1, restoring);
 }
 
@@ -342,6 +380,20 @@ int pearl_scanout_poll(struct pearl_scanout_transaction *t, const struct pearl_s
         }
         t->report.observed_event = t->report.events;
         t->report.observed_ns = t->edge_ns;
+        if (t->fast_vfp && !restoring) {
+            for (unsigned i = 0; i < t->count; ++i) {
+                struct pearl_scanout_plane *p = &t->plane[i];
+                p->source = t->report.to + p->x * 4U;
+                p->pitch = t->target_pitch;
+            }
+            t->physical = t->report.to;
+            t->report.retired_ns = t->edge_ns;
+            t->report.phase = PEARL_SCANOUT_RETIRED;
+            t->report.touched = 0;
+            t->vfp_eof_ns = t->edge_ns;
+            t->result = PEARL_SCANOUT_PRESENTED;
+            return t->result;
+        }
         t->report.phase = restoring ? PEARL_SCANOUT_RESTORE_OBSERVED : PEARL_SCANOUT_OBSERVED;
         return PEARL_SCANOUT_WAITING;
     }

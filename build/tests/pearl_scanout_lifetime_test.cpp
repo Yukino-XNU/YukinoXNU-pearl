@@ -77,12 +77,12 @@ int pearl_display_scanout_cancel(pearl_scanout_report *r)
 
 struct AppleCLCD:IOService {
     struct ScanoutFrame {uintptr_t pixels;uint32_t stride,id;uint64_t begin,composed,scaled;} fPrepared{};
-    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0;
+    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0,fGceStorePhys=0;
     uint32_t fWidth=1080,fHeight=2460,fRowBytes=4352;
     uintptr_t fPixels=0,fBackPixels=0,fSparePixels=0,fActivePhys=fPhys,fBackPhys=fBackStorePhys,fSparePhys=0;
     uint32_t fActivePitch=4352,fBackPitch=4352,fSparePitch=0;
     uint64_t fActiveBytes=0,fBackBytes=0,fSpareBytes=0;
-    void *fBackStore=nullptr,*fSpareStore=nullptr;size_t fBackStoreSize=0,fSpareStoreSize=0;
+    void *fBackStore=nullptr,*fSpareStore=nullptr,*fGceStore=nullptr;size_t fBackStoreSize=0,fSpareStoreSize=0,fGceStoreSize=0;
     YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSpare=nullptr,*fSurface=nullptr;
     Buffer *fScaled=nullptr,*fComposition=nullptr;
     IOLock *fLock=nullptr;Clients *fClients=nullptr;WorkLoop *fWorkLoop=nullptr;
@@ -92,11 +92,11 @@ struct AppleCLCD:IOService {
     bool fPageFlip=true,fPageFlipCandidate=true,fPageFlipProbed=true,fFlipPending=false,fSpareReady=false;
     bool fScanoutRecovering=false,fScanoutQuarantined=false,fPowerOff=false,fConsolePaused=false;
     bool fDirty=false,fContentDirty=false,fTouchDebug=false;
-    uint32_t fFlipId=0,fCompleted=0,fFadeStep=0,fFlushTicks=1;
+    uint32_t fFlipId=0,fCompleted=0,fFadeStep=0,fFlushTicks=1,fConsecutiveUnderflows=0;
     uint64_t fFlipGeneration=0,fFlips=0,fFlipFails=0,fFlipRecoveries=0;
     uint64_t fFlipPendingNs=0,fFlipConfirmNs=0,fMaxFlipWaitNs=0;
     uint64_t fFrames=0,fCpuFrames=0,fComposeTicks=0,fScaleTicks=0,fCopyTicks=0,fMaxFrameTicks=0;
-    uint64_t fLastActive=0,fScanoutDeadline=1000000,fVblankEdgeWindow=1250,fVblankPollInterval=500;
+    uint64_t fLastActive=0,fScanoutDeadline=1000000,fLastEofMach=0,fEofLeadTicks=1500,fMeasuredPeriodTicks=0,fVblankEdgeWindow=1250,fVblankPollInterval=250;
     uint64_t fVsyncCount=0,fVblankDrops=0;
     uint8_t fPending[YUKINO_FB_SWAP_REC_SIZE]{};
     YukinoSurface *fPendingSurface[YUKINO_FB_LAYERS]{};
@@ -108,6 +108,7 @@ struct AppleCLCD:IOService {
     bool prepareFlip(const ScanoutFrame &);
     void retireFlip(const pearl_scanout_report &);
     void recoverScanout(const pearl_scanout_report &);
+    void scheduleScanoutPoll(IOTimerEventSource *);
     void complete(uint32_t);
     void free(void);
     static void scanoutFired(OSObject *,IOTimerEventSource *);
@@ -260,12 +261,13 @@ int main()
         fb.free();assert(!contiguous_frees && !f.backSurface.releases);
     }
     {
-        /* A health-triggered restore disables the enable bit temporarily,
-         * but must retain the ability to resume private-buffer flips. */
+        /* Fatal health failure (-1) triggers immediate restore and still retains
+         * the ability to resume private-buffer flips; transient underflow (+1)
+         * requires 3 consecutive frames before triggering a restore. */
         Fixture f;auto &fb=f.fb;
         for(unsigned cycle=0;cycle<3;++cycle){
             assert(fb.prepareFlip(f.frame(40+cycle)));f.observed();
-            health_result=1;mock_result=PEARL_SCANOUT_WAITING;
+            health_result=-1;mock_result=PEARL_SCANOUT_WAITING;
             fb.retireFlip(mock_report);
             assert(!fb.fPageFlip && fb.fPageFlipCandidate && fb.fScanoutRecovering);
             assert(fb.scanoutBusy() && !fb.fFlips && restore_calls==cycle+1);
@@ -278,8 +280,11 @@ int main()
             assert(f.front[0]==0x11 && fb.fFlipRecoveries==cycle+1);
         }
         assert(fb.prepareFlip(f.frame(44)));f.observed();
-        AppleCLCD::scanoutFired(&fb,&f.timer);
-        assert(fb.fFlips==1 && fb.fActivePhys==fb.fBackStorePhys);
+        health_result=1;
+        AppleCLCD::scanoutFired(&fb,&f.timer); /* single transient underflow: tolerated */
+        assert(fb.fFlips==1 && fb.fConsecutiveUnderflows==1 && !fb.fScanoutRecovering);
+        health_result=0;
+        assert(fb.fActivePhys==fb.fBackStorePhys);
         assert(screenCapturePixels==(uintptr_t)f.back.data() && f.front[0]==0x11);
         fb.free();assert(!contiguous_frees);
     }
@@ -312,9 +317,9 @@ int main()
     {
         Fixture f;auto &fb=f.fb;
         fb.updateDisplayPeriod(16667);
-        assert(fb.fVsyncInterval==16667 && fb.fVblankPollInterval==500);
+        assert(fb.fVsyncInterval==16667 && fb.fVblankPollInterval==250);
         fb.updateDisplayPeriod(11112);
-        assert(fb.fVsyncInterval==11112 && fb.fVblankPollInterval==50);
+        assert(fb.fVsyncInterval==11112 && fb.fVblankPollInterval==25);
         fb.updateDisplayPeriod(0);
         assert(fb.fVsyncInterval==11112);
         fb.fRequestedHz=30;fb.updateDisplayPeriod(16667);

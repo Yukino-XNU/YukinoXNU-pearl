@@ -70,6 +70,8 @@ struct pearl_scanout_transaction {
     lk_u32 paused;
     lk_u32 shadow_latch;
     lk_u32 shadow_submitted;
+    lk_u32 fast_vfp;
+    lk_u64 vfp_eof_ns;
     int result;
 };
 struct pearl_scanout_ops {
@@ -80,6 +82,9 @@ struct pearl_scanout_ops {
     void *context;
     /* Optional observation of both pipes scanning active lines after blank. */
     int (*active)(void *);
+    /* Optional short (<3 us) local IRQ disable around dual-pipe OVL writes. */
+    int (*irq_disable)(void *);
+    void (*irq_restore)(void *, int);
 };
 
 /* Period for the verified inherited line clock (60 Hz at 3810 lines).

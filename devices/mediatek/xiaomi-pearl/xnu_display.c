@@ -10,12 +10,13 @@
 #include <mach/mach_time.h>
 #include <lk/xnu_console.h>
 #include <lk/pearl_display_probe.h>
+#include <lk/pearl_gce_cmdq.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 static lk_u32 started;
 static struct pearl_display_snapshot snapshot;
 struct display_mappings {
-    struct { lk_u64 physical; vm_offset_t virtual_address; } pages[24];
+    struct { lk_u64 physical; vm_offset_t virtual_address; } pages[32];
     unsigned count;
 };
 static struct display_mappings diagnostic_mappings, scanout_mappings;
@@ -363,9 +364,15 @@ int pearl_display_scanout_query(lk_u64 physical, struct pearl_display_scanout *i
     }
     candidate.physical = physical;
     candidate.original_physical = physical;
-    int vblank_gate = 0;
-    PE_parse_boot_argn("fb-vblank-gate", &vblank_gate, sizeof(vblank_gate));
-    candidate.shadow_latch = vblank_gate == 1 ? 0U : 1U;
+    /* Keep VFP-blank gating by default: writing OVL4/OVL6 addresses during
+     * active scanout on the inherited LK pipe causes mid-frame underflow noise. */
+    int shadow_latch = 0;
+    PE_parse_boot_argn("fb-shadow-latch", &shadow_latch, sizeof(shadow_latch));
+    candidate.shadow_latch = shadow_latch == 1 ? 1U : 0U;
+    /* Enable 1-flip-per-VSync fast VFP chaining by default (escape hatch: fb-fast-vfp=0). */
+    int fast_vfp = 1;
+    PE_parse_boot_argn("fb-fast-vfp", &fast_vfp, sizeof(fast_vfp));
+    candidate.fast_vfp = fast_vfp == 1 ? 1U : 0U;
     scanout_flip = candidate;
     *info = found;
     return 0;
@@ -385,22 +392,50 @@ static lk_u64 scanout_now_ns(void *context)
     return ns;
 }
 
+/* Fast VFP-only check for steady-state 120Hz flipping (~197 us VFP window):
+ * requires DSI_STATE_DBG7[12] (VFP_PERIOD) == 1 so we NEVER write OVL4/OVL6
+ * during VSA/VBP line-0 pre-fetch (which glitches the top-left corner under
+ * BYPASS_SHADOW=1), plus the 4 active pipe line counters == 2460. */
 static int scanout_blank(void *context)
 {
     (void)context;
-    return pearl_display_scanout_blank();
+    lk_u32 dbg7 = 0, roi4 = 0, roi6 = 0, out0 = 0, out2 = 0;
+    if (read32(&scanout_mappings, PEARL_SCANOUT_DSI_BASE, 0x164, &dbg7) ||
+        dbg7 == 0xffffffffU) return -1;
+    if (!(dbg7 & (1U << 12))) return 0;
+    if (read32(&scanout_mappings, 0x14004000ULL, 0x244, &roi4) ||
+        read32(&scanout_mappings, 0x14404000ULL, 0x244, &roi6) ||
+        read32(&scanout_mappings, 0x14006000ULL, 0x12c, &out0) ||
+        read32(&scanout_mappings, 0x14406000ULL, 0x12c, &out2)) return -1;
+    if (roi4 == 0xffffffffU || roi6 == 0xffffffffU ||
+        out0 == 0xffffffffU || out2 == 0xffffffffU) return -1;
+    return (((roi4 >> 16) & 0x1fffU) == PEARL_SCANOUT_HEIGHT &&
+            ((roi6 >> 16) & 0x1fffU) == PEARL_SCANOUT_HEIGHT &&
+            out0 == PEARL_SCANOUT_HEIGHT &&
+            out2 == PEARL_SCANOUT_HEIGHT) ? 1 : 0;
 }
 
-static int scanout_active(void *context)
+static int scanout_irq_disable(void *context)
 {
     (void)context;
-    lk_u32 lines[4];
-    if (scanout_lines(lines)) return -1;
-    /* A wrapped counter alone can be a reset during blank. Require pixels
-     * to have reached RDMA output on both sides, with both OVLs in-frame. */
-    for (unsigned i=0;i<4;++i)
-        if (!lines[i] || lines[i]>=PEARL_SCANOUT_HEIGHT) return 0;
-    return 1;
+#if defined(__aarch64__)
+    unsigned long daif;
+    __asm__ volatile("mrs %0, daif\n\tmsr daifset, #2" : "=r"(daif) :: "memory");
+    return (int)(daif & 0x3c0UL);
+#else
+    return 0;
+#endif
+}
+
+static void scanout_irq_restore(void *context, int state)
+{
+    (void)context;
+#if defined(__aarch64__)
+    unsigned long daif = (unsigned long)(unsigned int)state;
+    __asm__ volatile("msr daif, %0" :: "r"(daif) : "memory");
+#else
+    (void)state;
+#endif
 }
 
 static const struct pearl_scanout_ops scanout_ops = {
@@ -409,11 +444,18 @@ static const struct pearl_scanout_ops scanout_ops = {
     .now_ns = scanout_now_ns,
     .blank = scanout_blank,
     .context = &scanout_mappings,
-    .active = scanout_active,
+    /* Never retire early on active scanout (~231 us): wait for a genuine
+     * post-write EOF so parallel CPU blit never overwrites the live front. */
+    .active = NULL,
+    .irq_disable = scanout_irq_disable,
+    .irq_restore = scanout_irq_restore,
 };
 
 static lk_u32 scanout_period_us(void)
 {
+    static lk_u32 cached_period;
+    static unsigned reports;
+    if (cached_period && reports >= 4) return cached_period;
     const lk_u64 base = PEARL_SCANOUT_DSI_BASE;
     lk_u32 con, mode, vsa, vbp, vfp, vact, hfp;
     if (read32(&scanout_mappings,base,0x10,&con) ||
@@ -424,11 +466,436 @@ static lk_u32 scanout_period_us(void)
         read32(&scanout_mappings,base,0x2c,&vact) ||
         read32(&scanout_mappings,base,0x58,&hfp)) return 0;
     lk_u32 period = pearl_scanout_period_us(con,mode,vsa,vbp,vfp,vact,hfp);
-    static unsigned reports;
+    if (period) cached_period = period;
     if (reports++ < 4)
         printf("YukinoXNU: DISP PERIOD con=%08x mode=%u vsa=%u vbp=%u vfp=%u vact=%u hfp=%u period-us=%u\n",
             con,mode,vsa,vbp,vfp,vact,hfp,period);
     return period;
+}
+
+static int scanout_report(int result, struct pearl_scanout_report *out);
+
+/* MT6895 GCE-D (0x1e980000) hardware CMDQ flip engine state.
+ * Activated ONLY after boot-time self-tests prove DMA fetch (mminfra) and
+ * pulse-triggered hardware DSI0_EOF (0x139) with zero display writes.
+ * Any error or timeout automatically disables GCE-D and falls back cleanly
+ * to the Batch 6i CPU Fast-VFP backend. */
+static void *gce_buf_va;
+static lk_u64 gce_buf_pa;
+static lk_u64 gce_mminfra;
+static lk_u32 gce_active;
+static lk_u32 gce_in_flight;
+
+#if defined(__aarch64__)
+extern void FlushPoC_DcacheRegion(vm_offset_t, size_t);
+static inline void gce_flush_buf(void *va, size_t len)
+{
+    FlushPoC_DcacheRegion((vm_offset_t)va, len);
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+#else
+static inline void gce_flush_buf(void *va, size_t len)
+{
+    (void)va;
+    (void)len;
+}
+#endif
+
+static int gce_read32(lk_u32 offset, lk_u32 *value)
+{
+    return read32(&scanout_mappings, PEARL_GCE_D_BASE, offset, value);
+}
+
+static int gce_write32(lk_u32 offset, lk_u32 value)
+{
+    return write32_scanout(PEARL_GCE_D_BASE, offset, value);
+}
+
+static int gce_thr_suspend(unsigned thr)
+{
+    const lk_u32 base = PEARL_GCE_THR_OFF(thr);
+    if (gce_write32(base + PEARL_GCE_THR_SUSPEND_TASK, PEARL_GCE_THR_SUSPEND))
+        return -1;
+    lk_u64 start = scanout_now_ns(NULL);
+    for (unsigned i = 0; i < 50000; ++i) {
+        lk_u32 st = 0;
+        if (gce_read32(base + PEARL_GCE_THR_CURR_STATUS, &st)) return -1;
+        if (st & PEARL_GCE_THR_SUSPENDED) return 0;
+        if (scanout_now_ns(NULL) - start >= 1000000ULL) break;
+    }
+    return -1;
+}
+
+static int gce_thr_warm_reset(unsigned thr)
+{
+    const lk_u32 base = PEARL_GCE_THR_OFF(thr);
+    if (gce_write32(base + PEARL_GCE_THR_WARM_RESET, PEARL_GCE_THR_DO_WARM_RESET))
+        return -1;
+    lk_u64 start = scanout_now_ns(NULL);
+    for (unsigned i = 0; i < 50000; ++i) {
+        lk_u32 rst = 0;
+        if (gce_read32(base + PEARL_GCE_THR_WARM_RESET, &rst)) return -1;
+        if (!(rst & PEARL_GCE_THR_DO_WARM_RESET)) return 0;
+        if (scanout_now_ns(NULL) - start >= 1000000ULL) break;
+    }
+    return -1;
+}
+
+static void gce_thr_stop(unsigned thr)
+{
+    const lk_u32 base = PEARL_GCE_THR_OFF(thr);
+    lk_u32 en = 0, irq = 0;
+    if (!gce_read32(base + PEARL_GCE_THR_ENABLE_TASK, &en) && en)
+        (void)gce_thr_suspend(thr);
+    (void)gce_thr_warm_reset(thr);
+    (void)gce_write32(base + PEARL_GCE_THR_ENABLE_TASK, PEARL_GCE_THR_DISABLED);
+    (void)gce_write32(base + PEARL_GCE_THR_SUSPEND_TASK, PEARL_GCE_THR_RESUME);
+    if (!gce_read32(base + PEARL_GCE_THR_IRQ_STATUS, &irq) && irq)
+        (void)gce_write32(base + PEARL_GCE_THR_IRQ_STATUS, ~irq);
+}
+
+static int gce_thr_start(unsigned thr, lk_u64 pa, unsigned inst_count, lk_u64 mminfra)
+{
+    const lk_u32 base = PEARL_GCE_THR_OFF(thr);
+    lk_u32 curr_enc = 0, end_enc = 0, irq = 0;
+    if (!inst_count) return -1;
+    if (pearl_gce_encode_addr(pa, mminfra, &curr_enc) ||
+        pearl_gce_encode_addr(pa + (lk_u64)inst_count * PEARL_GCE_INST_SIZE,
+            mminfra, &end_enc))
+        return -1;
+    if (gce_thr_warm_reset(thr)) return -1;
+    if (!gce_read32(base + PEARL_GCE_THR_IRQ_STATUS, &irq) && irq) {
+        if (gce_write32(base + PEARL_GCE_THR_IRQ_STATUS, ~irq)) return -1;
+    }
+    if (gce_write32(base + PEARL_GCE_THR_SUSPEND_TASK, PEARL_GCE_THR_RESUME) ||
+        gce_write32(base + PEARL_GCE_THR_INST_CYCLES, 0U) ||
+        gce_write32(base + PEARL_GCE_THR_CFG, PEARL_GCE_DISP_PRIO) ||
+        gce_write32(base + PEARL_GCE_THR_END_ADDR, end_enc) ||
+        gce_write32(base + PEARL_GCE_THR_CURR_ADDR, curr_enc) ||
+        gce_write32(base + PEARL_GCE_THR_IRQ_ENABLE, PEARL_GCE_IRQ_EN) ||
+        gce_write32(base + PEARL_GCE_THR_ENABLE_TASK, PEARL_GCE_THR_ENABLED))
+        return -1;
+    return 0;
+}
+
+static int gce_run_sync_test(unsigned thr, lk_u64 pa, unsigned inst_count,
+    lk_u64 mminfra, lk_u64 timeout_us, lk_u64 *elapsed_us_out, lk_u32 *irq_out)
+{
+    const lk_u32 base = PEARL_GCE_THR_OFF(thr);
+    lk_u64 start = scanout_now_ns(NULL);
+    if (gce_thr_start(thr, pa, inst_count, mminfra)) return -1;
+    lk_u32 irq = 0;
+    lk_u64 elapsed_ns = 0;
+    for (;;) {
+        if (gce_read32(base + PEARL_GCE_THR_IRQ_STATUS, &irq)) {
+            gce_thr_stop(thr);
+            return -1;
+        }
+        elapsed_ns = scanout_now_ns(NULL) - start;
+        if (irq & PEARL_GCE_IRQ_EN) break;
+        if (elapsed_ns >= timeout_us * 1000ULL) break;
+    }
+    if (elapsed_us_out) *elapsed_us_out = elapsed_ns / 1000ULL;
+    if (irq_out) *irq_out = irq;
+    if ((irq & PEARL_GCE_IRQ_DONE) && !(irq & PEARL_GCE_IRQ_ERROR)) {
+        (void)gce_write32(base + PEARL_GCE_THR_IRQ_STATUS, ~irq);
+        (void)gce_write32(base + PEARL_GCE_THR_ENABLE_TASK, PEARL_GCE_THR_DISABLED);
+        return 0;
+    }
+    gce_thr_stop(thr);
+    return -1;
+}
+
+static int gce_ovl_matches(lk_u64 expected_base)
+{
+    if (scanout_flip.count != 2U) return -1;
+    int matched = 0;
+    for (unsigned i = 0; i < 2U; ++i) {
+        const struct pearl_scanout_plane *p = &scanout_flip.plane[i];
+        lk_u32 low = 0, high = 0;
+        if (read32(&scanout_mappings, p->base, PEARL_OVL_ADDR + 0x20U * p->layer, &low) ||
+            read32(&scanout_mappings, p->base, PEARL_OVL_ADDR_MSB + 0x20U * p->layer, &high))
+            return -1;
+        lk_u64 src = ((lk_u64)(high & 0xfU) << 32) | low;
+        if (src == expected_base + (lk_u64)p->x * 4ULL) ++matched;
+    }
+    return matched;
+}
+
+int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes)
+{
+    gce_active = 0;
+    gce_in_flight = 0;
+    gce_buf_va = NULL;
+    gce_buf_pa = 0;
+    gce_mminfra = 0;
+
+    int enabled = 1;
+    PE_parse_boot_argn("fb-gce", &enabled, sizeof(enabled));
+    if (enabled != 1) {
+        printf("YukinoXNU: GCE-D CMDQ disabled by boot-arg fb-gce=%d\n", enabled);
+        return 0;
+    }
+    if (!buf_va || !buf_pa || (buf_pa & 0xfffULL) || buf_bytes < 256U ||
+        scanout_flip.count != 2U) {
+        printf("YukinoXNU: GCE-D CMDQ init skipped (pa=%llx bytes=%u planes=%u)\n",
+            (unsigned long long)buf_pa, buf_bytes, scanout_flip.count);
+        return 0;
+    }
+    if (scanout_flip.plane[0].layer >= 4U || scanout_flip.plane[1].layer >= 4U ||
+        scanout_flip.plane[0].orig_pitch != scanout_flip.plane[1].orig_pitch) {
+        printf("YukinoXNU: GCE-D CMDQ init skipped (asymmetric planes)\n");
+        return 0;
+    }
+
+    const lk_u32 tbase = PEARL_GCE_THR_OFF(PEARL_GCE_DISP_THR);
+    lk_u32 en = 0, st = 0, sec = 0;
+    if (gce_read32(tbase + PEARL_GCE_THR_ENABLE_TASK, &en) ||
+        gce_read32(tbase + PEARL_GCE_THR_CURR_STATUS, &st) ||
+        gce_read32(tbase + PEARL_GCE_THR_SECURITY, &sec) ||
+        en != 0U || sec != 0U) {
+        printf("YukinoXNU: GCE-D CMDQ thr0 unavailable en=%08x st=%08x sec=%08x\n",
+            en, st, sec);
+        return -1;
+    }
+
+    /* Diagnostic readout of MDP IOMMU (0x1e810000) & MMINFRA CG (0x1e800000). */
+    lk_u32 mctrl = 0, mpt = 0, mfault = 0, mva = 0, cg0 = 0, cg1 = 0;
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x210, &mctrl);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x000, &mpt);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x224, &mfault);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x228, &mva);
+    (void)read32(&scanout_mappings, PEARL_GCE_MMINFRA_CFG_BASE, 0x100, &cg0);
+    (void)read32(&scanout_mappings, PEARL_GCE_MMINFRA_CFG_BASE, 0x110, &cg1);
+    printf("YukinoXNU: GCE-D INIT mdp-iommu ctrl=%08x pt=%08x fault=%08x va=%08x mminfra-cg=%08x/%08x\n",
+        mctrl, mpt, mfault, mva, cg0, cg1);
+
+    /* Minimal MT6895 GCE-D global control setup (mtk-cmdq-mailbox-ext.c). */
+    if (gce_write32(PEARL_GCE_TPR_MASK, PEARL_GCE_TPR_EN) ||
+        gce_write32(PEARL_GCE_GCTL_VALUE, PEARL_GCE_GCTL_DDR_SW) ||
+        gce_write32(PEARL_GCE_OUTPIN_EVENT, 0U) ||
+        gce_write32(PEARL_GCE_BUS_GCTL, PEARL_GCE_ULTRA_EN) ||
+        gce_write32(PEARL_GCE_THR_SLOT_CYCLES, PEARL_GCE_SLOT_CYCLES_VAL)) {
+        printf("YukinoXNU: GCE-D CMDQ global init write failed\n");
+        return -1;
+    }
+
+    /* Self-Test 1: No-op [EOC, JUMP(+8)] DMA fetch with zero display writes.
+     * Probe mminfra=0x40000000 (MT6895 gce_plat_v5) first, then mminfra=0. */
+    lk_u64 *pkt = (lk_u64 *)buf_va;
+    unsigned nnoop = pearl_gce_build_noop(pkt, buf_bytes / PEARL_GCE_INST_SIZE);
+    if (!nnoop) return -1;
+    gce_flush_buf(buf_va, 64);
+
+    static const lk_u64 candidates[2] = { PEARL_GCE_MMINFRA_DEFAULT, 0ULL };
+    int noop_ok = 0;
+    lk_u64 chosen_mminfra = 0, noop_us = 0;
+    for (unsigned c = 0; c < 2U; ++c) {
+        lk_u32 irq = 0;
+        if (gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, nnoop,
+                candidates[c], 5000ULL, &noop_us, &irq) == 0) {
+            chosen_mminfra = candidates[c];
+            noop_ok = 1;
+            break;
+        }
+        lk_u32 curr = 0, end = 0, wait = 0;
+        (void)gce_read32(tbase + PEARL_GCE_THR_CURR_ADDR, &curr);
+        (void)gce_read32(tbase + PEARL_GCE_THR_END_ADDR, &end);
+        (void)gce_read32(tbase + PEARL_GCE_THR_WAIT_TOKEN, &wait);
+        printf("YukinoXNU: GCE-D noop probe mminfra=%#llx failed irq=%08x curr=%08x end=%08x wait=%08x us=%llu\n",
+            (unsigned long long)candidates[c], irq, curr, end, wait,
+            (unsigned long long)noop_us);
+    }
+    if (!noop_ok) {
+        printf("YukinoXNU: GCE-D CMDQ noop failed; staying on CPU Fast-VFP\n");
+        return -1;
+    }
+
+    /* Self-Test 2: Two back-to-back hardware DSI0_EOF (0x139) probes with zero
+     * display writes. Proves DSI0_EOF wakes GCE-D AND is pulse-triggered (second
+     * WFE right inside VFP waits a full frame period >= 4000 us). */
+    unsigned neof = pearl_gce_build_eof_probe(pkt, buf_bytes / PEARL_GCE_INST_SIZE,
+        PEARL_GCE_EVENT_DSI0_EOF);
+    if (!neof) return -1;
+    gce_flush_buf(buf_va, 64);
+
+    lk_u64 eof1_us = 0, eof2_us = 0;
+    lk_u32 irq1 = 0, irq2 = 0;
+    if (gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
+            chosen_mminfra, 25000ULL, &eof1_us, &irq1) != 0 ||
+        gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
+            chosen_mminfra, 25000ULL, &eof2_us, &irq2) != 0 ||
+        eof2_us < 4000ULL) {
+        printf("YukinoXNU: GCE-D EOF probe failed irq=%08x/%08x eof1-us=%llu eof2-us=%llu; staying on CPU Fast-VFP\n",
+            irq1, irq2, (unsigned long long)eof1_us, (unsigned long long)eof2_us);
+        return -1;
+    }
+
+    gce_buf_va = buf_va;
+    gce_buf_pa = buf_pa;
+    gce_mminfra = chosen_mminfra;
+    gce_active = 1;
+    gce_in_flight = 0;
+    if (scanout_flip.report.events == 0ULL) scanout_flip.report.events = 1ULL;
+    printf("YukinoXNU: GCE-D CMDQ flip active thr=%u pa=%llx mminfra=%#llx eof-event=0x%x noop-us=%llu eof1-us=%llu eof2-us=%llu\n",
+        PEARL_GCE_DISP_THR, (unsigned long long)buf_pa,
+        (unsigned long long)chosen_mminfra, PEARL_GCE_EVENT_DSI0_EOF,
+        (unsigned long long)noop_us, (unsigned long long)eof1_us,
+        (unsigned long long)eof2_us);
+    return 1;
+}
+
+static int gce_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 pitch, lk_u32 period_us)
+{
+    if (scanout_flip.result == PEARL_SCANOUT_UNSAFE || gce_in_flight ||
+        (scanout_flip.report.phase != PEARL_SCANOUT_IDLE &&
+         scanout_flip.report.phase != PEARL_SCANOUT_RETIRED &&
+         scanout_flip.report.phase != PEARL_SCANOUT_RESTORED &&
+         scanout_flip.report.phase != PEARL_SCANOUT_FAILED))
+        return PEARL_SCANOUT_REFUSED;
+
+    lk_u64 generation = scanout_flip.report.generation + 1ULL;
+    lk_u64 events = scanout_flip.report.events ? scanout_flip.report.events : 1ULL;
+    struct pearl_scanout_report report = {0};
+    report.generation = generation;
+    report.events = events;
+    report.submitted_event = events;
+    report.from = from;
+    report.to = to;
+    report.started_ns = scanout_now_ns(NULL);
+    report.period_us = period_us;
+    scanout_flip.report = report;
+    scanout_flip.paused = 0;
+    scanout_flip.shadow_submitted = 0;
+    scanout_flip.result = PEARL_SCANOUT_WAITING;
+
+    if (scanout_flip.count != 2U || from != scanout_flip.physical ||
+        !to || from == to || (to & 0xfU) || to >= (1ULL << 36) ||
+        pitch != scanout_flip.plane[0].orig_pitch ||
+        pitch != scanout_flip.plane[1].orig_pitch ||
+        (lk_u64)pitch * PEARL_SCANOUT_HEIGHT > (1ULL << 36) - to ||
+        period_us < 5000U || period_us > 33334U) {
+        scanout_flip.report.error = PEARL_SCANOUT_ERROR_ARGUMENT;
+        scanout_flip.report.phase = PEARL_SCANOUT_FAILED;
+        scanout_flip.result = PEARL_SCANOUT_REFUSED;
+        return PEARL_SCANOUT_REFUSED;
+    }
+
+    const struct pearl_scanout_plane *p0 = &scanout_flip.plane[0];
+    const struct pearl_scanout_plane *p1 = &scanout_flip.plane[1];
+    unsigned ninst = pearl_gce_build_dual_flip((lk_u64 *)gce_buf_va, 32U,
+        PEARL_GCE_EVENT_DSI0_EOF,
+        (lk_u32)(p0->base + PEARL_OVL_ADDR + 0x20U * p0->layer),
+        (lk_u32)(p0->base + PEARL_OVL_ADDR_MSB + 0x20U * p0->layer),
+        to + (lk_u64)p0->x * 4ULL,
+        (lk_u32)(p1->base + PEARL_OVL_ADDR + 0x20U * p1->layer),
+        (lk_u32)(p1->base + PEARL_OVL_ADDR_MSB + 0x20U * p1->layer),
+        to + (lk_u64)p1->x * 4ULL);
+    if (!ninst) {
+        gce_active = 0;
+        scanout_flip.report.error = PEARL_SCANOUT_ERROR_ARGUMENT;
+        scanout_flip.report.phase = PEARL_SCANOUT_FAILED;
+        scanout_flip.result = PEARL_SCANOUT_REFUSED;
+        return PEARL_SCANOUT_REFUSED;
+    }
+    gce_flush_buf(gce_buf_va, 128);
+
+    if (gce_thr_start(PEARL_GCE_DISP_THR, gce_buf_pa, ninst, gce_mminfra)) {
+        printf("YukinoXNU: GCE-D CMDQ start failed gen=%llu; falling back to CPU Fast-VFP\n",
+            (unsigned long long)generation);
+        gce_thr_stop(PEARL_GCE_DISP_THR);
+        gce_active = 0;
+        scanout_flip.report.error = PEARL_SCANOUT_ERROR_IO;
+        scanout_flip.report.phase = PEARL_SCANOUT_FAILED;
+        scanout_flip.result = PEARL_SCANOUT_REFUSED;
+        return PEARL_SCANOUT_REFUSED;
+    }
+
+    scanout_flip.target_pitch = pitch;
+    scanout_flip.report.phase = PEARL_SCANOUT_PENDING;
+    scanout_flip.report.submitted_ns = scanout_now_ns(NULL);
+    scanout_flip.deadline_ns = scanout_flip.report.started_ns + 50000000ULL;
+    gce_in_flight = 1;
+    return PEARL_SCANOUT_WAITING;
+}
+
+static int gce_complete_retire(lk_u64 now)
+{
+    const lk_u64 to = scanout_flip.report.to;
+    scanout_flip.physical = to;
+    for (unsigned i = 0; i < 2U; ++i) {
+        scanout_flip.plane[i].source = to + (lk_u64)scanout_flip.plane[i].x * 4ULL;
+        scanout_flip.plane[i].pitch = scanout_flip.target_pitch;
+    }
+    ++scanout_flip.report.events;
+    scanout_flip.report.observed_event = scanout_flip.report.events;
+    scanout_flip.report.observed_ns = now;
+    scanout_flip.report.retired_ns = now;
+    scanout_flip.report.phase = PEARL_SCANOUT_RETIRED;
+    scanout_flip.report.touched = 0;
+    scanout_flip.result = PEARL_SCANOUT_PRESENTED;
+    return PEARL_SCANOUT_PRESENTED;
+}
+
+static int gce_scanout_poll(void)
+{
+    const lk_u32 tbase = PEARL_GCE_THR_OFF(PEARL_GCE_DISP_THR);
+    lk_u32 irq = 0;
+    if (gce_read32(tbase + PEARL_GCE_THR_IRQ_STATUS, &irq)) {
+        gce_thr_stop(PEARL_GCE_DISP_THR);
+        gce_in_flight = 0;
+        gce_active = 0;
+        if (gce_ovl_matches(scanout_flip.report.from) == 2) {
+            scanout_flip.report.error = PEARL_SCANOUT_ERROR_IO;
+            scanout_flip.report.phase = PEARL_SCANOUT_FAILED;
+            scanout_flip.report.touched = 0;
+            scanout_flip.result = PEARL_SCANOUT_REFUSED;
+            return PEARL_SCANOUT_REFUSED;
+        }
+        scanout_flip.report.touched = 1;
+        return pearl_scanout_restore(&scanout_flip, &scanout_ops);
+    }
+
+    if ((irq & PEARL_GCE_IRQ_DONE) && !(irq & PEARL_GCE_IRQ_ERROR)) {
+        (void)gce_write32(tbase + PEARL_GCE_THR_IRQ_STATUS, ~irq);
+        (void)gce_write32(tbase + PEARL_GCE_THR_ENABLE_TASK, PEARL_GCE_THR_DISABLED);
+        gce_in_flight = 0;
+        if (gce_ovl_matches(scanout_flip.report.to) == 2)
+            return gce_complete_retire(scanout_now_ns(NULL));
+        printf("YukinoXNU: GCE-D CMDQ OVL readback mismatch gen=%llu to=%llx; restoring on CPU\n",
+            (unsigned long long)scanout_flip.report.generation,
+            (unsigned long long)scanout_flip.report.to);
+        gce_active = 0;
+        scanout_flip.report.touched = 1;
+        return pearl_scanout_restore(&scanout_flip, &scanout_ops);
+    }
+
+    lk_u64 now = scanout_now_ns(NULL);
+    if ((irq & PEARL_GCE_IRQ_ERROR) || now >= scanout_flip.deadline_ns) {
+        lk_u32 curr = 0, end = 0, st = 0, wait = 0;
+        (void)gce_read32(tbase + PEARL_GCE_THR_CURR_ADDR, &curr);
+        (void)gce_read32(tbase + PEARL_GCE_THR_END_ADDR, &end);
+        (void)gce_read32(tbase + PEARL_GCE_THR_CURR_STATUS, &st);
+        (void)gce_read32(tbase + PEARL_GCE_THR_WAIT_TOKEN, &wait);
+        printf("YukinoXNU: GCE-D CMDQ flip %s gen=%llu irq=%08x curr=%08x end=%08x st=%08x wait=%08x; falling back to CPU Fast-VFP\n",
+            (irq & PEARL_GCE_IRQ_ERROR) ? "error" : "timeout",
+            (unsigned long long)scanout_flip.report.generation,
+            irq, curr, end, st, wait);
+        gce_thr_stop(PEARL_GCE_DISP_THR);
+        gce_in_flight = 0;
+        gce_active = 0;
+        if (gce_ovl_matches(scanout_flip.report.from) == 2) {
+            scanout_flip.report.error = PEARL_SCANOUT_ERROR_TIMEOUT;
+            scanout_flip.report.phase = PEARL_SCANOUT_FAILED;
+            scanout_flip.report.touched = 0;
+            scanout_flip.result = PEARL_SCANOUT_REFUSED;
+            return PEARL_SCANOUT_REFUSED;
+        }
+        scanout_flip.report.touched = 1;
+        return pearl_scanout_restore(&scanout_flip, &scanout_ops);
+    }
+
+    return PEARL_SCANOUT_WAITING;
 }
 
 static int scanout_report(int result, struct pearl_scanout_report *out)
@@ -444,7 +911,8 @@ static int scanout_report(int result, struct pearl_scanout_report *out)
         if (r->generation <= 4 ||
             (r->error && failures++ < 8) ||
             (r->phase == PEARL_SCANOUT_RETIRED && r->generation % 120 == 0))
-            printf("YukinoXNU: DISP CPU EOF gen=%llu phase=%u events=%llu submit=%llu observe=%llu ack=%08x/%08x period-us=%u error=%u result=%d\n",
+            printf("YukinoXNU: DISP %s EOF gen=%llu phase=%u events=%llu submit=%llu observe=%llu ack=%08x/%08x period-us=%u error=%u result=%d\n",
+                gce_active ? "GCE" : "CPU",
                 (unsigned long long)r->generation, r->phase,
                 (unsigned long long)r->events, (unsigned long long)r->submitted_event,
                 (unsigned long long)r->observed_event, r->ack_before, r->ack_after,
@@ -456,22 +924,48 @@ static int scanout_report(int result, struct pearl_scanout_report *out)
 int pearl_display_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 pitch,
     struct pearl_scanout_report *out)
 {
+    lk_u32 period = scanout_period_us();
+    if (gce_active)
+        return scanout_report(gce_scanout_begin(from, to, pitch, period), out);
     return scanout_report(pearl_scanout_begin(&scanout_flip, &scanout_ops,
-        from, to, pitch, scanout_period_us()), out);
+        from, to, pitch, period), out);
 }
 
 int pearl_display_scanout_poll(struct pearl_scanout_report *out)
 {
+    if (gce_in_flight)
+        return scanout_report(gce_scanout_poll(), out);
     return scanout_report(pearl_scanout_poll(&scanout_flip, &scanout_ops), out);
 }
 
 int pearl_display_scanout_restore(struct pearl_scanout_report *out)
 {
+    if (gce_in_flight) {
+        gce_thr_stop(PEARL_GCE_DISP_THR);
+        gce_in_flight = 0;
+        if (gce_ovl_matches(scanout_flip.report.from) != 2)
+            scanout_flip.report.touched = 1;
+    }
     return scanout_report(pearl_scanout_restore(&scanout_flip, &scanout_ops), out);
 }
 
 int pearl_display_scanout_cancel(struct pearl_scanout_report *out)
 {
+    if (gce_in_flight) {
+        gce_thr_stop(PEARL_GCE_DISP_THR);
+        gce_in_flight = 0;
+        if (gce_ovl_matches(scanout_flip.report.from) == 2) {
+            scanout_flip.report.error = PEARL_SCANOUT_ERROR_CANCELLED;
+            scanout_flip.report.phase = PEARL_SCANOUT_FAILED;
+            scanout_flip.report.touched = 0;
+            scanout_flip.result = PEARL_SCANOUT_REFUSED;
+            return scanout_report(PEARL_SCANOUT_REFUSED, out);
+        }
+        if (gce_ovl_matches(scanout_flip.report.to) == 2)
+            return scanout_report(gce_complete_retire(scanout_now_ns(NULL)), out);
+        scanout_flip.report.touched = 1;
+        return scanout_report(pearl_scanout_restore(&scanout_flip, &scanout_ops), out);
+    }
     return scanout_report(pearl_scanout_cancel(&scanout_flip, &scanout_ops), out);
 }
 
@@ -535,11 +1029,13 @@ static int dsi_send_dcs2(lk_u64 base, unsigned char cmd, unsigned char param)
 int pearl_display_apply_boot_refresh(void)
 {
     static lk_u32 attempted;
+    static int applied_hz;
     int hz = 0;
     if (!PE_parse_boot_argn("panel-hz", &hz, sizeof(hz)) &&
         !PE_parse_boot_argn("phz", &hz, sizeof(hz))) return 0;
     if (hz != 90 && hz != 120) return 0;
-    if (__atomic_exchange_n(&attempted, 1, __ATOMIC_ACQ_REL)) return 0;
+    if (__atomic_exchange_n(&attempted, 1, __ATOMIC_ACQ_REL))
+        return __atomic_load_n(&applied_hz, __ATOMIC_ACQUIRE);
 
     const lk_u64 base = 0x14017000;
     lk_u32 con, mode, vsa, vbp, vfp, vact, hsa, hbp, hfp;
@@ -566,7 +1062,9 @@ int pearl_display_apply_boot_refresh(void)
         lk_u32 after = 0;
         read32(NULL, base, 0x28, &after);
         printf("PearlPanel: 90Hz VFP %u -> %u (DSI timing only)\n", vfp, after);
-        return after == 60 ? 90 : 0;
+        int res90 = after == 60 ? 90 : 0;
+        __atomic_store_n(&applied_hz, res90, __ATOMIC_RELEASE);
+        return res90;
     }
 
     /* Wait briefly for VFP blanking boundary before stopping video mode. */
@@ -620,7 +1118,9 @@ int pearl_display_apply_boot_refresh(void)
     read32(NULL, 0x14406000ULL, 0x30, &gmc1);
     printf("PearlPanel: 120Hz VFP %u->%u HFP %u->%u DCS=%u/5 err=%d intsta=%08x rdma_gmc=%08x/%08x\n",
         vfp, after_vfp, hfp, after_hfp, sent, dcs_err, sta, gmc0, gmc1);
-    return (!dcs_err && after_vfp == 60 && after_hfp == 380) ? 120 : 0;
+    int res120 = (!dcs_err && after_vfp == 60 && after_hfp == 380) ? 120 : 0;
+    __atomic_store_n(&applied_hz, res120, __ATOMIC_RELEASE);
+    return res120;
 }
 
 static void timing_schedule(unsigned usec)

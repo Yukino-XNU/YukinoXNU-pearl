@@ -28,7 +28,7 @@ class ScanoutLifetimeTests(unittest.TestCase):
         functions = '\n'.join(method(source, name) for name in (
             'scanoutBusy', 'canStageSpare', 'copyToBack', 'copyToSpare', 'prepareFlip', 'complete',
             'recoverScanout', 'retireFlip', 'scanoutFired', 'vsyncFired', 'free',
-            'updateDisplayPeriod', 'pumpPending', 'presentFired',
+            'updateDisplayPeriod', 'scheduleScanoutPoll', 'pumpPending', 'presentFired',
         ))
         harness = (ROOT / 'build/tests/pearl_scanout_lifetime_test.cpp').read_text()
         with tempfile.TemporaryDirectory() as directory:

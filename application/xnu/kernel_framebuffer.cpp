@@ -74,6 +74,8 @@ extern "C" __attribute__((weak)) int pearl_display_scanout_blank(void) { return 
 extern "C" __attribute__((weak)) int pearl_display_prepare(uint64_t) { return 0; }
 extern "C" __attribute__((weak)) int pearl_display_scanout_query(uint64_t,
     struct pearl_display_scanout *) { return -1; }
+extern "C" __attribute__((weak)) int pearl_display_gce_init(void *, uint64_t, uint32_t)
+    { return 0; }
 extern "C" __attribute__((weak)) int pearl_display_scanout_begin(uint64_t, uint64_t, uint32_t,
     struct pearl_scanout_report *) { return PEARL_SCANOUT_REFUSED; }
 extern "C" __attribute__((weak)) int pearl_display_scanout_poll(struct pearl_scanout_report *)
@@ -248,11 +250,12 @@ class AppleCLCD : public IOMobileFramebuffer {
         uint32_t stride, id;
         uint64_t begin, composed, scaled;
     } fPrepared;
-    uint64_t fLastActive, fScanoutDeadline;
+    uint64_t fLastActive, fScanoutDeadline, fLastEofMach, fEofLeadTicks, fMeasuredPeriodTicks;
     uint64_t fVblankEdgeWindow, fVblankWaitLimit, fVblankPollInterval;
     uint64_t fVblankCopies, fVblankFallbacks, fVblankDrops, fVblankOverruns, fMaxVblankWait;
     uint64_t fFlips, fFlipFails, fFlipRecoveries, fFlipGeneration;
     uint64_t fFlipPendingNs, fFlipConfirmNs, fMaxFlipWaitNs;
+    uint32_t fConsecutiveUnderflows;
     uintptr_t fActivePhys, fBackPhys, fBackPixels, fSparePhys, fSparePixels;
     uint64_t fActiveBytes, fBackBytes, fSpareBytes;
     uint32_t fActivePitch, fBackPitch, fSparePitch;
@@ -297,6 +300,7 @@ class AppleCLCD : public IOMobileFramebuffer {
     bool prepareFlip(const ScanoutFrame &frame);
     void retireFlip(const struct pearl_scanout_report &report);
     void recoverScanout(const struct pearl_scanout_report &report);
+    void scheduleScanoutPoll(IOTimerEventSource *sender);
     bool flipReady(void);
 	void scheduleVsync(void);
 
@@ -320,6 +324,9 @@ public:
     void         *fSpareStore;
     uint64_t      fSpareStorePhys;
     vm_size_t     fSpareStoreSize;
+    void         *fGceStore;         /* 4 KiB contiguous CMDQ buffer for GCE-D hardware flips */
+    uint64_t      fGceStorePhys;
+    vm_size_t     fGceStoreSize;
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID, fCompleted;
@@ -420,6 +427,9 @@ AppleCLCD::start(IOService *provider)
     fSpareStoreSize = 0;
     fSparePixels = 0; fSparePhys = 0; fSparePitch = 0; fSpareBytes = 0;
     fSpareReady = false;
+    fGceStore = NULL;
+    fGceStorePhys = 0;
+    fGceStoreSize = 0;
     fActivePhys = fPhys; fActivePitch = fRowBytes; fActiveBytes = canvas.size;
     fScanout=yukino_surface_create_physical(fPhys,fWidth,fHeight,fRowBytes,YUKINO_FB_FORMAT_BGRA);
     fPixels=fScanout ? fScanout->kernelAddress():0;
@@ -475,6 +485,8 @@ AppleCLCD::start(IOService *provider)
         fBackStore = IOMallocContiguous(fBackStoreSize, page_size, &backPhys);
         if (fBackStore && backPhys && backPhys < (1ULL << 36) &&
             fBackStoreSize <= (1ULL << 36) - backPhys) {
+            bzero(fBackStore, fBackStoreSize);
+            FlushPoC_DcacheRegion((vm_offset_t)fBackStore, (size_t)fBackStoreSize);
             fBack = yukino_surface_create_physical((uintptr_t)backPhys,
                 fWidth, fHeight, fRowBytes, YUKINO_FB_FORMAT_BGRA);
             if (fBack && fBack->kernelAddress()) {
@@ -506,6 +518,8 @@ AppleCLCD::start(IOService *provider)
             fSpareStore = IOMallocContiguous(fSpareStoreSize, page_size, &sparePhys);
             if (fSpareStore && sparePhys && sparePhys < (1ULL << 36) &&
                 fSpareStoreSize <= (1ULL << 36) - sparePhys) {
+                bzero(fSpareStore, fSpareStoreSize);
+                FlushPoC_DcacheRegion((vm_offset_t)fSpareStore, (size_t)fSpareStoreSize);
                 fSpare = yukino_surface_create_physical((uintptr_t)sparePhys,
                     fWidth, fHeight, fRowBytes, YUKINO_FB_FORMAT_BGRA);
                 if (fSpare && fSpare->kernelAddress()) {
@@ -526,9 +540,21 @@ AppleCLCD::start(IOService *provider)
                 IOFreeContiguous(fSpareStore, fSpareStoreSize);
                 fSpareStore = NULL; fSpareStoreSize = 0; fSpareStorePhys = 0;
             }
+            fGceStoreSize = page_size;
+            IOPhysicalAddress gcePhys = 0;
+            fGceStore = IOMallocContiguous(fGceStoreSize, page_size, &gcePhys);
+            if (fGceStore && gcePhys && gcePhys < (1ULL << 34)) {
+                bzero(fGceStore, fGceStoreSize);
+                FlushPoC_DcacheRegion((vm_offset_t)fGceStore, (size_t)fGceStoreSize);
+                fGceStorePhys = (uint64_t)gcePhys;
+            } else if (fGceStore) {
+                IOFreeContiguous(fGceStore, fGceStoreSize);
+                fGceStore = NULL; fGceStoreSize = 0; fGceStorePhys = 0;
+            }
         }
-        IOLog("YUKINO FB: page-flip candidate=%u triple-buffer=%u; vblank copy remains fallback\n",
-            fPageFlipCandidate, fSpare != NULL && fSparePixels != 0);
+        IOLog("YUKINO FB: page-flip candidate=%u triple-buffer=%u gce-buf=%llx; vblank copy remains fallback\n",
+            fPageFlipCandidate, fSpare != NULL && fSparePixels != 0,
+            (unsigned long long)fGceStorePhys);
 
     }
     startBlitHelpers();
@@ -625,6 +651,12 @@ void AppleCLCD::free(void)
         fSpareStore = NULL;
         fSpareStorePhys = 0;
         fSpareStoreSize = 0;
+    }
+    if (fGceStore && !retainBack && !retainSpare && !fScanoutQuarantined) {
+        IOFreeContiguous(fGceStore, fGceStoreSize);
+        fGceStore = NULL;
+        fGceStorePhys = 0;
+        fGceStoreSize = 0;
     }
     if(fVsync){fVsync->cancelTimeout();if(fWorkLoop)fWorkLoop->removeEventSource(fVsync);}
     OSSafeReleaseNULL(fVsync);OSSafeReleaseNULL(fWorkLoop);
@@ -734,18 +766,49 @@ void AppleCLCD::updateDisplayPeriod(uint32_t period)
     fFlushTicks = fRequestedHz && fRequestedHz < panelHz
         ? (panelHz + fRequestedHz - 1) / fRequestedHz : 1;
     clock_interval_to_absolutetime_interval(period, NSEC_PER_USEC, &fVsyncInterval);
-    /* The 90 Hz mode's blanking is only about 0.26 ms. */
-    clock_interval_to_absolutetime_interval(period <= 12000 ? 50 : 500,
+    /* Predictive EOF scheduling wakes 1.5 ms early (using dynamically measured
+     * hardware EOF period, never extrapolating multiple frames) and polls at
+     * 25 us near EOF so it can never drift or sleep past the 197 us 120 Hz VFP. */
+    clock_interval_to_absolutetime_interval(period <= 12000 ? 25 : 250,
         NSEC_PER_USEC, &fVblankPollInterval);
+    clock_interval_to_absolutetime_interval(period <= 12000 ? 1500 : 2500,
+        NSEC_PER_USEC, &fEofLeadTicks);
+    fMeasuredPeriodTicks = 0;
+    fLastEofMach = 0;
     fNextVsync = mach_absolute_time();
     IOLog("YUKINO FB: vsync period-us=%u flush-every=%u\n", period, fFlushTicks);
+}
+
+void AppleCLCD::scheduleScanoutPoll(IOTimerEventSource *sender)
+{
+    if (!sender) return;
+    uint64_t now = mach_absolute_time();
+    uint64_t period = fMeasuredPeriodTicks ? fMeasuredPeriodTicks : fVsyncInterval;
+    /* Only sleep ahead within the single frame immediately following a fresh
+     * hardware EOF; never extrapolate across multiple frames where a 78 us
+     * nominal/actual period difference would drift past the 197 us VFP. */
+    if (fFlipPending && !fScanoutRecovering && fLastEofMach && period > fEofLeadTicks &&
+        now >= fLastEofMach && now < fLastEofMach + period - fEofLeadTicks) {
+        sender->wakeAtTime(fLastEofMach + period - fEofLeadTicks);
+        return;
+    }
+    sender->wakeAtTime(now + fVblankPollInterval);
 }
 
 void AppleCLCD::scheduleVsync(void)
 {
     uint64_t now=mach_absolute_time();
-    fNextVsync+=fVsyncInterval;
-    if(fNextVsync<=now)fNextVsync+=((now-fNextVsync)/fVsyncInterval+1)*fVsyncInterval;
+    uint64_t period = fMeasuredPeriodTicks ? fMeasuredPeriodTicks : fVsyncInterval;
+    if (fLastEofMach && period && now >= fLastEofMach &&
+        (now - fLastEofMach) < period * 4) {
+        uint64_t target = fLastEofMach + period;
+        while (target <= now + (period >> 2)) target += period;
+        fNextVsync = target;
+        fVsync->wakeAtTime(fNextVsync);
+        return;
+    }
+    fNextVsync+=period;
+    if(fNextVsync<=now)fNextVsync+=((now-fNextVsync)/period+1)*period;
     fVsync->wakeAtTime(fNextVsync);
 }
 
@@ -1386,6 +1449,11 @@ bool AppleCLCD::flipReady(void)
     IOLog("YUKINO FB: hardware page flip on ovl=%llx layers=%x addr=%08x pitch=%u back=%llx/%u\n",
         (unsigned long long)info.ovl_base,info.layers,info.addr,info.pitch,
         (unsigned long long)fBackPhys,fBackPitch);
+    if (fGceStore && fGceStorePhys && fGceStoreSize >= 256) {
+        int gceOk = pearl_display_gce_init(fGceStore, fGceStorePhys, (uint32_t)fGceStoreSize);
+        IOLog("YUKINO FB: GCE-D CMDQ init result=%d buf=%llx\n",
+            gceOk, (unsigned long long)fGceStorePhys);
+    }
     return true;
 }
 
@@ -1518,7 +1586,21 @@ void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
         IOLog("YUKINO FB: invalid EOF retirement; scanout buffers retained\n");
         return;
     }
-    if (pearl_display_scanout_health() != 0) {
+    uint64_t eofNow = mach_absolute_time();
+    if (fLastEofMach && fVsyncInterval && eofNow > fLastEofMach) {
+        uint64_t delta = eofNow - fLastEofMach;
+        uint64_t tol = fVsyncInterval >> 4; /* +-6.25% single-frame window */
+        if (delta + tol >= fVsyncInterval && delta <= fVsyncInterval + tol) {
+            fMeasuredPeriodTicks = fMeasuredPeriodTicks
+                ? ((fMeasuredPeriodTicks * 7 + delta) >> 3) : delta;
+        }
+    }
+    fLastEofMach = eofNow;
+    int health = pearl_display_scanout_health();
+    if (health == 0) {
+        fConsecutiveUnderflows = 0;
+    } else if (health < 0 || ++fConsecutiveUnderflows >= 3) {
+        fConsecutiveUnderflows = 0;
         fPageFlip = false; fScanoutRecovering = true; fSpareReady = false;
         struct pearl_scanout_report restored = {};
         int result = pearl_display_scanout_restore(&restored);
@@ -1581,7 +1663,7 @@ void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
             (void)pearl_display_scanout_begin(fActivePhys,fBackPhys,fBackPitch,&nextReport);
             updateDisplayPeriod(nextReport.period_us);
             fFlipGeneration=nextReport.generation;
-            if (fScanoutTimer) fScanoutTimer->wakeAtTime(mach_absolute_time()+fVblankPollInterval);
+            scheduleScanoutPoll(fScanoutTimer);
         } else {
             fSpareReady=false;
         }
@@ -1604,7 +1686,7 @@ void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
             result=pearl_display_scanout_cancel(&report);
         } else result=pearl_display_scanout_poll(&report);
         if (result == PEARL_SCANOUT_WAITING) {
-            sender->wakeAtTime(mach_absolute_time()+fb->fVblankPollInterval);
+            fb->scheduleScanoutPoll(sender);
             return;
         }
         if (result == PEARL_SCANOUT_PRESENTED) {
@@ -1623,6 +1705,7 @@ void AppleCLCD::scanoutFired(OSObject *owner, IOTimerEventSource *sender)
             fb->fPageFlip=false;fb->fPageFlipCandidate=false;
         }
         fb->fFlipPending=false;fb->fScanoutRecovering=false;fb->fSpareReady=false;
+        fb->fLastEofMach=0;
         if (!retry) {
             fb->fScanoutQuarantined=true;
             fb->complete(fb->fFlipId);fb->fFlipId=0;fb->fPrepared={};
