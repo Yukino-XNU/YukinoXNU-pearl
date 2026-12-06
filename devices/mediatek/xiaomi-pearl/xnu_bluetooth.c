@@ -101,7 +101,7 @@ int pearl_bluetooth_probe(void *owner,int (*gate)(void *))
     n->owner=owner;n->gate=gate;
     const struct pearl_bt_firmware fw={pearl_bt_mcu_payload,pearl_bt_bt_payload,sizeof(pearl_bt_mcu_payload),sizeof(pearl_bt_bt_payload)};
     const struct pearl_bt_io io={n,ready,read32,write32,pause_us,progress};
-    if(pearl_cdc_guard_start(20))return -1;
+    if(pearl_cdc_guard_start(30))return -1;
     int e=pearl_bt_diagnose(&io,&fw,&n->report);pearl_cdc_guard_stop();
     pearl_wifi_log("YukinoXNU: BT diagnostic result=%d controller_error=%d HCI_version=%u manufacturer=%u subversion=%u BLE_reports=%u restored=%u failed=%08x value=%08x pc=%08x; Apple HCI bridge pending\n",
         e,n->report.error,n->report.hci_version,n->report.manufacturer,n->report.subversion,n->report.ble_reports,n->report.restored,n->report.failed_address,n->report.failed_value,n->report.mcu_pc);

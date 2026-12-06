@@ -426,13 +426,21 @@ static const uint16_t kPdcGroups[] = { 0xc0, 0x98, 0x100, 0x118, 0x120, 0x140, 0
  * writes recorded as power on and power off were two queries that answered 30 -- a reading, not
  * a reference. Both transactions were real; neither did what the label said.
  */
+#define MALI_GPUEB_CMD_GET_FREQ_IDX 1u          /* CMD_GET_FREQ_BY_IDX */
+#define MALI_GPUEB_CMD_SET_LIMIT    5u          /* CMD_SET_LIMIT */
 #define MALI_GPUEB_CMD_POWER        6u          /* CMD_POWER_CONTROL */
 #define MALI_GPUEB_CMD_COMMIT       7u          /* CMD_COMMIT */
-#define MALI_GPUEB_TARGET_STACK     2u          /* TARGET_STACK (Shader Stack: opp 0=852..39=219 MHz) */
+#define MALI_GPUEB_TARGET_GPU       1u          /* TARGET_GPU (GPU Top / L2 / Tiler / CSF) */
+#define MALI_GPUEB_TARGET_STACK     2u          /* TARGET_STACK (Shader Stack: opp 0=950..41=219 MHz) */
+#define MALI_GPUEB_LIMIT_APIBOOST   9u          /* GPUPPM LIMIT_APIBOOST floor/ceiling */
+#define MALI_GPUEB_OPP_KEEP         ((uint32_t)-3) /* keep thermal/existing ceiling untouched */
 #define MALI_GPUEB_POWER_OFF        0u          /* gpufreq_v2.h:85-88 */
 #define MALI_GPUEB_POWER_ON         1u
-#define MALI_GPUEB_SHARED_PHYS      0x7c600000u
+/* Pearl live.dts mblock-38-me_GPUEB_SHARED (no-map, 0x7c200000..0x7c400000). */
+#define MALI_GPUEB_SHARED_PHYS      0x7c200000u
 #define MALI_GPUEB_SHARED_SIZE      0x200000u
+#define MALI_MFGSCPLL_CON0          0x0c08u
+#define MALI_MFGSCPLL_CON1          0x0c0cu
 #define MALI_GPUFREQ_MEM_SIZE       0x1000u
 #define MALI_GPUFREQ_STATUS_MEM_SZ  0x400u
 #define MALI_SPM_SRAM_PDN_ACK(word) (((word) >> 12) & 0x1u)
@@ -610,6 +618,7 @@ static unsigned gMaliMcuWin;                    /* mali_mcuwin=1 prints the whol
 /* Trial922: the bring-up handshake, defined next to the device node further down. */
 bool pearl_gpueb_bringup_power_on(void);
 void pearl_gpueb_bringup_power_off(void);
+static void gpueb_log_clocks(const char *when);
 bool pearl_mali610_stop(void);
 void PearlMali610Start(void);
 static void mali_uapi_stop_groups(void);
@@ -4525,11 +4534,19 @@ start_mcu(void)
 	 * two outcomes send the work in opposite directions.
 	 */
 	{
+		uint64_t t0 = mach_absolute_time();
 		uint32_t cycle0 = mrd(kGpuCycleCount), stamp0 = mrd(kGpuTimestamp);
 
 		delay(1000);
-		printf("mali: clock check: cycle %#x -> %#x, timestamp %#x -> %#x\n", cycle0,
-		    mrd(kGpuCycleCount), stamp0, mrd(kGpuTimestamp));
+		uint32_t cycle1 = mrd(kGpuCycleCount), stamp1 = mrd(kGpuTimestamp);
+		uint64_t t1 = mach_absolute_time(), ns = 0;
+		absolutetime_to_nanoseconds(t1 - t0, &ns);
+		uint64_t us = ns / 1000u;
+		uint32_t dcyc = cycle1 - cycle0;
+		printf("mali: clock check: cycle %#x -> %#x (d=%u in %llu us, %llu MHz), timestamp %#x -> %#x\n",
+		    cycle0, cycle1, dcyc, (unsigned long long)us,
+		    (unsigned long long)(us ? (uint64_t)dcyc / us : 0ull),
+		    stamp0, stamp1);
 	}
 	/*
 	 * The status of the MCU is not the status of the boot.
@@ -8284,6 +8301,13 @@ pearl_mali610_queue_submit(uint32_t hw_group, uint32_t queue_idx,
 		    hw_group, queue_idx, (unsigned long long)stream_addr, stream_size,
 		    latest_flush, sfc, ro, rw);
 	}
+	{
+		static uint64_t submit_n;
+		uint64_t n = __atomic_add_fetch(&submit_n, 1ull, __ATOMIC_RELAXED);
+		if (n == 1ull || n == 200ull || n == 1000ull || n == 5000ull) {
+			gpueb_log_clocks("live");
+		}
+	}
 	lck_mtx_lock(&gMaliApiLock);
 	if (!mali_uapi_hw_live_locked()) {
 		lck_mtx_unlock(&gMaliApiLock);
@@ -8770,7 +8794,7 @@ gpueb_msg_read(vm_offset_t sram, union gpufreq_ipi_msg *msg)
 
 static int gpueb_major = -1;
 static lck_grp_t *gpueb_lck_grp;
-static vm_offset_t gpueb_sram, gpueb_ctl, gpueb_shared, gpueb_spm;
+static vm_offset_t gpueb_sram, gpueb_ctl, gpueb_shared, gpueb_spm, gpueb_pll;
 static bool gpueb_inited;                       /* INIT_SHARED_MEM has succeeded this boot */
 static bool gpueb_held;                         /* this driver took a POWER_ON reference */
 
@@ -8820,10 +8844,37 @@ gpueb_set_deadline(uint64_t *deadline)
 	clock_interval_to_deadline(GPUEB_BUDGET_SECONDS, NSEC_PER_SEC, deadline);
 }
 
+static uint32_t
+gpueb_pll_khz(uint32_t con1)
+{
+	uint32_t pcw = con1 & 0x3fffffu;
+	uint32_t shift = (con1 >> 24) & 7u;
+	if (!pcw || con1 == 0xffffffffu) {
+		return 0u;
+	}
+	uint64_t khz = (((uint64_t)pcw * 26000ull) >> 14) >> shift;
+	return (khz >= 100000ull && khz <= 1900000ull) ? (uint32_t)khz : 0u;
+}
+
+static void
+gpueb_log_clocks(const char *when)
+{
+	if (gpueb_pll == 0 || !gpueb_bringup_held || __atomic_load_n(&gMaliStopped, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	uint32_t g0 = reg_rd(gpueb_pll, MALI_MFGPLL_CON0);
+	uint32_t g1 = reg_rd(gpueb_pll, MALI_MFGPLL_CON1);
+	uint32_t s0 = reg_rd(gpueb_pll, MALI_MFGSCPLL_CON0);
+	uint32_t s1 = reg_rd(gpueb_pll, MALI_MFGSCPLL_CON1);
+	printf("mali: gpueb pll %s: gpu=%u kHz stack=%u kHz con0=%08x/%08x con1=%08x/%08x\n",
+	    when, gpueb_pll_khz(g1), gpueb_pll_khz(s1), g0, s0, g1, s1);
+}
+
 static void
 gpueb_dump_shared(const char *when)
 {
 	uint32_t word;
+	uint32_t s[32];
 
 	if (gpueb_shared == 0) {
 		printf("gpueb: shared page not mapped\n");
@@ -8831,12 +8882,21 @@ gpueb_dump_shared(const char *when)
 	}
 	printf("gpueb: shared %s:", when);
 	for (word = 0; word < GPUEB_SHARED_DUMP_WORDS; word++) {
+		uint32_t v = reg_rd(gpueb_shared, word * 4u);
+		if (word < 32u) {
+			s[word] = v;
+		}
 		if ((word % 8u) == 0u) {
 			printf("\n  +%03x:", word * 4u);
 		}
-		printf(" %08x", reg_rd(gpueb_shared, word * 4u));
+		printf(" %08x", v);
 	}
 	printf("\n");
+	if (s[2] > 0u && s[2] <= 256u && s[3] > 0u && s[3] <= 256u) {
+		printf("mali: gpueb status %s: opp=%d/%d tables=%u/%u freq=%u/%u kHz volt=%u/%u power=%d\n",
+		    when, (int32_t)s[0], (int32_t)s[1], s[2], s[3], s[4], s[5],
+		    s[6], s[7], (int32_t)s[27]);
+	}
 }
 
 /*
@@ -9317,6 +9377,9 @@ gpueb_bringup_map(void)
 	gpueb_sram = ml_io_map(MALI_GPUEB_MBOX_SRAM_PHYS, MALI_GPUEB_MBOX_SRAM_SIZE);
 	gpueb_ctl = ml_io_map(MALI_GPUEB_MBOX_CTL_PHYS, MALI_GPUEB_MBOX_CTL_SIZE);
 	gpueb_shared = ml_io_map(MALI_GPUEB_SHARED_PHYS, MALI_GPUFREQ_MEM_SIZE);
+	if (gpueb_pll == 0) {
+		gpueb_pll = ml_io_map_with_prot(MALI_MFGPLL_PHYS, MALI_MFGPLL_SIZE, VM_PROT_READ);
+	}
 	if (gpueb_sram == 0 || gpueb_ctl == 0) {
 		printf("mali: gpueb: the mailbox will not map\n");
 		return false;
@@ -9386,6 +9449,50 @@ pearl_gpueb_bringup_power_on(void)
 	gpueb_dump_domains("after bringup on");
 	printf("mali: gpueb: POWER_ON answered %d, a reference is held for this run\n", ack);
 	if (gMaliOpp >= 0) {
+		int freq_gpu = 0, freq_stack = 0;
+		gpueb_log_clocks("before opp");
+		memset(&msg, 0, sizeof(msg));
+		msg.w[0] = MALI_GPUEB_CMD_GET_FREQ_IDX;
+		msg.w[1] = MALI_GPUEB_TARGET_GPU;
+		msg.w[2] = (uint32_t)gMaliOpp;
+		rc = gpueb_xfer(&msg, &freq_gpu, "gpu opp freq");
+		memset(&msg, 0, sizeof(msg));
+		msg.w[0] = MALI_GPUEB_CMD_GET_FREQ_IDX;
+		msg.w[1] = MALI_GPUEB_TARGET_STACK;
+		msg.w[2] = (uint32_t)gMaliOpp;
+		(void)gpueb_xfer(&msg, &freq_stack, "stack opp freq");
+		printf("mali: gpueb: opp=%d freq_gpu=%d kHz freq_stack=%d kHz\n",
+		    gMaliOpp, freq_gpu, freq_stack);
+
+		/* Pin APIBOOST floor at requested OPP while preserving thermal ceilings (OPP_KEEP). */
+		memset(&msg, 0, sizeof(msg));
+		msg.w[0] = MALI_GPUEB_CMD_SET_LIMIT;
+		msg.w[1] = MALI_GPUEB_TARGET_GPU;
+		msg.w[2] = MALI_GPUEB_LIMIT_APIBOOST;
+		msg.w[3] = MALI_GPUEB_OPP_KEEP;
+		msg.w[4] = (uint32_t)gMaliOpp;
+		rc = gpueb_xfer(&msg, &ack, "gpu opp floor");
+		printf("mali: gpueb: CMD_SET_LIMIT(TARGET_GPU, floor=%d) -> rc %d ack %d\n",
+		    gMaliOpp, rc, ack);
+
+		memset(&msg, 0, sizeof(msg));
+		msg.w[0] = MALI_GPUEB_CMD_SET_LIMIT;
+		msg.w[1] = MALI_GPUEB_TARGET_STACK;
+		msg.w[2] = MALI_GPUEB_LIMIT_APIBOOST;
+		msg.w[3] = MALI_GPUEB_OPP_KEEP;
+		msg.w[4] = (uint32_t)gMaliOpp;
+		rc = gpueb_xfer(&msg, &ack, "stack opp floor");
+		printf("mali: gpueb: CMD_SET_LIMIT(TARGET_STACK, floor=%d) -> rc %d ack %d\n",
+		    gMaliOpp, rc, ack);
+
+		memset(&msg, 0, sizeof(msg));
+		msg.w[0] = MALI_GPUEB_CMD_COMMIT;
+		msg.w[1] = MALI_GPUEB_TARGET_GPU;
+		msg.w[2] = (uint32_t)gMaliOpp;
+		rc = gpueb_xfer(&msg, &ack, "gpu opp commit");
+		printf("mali: gpueb: CMD_COMMIT(TARGET_GPU, opp=%d) -> rc %d ack %d\n",
+		    gMaliOpp, rc, ack);
+
 		memset(&msg, 0, sizeof(msg));
 		msg.w[0] = MALI_GPUEB_CMD_COMMIT;
 		msg.w[1] = MALI_GPUEB_TARGET_STACK;
@@ -9393,9 +9500,9 @@ pearl_gpueb_bringup_power_on(void)
 		rc = gpueb_xfer(&msg, &ack, "stack opp commit");
 		printf("mali: gpueb: CMD_COMMIT(TARGET_STACK, opp=%d) -> rc %d ack %d\n",
 		    gMaliOpp, rc, ack);
-		if (rc == 0 && ack >= 0) {
-			gpueb_dump_shared("after stack commit");
-		}
+		delay(2000);
+		gpueb_log_clocks("after opp");
+		gpueb_dump_shared("after stack commit");
 	}
 	return true;
 }
