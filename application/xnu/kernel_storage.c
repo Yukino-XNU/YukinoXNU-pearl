@@ -401,6 +401,25 @@ static int scan_ufs(const struct lk_dma_io *io,unsigned *available)
             printf("YukinoXNU: UFS LUN%u partition=iosdata first=%llu blocks=%llu GPT=%s\n",lun,
                 data_partition.first,data_partition.count,
                 data_report.used_backup ? "backup":"primary");
+        } else {
+            /* Split iosroot: [0 .. vhfs MiB) = RO APFS root (/dev/yukino0),
+             * [vhfs MiB .. vhfs + size MiB) = RW HFSX /private/var (/dev/yukino1). */
+            uint32_t vhfs_mib = 0, vhfs_sz_mib = 0;
+            PE_parse_boot_argn("vhfs", &vhfs_mib, sizeof(vhfs_mib));
+            PE_parse_boot_argn("vhfs_sz", &vhfs_sz_mib, sizeof(vhfs_sz_mib));
+            if (vhfs_mib > 0 && storage.source.size) {
+                if (!vhfs_sz_mib) vhfs_sz_mib = 16384;
+                lk_u64 off_blk = ((lk_u64)vhfs_mib << 20) / storage.source.size;
+                lk_u64 cnt_blk = ((lk_u64)vhfs_sz_mib << 20) / storage.source.size;
+                if (off_blk < partition.count && cnt_blk > 0 && cnt_blk <= partition.count - off_blk) {
+                    storage.disk.count = off_blk;
+                    storage.data_first = partition.first + off_blk;
+                    storage.data_disk = (struct lk_block){NULL, cnt_blk, storage.source.size,
+                        data_partition_read, NULL, NULL};
+                    printf("YukinoXNU: UFS split iosroot root=%u MiB data=%u MiB first=%llu blocks=%llu\n",
+                        vhfs_mib, vhfs_sz_mib, storage.data_first, cnt_blk);
+                }
+            }
         }
     }
     if (!wanted[0]) printf("YukinoXNU: UFS probe complete; no root partition selected\n");
@@ -420,18 +439,30 @@ static int scan_ufs(const struct lk_dma_io *io,unsigned *available)
         }
     }
     if(storage.root_rw){
-        lk_u64 write_end=storage.partition_first+storage.disk.count;
-        if(storage.data_disk.count && storage.data_first+storage.data_disk.count>write_end)
-            write_end=storage.data_first+storage.data_disk.count;
-        int error=lk_ufs_device_enable_writes(storage.source.context,&storage.source,
-            storage.partition_first,write_end-storage.partition_first);
-        if(error)return error;
-        storage.disk.write=partition_write;storage.disk.flush=partition_flush;
-        if(storage.data_disk.count){
-            storage.data_disk.write=data_partition_write;storage.data_disk.flush=partition_flush;
+        if (storage.data_disk.count && storage.data_disk.write == NULL &&
+            storage.data_first == storage.partition_first + storage.disk.count) {
+            /* Split RO-APFS + RW-HFSX mode: arm writes ONLY on the HFSX data slice. */
+            int error=lk_ufs_device_enable_writes(storage.source.context,&storage.source,
+                storage.data_first,storage.data_disk.count);
+            if(error)return error;
+            storage.data_disk.write=data_partition_write;
+            storage.data_disk.flush=partition_flush;
+            printf("YukinoXNU: UFS write window armed first=%llu blocks=%llu data-only (root RO)\n",
+                storage.data_first,storage.data_disk.count);
+        } else {
+            lk_u64 write_end=storage.partition_first+storage.disk.count;
+            if(storage.data_disk.count && storage.data_first+storage.data_disk.count>write_end)
+                write_end=storage.data_first+storage.data_disk.count;
+            int error=lk_ufs_device_enable_writes(storage.source.context,&storage.source,
+                storage.partition_first,write_end-storage.partition_first);
+            if(error)return error;
+            storage.disk.write=partition_write;storage.disk.flush=partition_flush;
+            if(storage.data_disk.count){
+                storage.data_disk.write=data_partition_write;storage.data_disk.flush=partition_flush;
+            }
+            printf("YukinoXNU: UFS write window armed first=%llu blocks=%llu root+data\n",
+                storage.partition_first,write_end-storage.partition_first);
         }
-        printf("YukinoXNU: UFS write window armed first=%llu blocks=%llu root+data\n",
-            storage.partition_first,write_end-storage.partition_first);
     }
     return 0;
 }

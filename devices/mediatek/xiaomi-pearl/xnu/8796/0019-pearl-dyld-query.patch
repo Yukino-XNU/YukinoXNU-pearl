@@ -9,16 +9,38 @@
  #include <sys/priv.h>
  #include <sys/systm.h>
  #include <sys/ubc_internal.h>
-@@ -323,6 +325,62 @@
+@@ -323,6 +325,84 @@
  };
  static mac_policy_handle_t yukino_sandbox_handle;
  
 +/* dyld's query is separate from the native signature/entitlement policy.
 + * It must find the literal AMFI policy name. Only the fixed development UI
 + * processes may use their inserted library, and all code-page verification
-+ * remains in the existing native root policy. */
++ * remains in the existing native root policy.
++ * Calls 95 (0x5f) and 96 (0x60) implement AppleMobileFileIntegrity's
++ * amfi_interface_cdhash_in_trustcache and amfi_interface_query_bootarg_state
++ * so ExtensionFoundation/InstalledContentLibrary can load the stock
++ * /System/Library/xpc/{launchd,extensions}.plist caches for LaunchServices. */
 +static int pearl_dyld_query(struct proc *p,int call,user_addr_t argument)
 +{
++    if(call==95){
++        if(!yukino_ios_enabled())return ENOPOLICY;
++        if(!argument)return EINVAL;
++        uint64_t in_tc=1;
++        static unsigned tc_once;
++        if(__atomic_fetch_add(&tc_once,1,__ATOMIC_RELAXED)==0)
++            printf("PearlAMFI: cdhash_in_trustcache -> 1\n");
++        return copyout(&in_tc,argument+24,sizeof(in_tc));
++    }
++    if(call==96){
++        if(!yukino_ios_enabled())return ENOPOLICY;
++        if(!argument)return EINVAL;
++        uint64_t state=0x86;
++        static unsigned ba_once;
++        if(__atomic_fetch_add(&ba_once,1,__ATOMIC_RELAXED)==0)
++            printf("PearlAMFI: query_bootarg_state -> 0x86\n");
++        return copyout(&state,argument,sizeof(state));
++    }
 +    if(call!=PEARL_DYLD_POLICY_CALL)return ENOPOLICY;
 +    struct { uint64_t input,output_address; } request;
 +    int error=copyin(argument,&request,sizeof(request));
@@ -72,15 +94,12 @@
  static const struct mac_policy_ops yukino_amfi_mac_ops = {
  	.mpo_vnode_check_signature = yukino_amfi_vnode_check_signature,
  };
-@@ -343,6 +401,11 @@
+@@ -343,6 +423,8 @@
  {
  	if (!yukino_ios_enabled()) return;
  	int error = mac_policy_register(&yukino_amfi_mac_conf, &yukino_amfi_mac_handle, NULL);
-+    int ui=0;
-+    if(PE_parse_boot_argn("pearl-ui-inject",&ui,sizeof(ui)) && (ui==1 || ui==2)){
-+        int query_error=mac_policy_register(&pearl_dyld_conf,&pearl_dyld_handle,NULL);
-+        printf("PearlDyld: AMFI query policy registration status=%d\n",query_error);
-+    }
++    int query_error=mac_policy_register(&pearl_dyld_conf,&pearl_dyld_handle,NULL);
++    printf("PearlDyld: AMFI query policy registration status=%d\n",query_error);
  	printf("YukinoXNU iOS: platform binary policy %s (%d)\n",
  	    error ? "NOT registered" : "registered", error);
      int enabled=0;

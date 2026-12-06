@@ -407,6 +407,13 @@ yukino_surface_layout(YukinoSurface *s, OSDictionary *props)
 	if(!bpe || bpe>64 || !ew || ew>255 || !eh || eh>255)return kIOReturnBadArgument;
 	s->bytesPerElement=(uint16_t)bpe;s->elementWidth=(uint8_t)ew;s->elementHeight=(uint8_t)eh;
 	s->pixelFormat = yukino_dict_u32(props, "IOSurfacePixelFormat", 0);
+	/* CoreGraphics / WebKit software paths draw 32-bit BGRA into wide-color
+	 * opaque 'w30r'/'l10r'/'w30R' surfaces; normalizing to 'BGRA' at creation
+	 * keeps writer and Metal compositor in agreement (no BGR10_XR red/pink shift). */
+	if (s->pixelFormat == 0x77333072U || s->pixelFormat == 0x6c313072U ||
+	    s->pixelFormat == 0x77333052U) {
+		s->pixelFormat = 0x42475241U;
+	}
 	s->cacheMode = yukino_dict_u32(props, "IOSurfaceCacheMode", 0);
 	s->offset = yukino_dict_u32(props, "IOSurfaceOffset", 0);
 	if (s->width > YUKINO_SURFACE_MAX_DIM || s->height > YUKINO_SURFACE_MAX_DIM ||

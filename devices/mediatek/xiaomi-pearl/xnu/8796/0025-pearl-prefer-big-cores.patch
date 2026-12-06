@@ -1,10 +1,27 @@
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -5246,7 +5246,12 @@
+@@ -5083,6 +5083,16 @@
+ 				 * idle processor. The platform layer had an opportunity to provide
+ 				 * the "least cost idle" processor above.
+ 				 */
++#if defined(__arm64__)
++				/* On MT6895 Pearl (cpu 0..3 = Cortex-A55, cpu 4..7 = Cortex-A78),
++				 * do not stay sticky on an idle little core when a big core is idle. */
++				if (processor->cpu_id < 4 &&
++				    (pset->cpu_state_map[PROCESSOR_IDLE] &
++				     pset->primary_map & pset->recommended_bitmask & 0xf0ULL) != 0) {
++					processor = PROCESSOR_NULL;
++					break;
++				}
++#endif
+ 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
+ 					return processor;
+ 				}
+@@ -5246,7 +5256,12 @@
  		/* there shouldn't be a pending AST if the processor is idle */
  		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
  
-+#if defined(DEVICE_XIAOMI_PEARL)
++#if defined(__arm64__)
 +		/* Prefer higher-numbered big Cortex-A78 cores (cpu 4..7) over A55 (cpu 0..3). */
 +		int cpuid = bit_first(idle_primary_map);
 +#else
@@ -13,11 +30,11 @@
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;
-@@ -5391,7 +5396,11 @@
+@@ -5391,7 +5406,11 @@
  		 */
  		if (lc_processor == PROCESSOR_NULL) {
  			cpumap_t available_map = pset_available_cpumap(pset);
-+#if defined(DEVICE_XIAOMI_PEARL)
++#if defined(__arm64__)
 +			cpuid = bit_first(available_map);
 +#else
  			cpuid = lsb_first(available_map);

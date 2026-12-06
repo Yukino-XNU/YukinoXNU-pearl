@@ -56,20 +56,14 @@ static void pearl_metal_coreimage_log_diagnostic(const char *what,const char *na
     pearl_metal_coreimage_log(line);
 }
 
-// This OS's Core Image selects 10-bit extended-range color attachments in the
-// new Metal numbering (V5 diagnostics: wallpaper pipelines refused at Color(0)
-// format=540).  Our runtime implements BGRA8; map the XR family onto it
-// consistently for textures AND pipeline color attachments so both sides of
-// every render agree.  SDR wallpaper content loses only the >8-bit range.
+// metal2vulkan natively implements both the XR10 formats (550..555:
+// RGB10A8_2P_XR10, BGRA10_XR, BGR10_XR and sRGB twins) and the YCbCr
+// code formats (540..545).  Leave pixel formats untouched so render
+// pipelines always match IOSurface-backed BGR10_XR ('w30r') attachments
+// instead of failing setRenderPipelineState with AttachmentFormat(Color(0))
+// or misinterpreting BGRA8 alpha (0xff) as BGR10_XR red.
 static MTLPixelFormat pearlRemapPixelFormat(MTLPixelFormat format) {
-    switch((unsigned long)format){
-    case 540: case 552: return MTLPixelFormatBGRA8Unorm;       // BGRA10_XR
-    case 541: case 553: return MTLPixelFormatBGRA8Unorm_sRGB;  // BGRA10_XR sRGB
-    case 542: case 554: return MTLPixelFormatBGRA8Unorm;       // BGR10_XR (no alpha; opaque wallpaper)
-    case 543: case 555: return MTLPixelFormatBGRA8Unorm_sRGB;  // BGR10_XR sRGB
-    case 544: return MTLPixelFormatBGRA8Unorm;                 // new-numbering XR variant (V6c evidence)
-    default: return format;
-    }
+    return format;
 }
 
 static IMP originalRenderPipeline,originalFunctionForward;

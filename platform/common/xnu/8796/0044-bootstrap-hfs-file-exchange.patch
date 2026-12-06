@@ -24,7 +24,7 @@
 +			 */
 +			int ios=0;
 +			if (PE_parse_boot_argn("yukino-ios-userland",&ios,sizeof(ios)) && ios==1 &&
-+			    (vfs_flags(vnode_mount(*fvpp)) & MNT_ROOTFS) && _err == ENOTSUP && flags == VFS_RENAME_SWAP && *tvpp != NULLVP &&
++			    (vfs_flags(vnode_mount(*fvpp)) & MNT_LOCAL) && _err == ENOTSUP && flags == VFS_RENAME_SWAP && *tvpp != NULLVP &&
 +			    vnode_isreg(*fvpp) && vnode_isreg(*tvpp) &&
 +			    vnode_mount(*fvpp) == vnode_mount(*tvpp)) {
 +				_err = VNOP_EXCHANGE(*fvpp, *tvpp, 0, ctx);

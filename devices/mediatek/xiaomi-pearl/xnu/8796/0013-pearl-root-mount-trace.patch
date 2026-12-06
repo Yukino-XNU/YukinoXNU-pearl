@@ -34,8 +34,10 @@
  		mp->mnt_devvp = rootvp;
  #if defined(YUKINO_EXPERIMENTAL_CLANG)
  		/* A writable prepared HFS root is explicit. The block adapter has
-@@ -1265,11 +1273,13 @@
- 			mp->mnt_flag &= ~MNT_RDONLY;
+@@ -1265,11 +1273,14 @@
+-			mp->mnt_flag &= ~MNT_RDONLY;
++		if (strcmp(vfsp->vfc_name, "apfs") != 0)
++			mp->mnt_flag &= ~MNT_RDONLY;
  #endif
  
 +		printf("PearlRoot: filesystem mount begin fs=%s\n", vfsp->vfc_name);

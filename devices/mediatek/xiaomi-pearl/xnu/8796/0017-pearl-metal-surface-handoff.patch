@@ -1,6 +1,6 @@
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -5781,6 +5781,42 @@
+@@ -5781,6 +5781,43 @@
  		imgp->ip_envc++;
  	}
  
@@ -12,8 +12,9 @@
 +	 */
 +	if (!(imgp->ip_flags & IMGPF_INTERPRET) &&
 +	    !strcmp(imgp->ip_strings + strlen(EXECUTABLE_KEY), "/usr/libexec/backboardd")) {
-+		int mode = 0;
-+		bool requested = PE_parse_boot_argn("mali-sync", &mode, sizeof(mode)) && mode == 1;
++		int mode = 1;
++		PE_parse_boot_argn("mali-sync", &mode, sizeof(mode));
++		bool requested = (mode == 1);
 +		printf("PearlMetalSync: backboardd exec flags=%#x caller=%d mode=%d\n",
 +		    imgp->ip_flags, proc_getpid(current_proc()), requested);
 +		if (requested) {
