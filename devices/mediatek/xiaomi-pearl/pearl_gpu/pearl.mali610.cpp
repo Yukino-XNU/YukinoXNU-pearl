@@ -109,6 +109,7 @@ bool pearl_mali610_query_gpu_info(struct mali610_gpu_info *out);
 bool pearl_mali610_query_csif_info(struct mali610_csif_info *out);
 bool pearl_mali610_query_timestamp_info(struct mali610_timestamp_info *inout);
 void pearl_mali610_flush_dcache(void *kva, size_t size);
+vm_offset_t phystokv(uint64_t pa);
 void pearl_mali610_report_fault(const char *why);
 int pearl_mali610_vm_create(uint64_t *inout_user_va_range, uint32_t *out_vm_id);
 int pearl_mali610_vm_destroy(uint32_t vm_id);
@@ -1003,6 +1004,8 @@ class PearlMali610UserClient : public IOUserClient
 	uint32_t                        fSurfaceBoHandles[PANTHOR_MAX_SURFACE_TRACK];
 	uint32_t                        fSurfaceBoCount;
 	bool                            fSurfaceBoOverflow;
+	uint32_t                        fHostBoHandles[64];
+	uint32_t                        fHostBoCount;
 	uint64_t                        fUserMmioOffset;
 
 	struct panthor_bo *bo(uint32_t handle);
@@ -1108,15 +1111,51 @@ PearlMali610UserClient::bo(uint32_t handle)
 	return &fBos[handle - 1u];
 }
 
+static void
+panthor_flush_md_poc(IOMemoryDescriptor *md, uint64_t size)
+{
+	if (md == NULL || size == 0ull) {
+		return;
+	}
+	uint64_t off = 0ull;
+	while (off < size) {
+		IOByteCount seg_len = 0;
+		addr64_t pa = md->getPhysicalSegment((IOByteCount)off, &seg_len,
+		    kIOMemoryMapperNone);
+		if (pa == 0ull || seg_len == 0) {
+			break;
+		}
+		uint64_t chunk = (uint64_t)seg_len;
+		if (chunk > size - off) {
+			chunk = size - off;
+		}
+		vm_offset_t kva = phystokv((uint64_t)pa);
+		if (kva != 0) {
+			pearl_mali610_flush_dcache((void *)kva, (size_t)chunk);
+		}
+		off += chunk;
+	}
+}
+
 void
 PearlMali610UserClient::freeBoLocked(struct panthor_bo *b)
 {
-	if (b->imported && fBos != NULL) {
+	if (fBos != NULL) {
 		uint32_t handle = (uint32_t)(b - fBos) + 1u;
-		for (uint32_t i = 0; i < fSurfaceBoCount; i++) {
-			if (fSurfaceBoHandles[i] == handle) {
-				fSurfaceBoHandles[i] = fSurfaceBoHandles[--fSurfaceBoCount];
-				break;
+		if (b->imported) {
+			for (uint32_t i = 0; i < fSurfaceBoCount; i++) {
+				if (fSurfaceBoHandles[i] == handle) {
+					fSurfaceBoHandles[i] = fSurfaceBoHandles[--fSurfaceBoCount];
+					break;
+				}
+			}
+		}
+		if (b->host && !b->host_readonly) {
+			for (uint32_t i = 0; i < fHostBoCount; i++) {
+				if (fHostBoHandles[i] == handle) {
+					fHostBoHandles[i] = fHostBoHandles[--fHostBoCount];
+					break;
+				}
 			}
 		}
 	}
@@ -1137,6 +1176,15 @@ PearlMali610UserClient::freeBoLocked(struct panthor_bo *b)
 void
 PearlMali610UserClient::flushImportedSurfacesPreSubmitLocked(void)
 {
+	/* Writable host no-copy buffers (e.g. non-A8Unorm UIKeyboard keycap/layer
+	 * bitmaps written by CPU into caller WB memory) must reach DRAM before the
+	 * non-coherent Mali reads them. */
+	for (uint32_t i = 0; i < fHostBoCount; i++) {
+		struct panthor_bo *b = bo(fHostBoHandles[i]);
+		if (b != NULL && b->host && !b->host_readonly && b->memory != NULL) {
+			panthor_flush_md_poc(b->memory, b->size);
+		}
+	}
 	if (!fSurfaceBoOverflow) {
 		for (uint32_t i = 0; i < fSurfaceBoCount; i++) {
 			struct panthor_bo *b = bo(fSurfaceBoHandles[i]);
@@ -1797,14 +1845,22 @@ PearlMali610UserClient::vmBind(struct drm_panthor_vm_bind *req)
 				IOLockUnlock(gPanthorLock);
 				return kIOReturnBadArgument;
 			}
-			/* Default BOs are WC on CPU -> map UNCACHED on non-coherent GPU unless WB.
-			 * Host and imported surfaces are cached pages the CPU and GPU share; the GPU's
-			 * write-back lines are not visible to this non-coherent CPU (the driver's L2
-			 * flush covers its own allocations, not these), so map them uncached until a
-			 * cache-maintenance protocol exists. */
+			/* Match mainline panthor_mmu.c:1092: respect PanVK's own UNCACHED flag
+			 * and leave GPU-private, WC, imported, and host BOs Mali L2/LSC cached
+			 * (IDX_CACHE = 0x88, SH_MIDGARD_INNER). pearl_mali610_queue_submit()
+			 * brackets every CALL with FLUSH_CACHE2(L2=CI, LSC=CI, OTHER=INV)
+			 * before SYNC_ADD64 so all GPU writes reach DRAM cleanly.
+			 * Boot-arg mali_l2=0 restores legacy forced-UNCACHED for A/B debug. */
+			static int gMaliL2Cache = -1;
+			if (gMaliL2Cache < 0) {
+				int v = 1;
+				PE_parse_boot_argn("mali_l2", &v, sizeof(v));
+				gMaliL2Cache = (v != 0) ? 1 : 0;
+				printf("PearlGPU: Mali L2 user-VM caching=%d\n", gMaliL2Cache);
+			}
 			uint32_t mflags = low_flags;
-			if (b->host || b->imported ||
-			    (b->create_flags & DRM_PANTHOR_BO_WB_MMAP) == 0u) {
+			if (!gMaliL2Cache && (b->host || b->imported ||
+			    (b->create_flags & DRM_PANTHOR_BO_WB_MMAP) == 0u)) {
 				mflags |= DRM_PANTHOR_VM_BIND_OP_MAP_UNCACHED;
 			}
 			if (b->host_readonly) {
@@ -2136,6 +2192,12 @@ PearlMali610UserClient::boCreateHost(struct drm_panthor_bo_create_host *req,
 	slot->host = true;
 	slot->host_readonly = readonly;
 	OSAddAtomic64((SInt64)req->size, (volatile SInt64 *)&gPearlBoBytes);
+
+	/* Push caller's freshly-written CPU cache lines to DRAM for non-coherent Mali. */
+	panthor_flush_md_poc(md, req->size);
+	if (!readonly && req->size <= (2ull << 20) && fHostBoCount < 64u) {
+		fHostBoHandles[fHostBoCount++] = handle;
+	}
 
 	/*
 	 * Whether the GPU will be allowed to write this range, counted rather than printed: this

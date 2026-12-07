@@ -1695,6 +1695,16 @@ void AppleCLCD::retireFlip(const struct pearl_scanout_report &report)
         } else {
             fSpareReady=false;
         }
+    } else if (fPageFlip && !fScanoutRecovering && !fScanoutQuarantined &&
+        fSpare && fSparePixels && fSparePhys &&
+        fSparePhys != fActivePhys && fSparePhys != fBackPhys) {
+        /* Rotate the just-retired front buffer (now in fBack) into fSpare for
+         * a full extra frame of cool-down so CPU row-0 blits never race OVL's
+         * VBlank->SOF address latch on the top-left status bar. */
+        uintptr_t spPx=fBackPixels;fBackPixels=fSparePixels;fSparePixels=spPx;
+        uintptr_t spPh=fBackPhys;fBackPhys=fSparePhys;fSparePhys=spPh;
+        uint32_t spPi=fBackPitch;fBackPitch=fSparePitch;fSparePitch=spPi;
+        uint64_t spBy=fBackBytes;fBackBytes=fSpareBytes;fSpareBytes=spBy;
     }
     /* A swap received while all buffers were busy can now be staged or flipped. */
     if (fPresentTimer) fPresentTimer->setTimeoutUS(1);
