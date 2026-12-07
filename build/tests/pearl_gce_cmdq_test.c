@@ -59,9 +59,10 @@ int main(void)
 
     /* 3. Packet builders: noop, eof_probe, dual_flip. */
     lk_u64 buf[16];
-    assert(pearl_gce_build_noop(buf, 1) == 0);
+    assert(pearl_gce_build_noop(buf, 2) == 0);
     assert(pearl_gce_build_noop(buf, 16) == PEARL_GCE_NOOP_INSTS);
-    assert(buf[0] == pearl_gce_eoc() && buf[1] == pearl_gce_jump_pass());
+    assert(buf[0] == pearl_gce_clear_event(PEARL_GCE_EVENT_DSI0_EOF) &&
+           buf[1] == pearl_gce_eoc() && buf[2] == pearl_gce_jump_pass());
 
     assert(pearl_gce_build_eof_probe(buf, 3, PEARL_GCE_EVENT_DSI0_EOF) == 0);
     assert(pearl_gce_build_eof_probe(buf, 16, 0x400U) == 0);
@@ -95,6 +96,12 @@ int main(void)
     assert(buf[7] == 0x90004f4e00000001ULL);
     assert(buf[8] == 0x4000000000000001ULL);
     assert(buf[9] == 0x1000000000000001ULL);
+
+    /* 4. MT6895 MDP IOMMU ARMv7s MTK_EXT 1 MiB L1 section PTE encoding. */
+    assert(pearl_gce_iommu_section_pte(0x54888000ULL) == 0x548b1002U);
+    assert(pearl_gce_iommu_section_pte(0x154888000ULL) == (0x548b1002U | (1U << 9)));
+    assert(pearl_gce_iommu_section_pte(0x254888000ULL) == (0x548b1002U | (1U << 4)));
+    assert(pearl_gce_iommu_section_pte(0x454888000ULL) == (0x548b1002U | (1U << 5)));
 
     puts("MT6895 GCE-D CMDQ instruction encoding & dual-pipe flip packet tests PASS");
     return 0;

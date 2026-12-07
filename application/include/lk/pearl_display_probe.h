@@ -61,7 +61,8 @@ struct pearl_display_scanout {
 };
 int pearl_display_prepare(lk_u64 physical);
 int pearl_display_scanout_query(lk_u64 physical, struct pearl_display_scanout *);
-int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes);
+int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes,
+    void *pgd_va, lk_u64 pgd_pa, lk_u32 pgd_bytes);
 int pearl_display_scanout_blank(void);
 int pearl_display_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 to_pitch,
     struct pearl_scanout_report *);

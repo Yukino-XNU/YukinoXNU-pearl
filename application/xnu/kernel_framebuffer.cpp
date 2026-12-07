@@ -74,7 +74,8 @@ extern "C" __attribute__((weak)) int pearl_display_scanout_blank(void) { return 
 extern "C" __attribute__((weak)) int pearl_display_prepare(uint64_t) { return 0; }
 extern "C" __attribute__((weak)) int pearl_display_scanout_query(uint64_t,
     struct pearl_display_scanout *) { return -1; }
-extern "C" __attribute__((weak)) int pearl_display_gce_init(void *, uint64_t, uint32_t)
+extern "C" __attribute__((weak)) int pearl_display_gce_init(void *, uint64_t, uint32_t,
+    void *, uint64_t, uint32_t)
     { return 0; }
 extern "C" __attribute__((weak)) int pearl_display_scanout_begin(uint64_t, uint64_t, uint32_t,
     struct pearl_scanout_report *) { return PEARL_SCANOUT_REFUSED; }
@@ -327,6 +328,9 @@ public:
     void         *fGceStore;         /* 4 KiB contiguous CMDQ buffer for GCE-D hardware flips */
     uint64_t      fGceStorePhys;
     vm_size_t     fGceStoreSize;
+    void         *fGcePgdStore;      /* 64 KiB aligned ARMv7s L1 PGD for MDP IOMMU (0x1e810000) */
+    uint64_t      fGcePgdStorePhys;
+    vm_size_t     fGcePgdStoreSize;
 	IOLock       *fLock;            /* swaps and client list */
 	OSArray      *fClients;
 	uint32_t      fSwapID, fCompleted;
@@ -430,6 +434,9 @@ AppleCLCD::start(IOService *provider)
     fGceStore = NULL;
     fGceStorePhys = 0;
     fGceStoreSize = 0;
+    fGcePgdStore = NULL;
+    fGcePgdStorePhys = 0;
+    fGcePgdStoreSize = 0;
     fActivePhys = fPhys; fActivePitch = fRowBytes; fActiveBytes = canvas.size;
     fScanout=yukino_surface_create_physical(fPhys,fWidth,fHeight,fRowBytes,YUKINO_FB_FORMAT_BGRA);
     fPixels=fScanout ? fScanout->kernelAddress():0;
@@ -551,10 +558,24 @@ AppleCLCD::start(IOService *provider)
                 IOFreeContiguous(fGceStore, fGceStoreSize);
                 fGceStore = NULL; fGceStoreSize = 0; fGceStorePhys = 0;
             }
+            if (fGceStore) {
+                fGcePgdStoreSize = 65536;
+                IOPhysicalAddress pgdPhys = 0;
+                fGcePgdStore = IOMallocContiguous(fGcePgdStoreSize, 65536, &pgdPhys);
+                if (fGcePgdStore && pgdPhys && pgdPhys < (1ULL << 32) &&
+                    (pgdPhys & 0xffffU) == 0) {
+                    bzero(fGcePgdStore, fGcePgdStoreSize);
+                    FlushPoC_DcacheRegion((vm_offset_t)fGcePgdStore, (size_t)fGcePgdStoreSize);
+                    fGcePgdStorePhys = (uint64_t)pgdPhys;
+                } else if (fGcePgdStore) {
+                    IOFreeContiguous(fGcePgdStore, fGcePgdStoreSize);
+                    fGcePgdStore = NULL; fGcePgdStoreSize = 0; fGcePgdStorePhys = 0;
+                }
+            }
         }
-        IOLog("YUKINO FB: page-flip candidate=%u triple-buffer=%u gce-buf=%llx; vblank copy remains fallback\n",
+        IOLog("YUKINO FB: page-flip candidate=%u triple-buffer=%u gce-buf=%llx gce-pgd=%llx; vblank copy remains fallback\n",
             fPageFlipCandidate, fSpare != NULL && fSparePixels != 0,
-            (unsigned long long)fGceStorePhys);
+            (unsigned long long)fGceStorePhys, (unsigned long long)fGcePgdStorePhys);
 
     }
     startBlitHelpers();
@@ -657,6 +678,12 @@ void AppleCLCD::free(void)
         fGceStore = NULL;
         fGceStorePhys = 0;
         fGceStoreSize = 0;
+    }
+    if (fGcePgdStore && !retainBack && !retainSpare && !fScanoutQuarantined) {
+        IOFreeContiguous(fGcePgdStore, fGcePgdStoreSize);
+        fGcePgdStore = NULL;
+        fGcePgdStorePhys = 0;
+        fGcePgdStoreSize = 0;
     }
     if(fVsync){fVsync->cancelTimeout();if(fWorkLoop)fWorkLoop->removeEventSource(fVsync);}
     OSSafeReleaseNULL(fVsync);OSSafeReleaseNULL(fWorkLoop);
@@ -1450,9 +1477,10 @@ bool AppleCLCD::flipReady(void)
         (unsigned long long)info.ovl_base,info.layers,info.addr,info.pitch,
         (unsigned long long)fBackPhys,fBackPitch);
     if (fGceStore && fGceStorePhys && fGceStoreSize >= 256) {
-        int gceOk = pearl_display_gce_init(fGceStore, fGceStorePhys, (uint32_t)fGceStoreSize);
-        IOLog("YUKINO FB: GCE-D CMDQ init result=%d buf=%llx\n",
-            gceOk, (unsigned long long)fGceStorePhys);
+        int gceOk = pearl_display_gce_init(fGceStore, fGceStorePhys, (uint32_t)fGceStoreSize,
+            fGcePgdStore, fGcePgdStorePhys, (uint32_t)fGcePgdStoreSize);
+        IOLog("YUKINO FB: GCE-D CMDQ init result=%d buf=%llx pgd=%llx\n",
+            gceOk, (unsigned long long)fGceStorePhys, (unsigned long long)fGcePgdStorePhys);
     }
     return true;
 }

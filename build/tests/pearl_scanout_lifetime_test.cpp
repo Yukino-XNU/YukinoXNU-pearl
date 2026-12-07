@@ -77,12 +77,12 @@ int pearl_display_scanout_cancel(pearl_scanout_report *r)
 
 struct AppleCLCD:IOService {
     struct ScanoutFrame {uintptr_t pixels;uint32_t stride,id;uint64_t begin,composed,scaled;} fPrepared{};
-    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0,fGceStorePhys=0;
+    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0,fGceStorePhys=0,fGcePgdStorePhys=0;
     uint32_t fWidth=1080,fHeight=2460,fRowBytes=4352;
     uintptr_t fPixels=0,fBackPixels=0,fSparePixels=0,fActivePhys=fPhys,fBackPhys=fBackStorePhys,fSparePhys=0;
     uint32_t fActivePitch=4352,fBackPitch=4352,fSparePitch=0;
     uint64_t fActiveBytes=0,fBackBytes=0,fSpareBytes=0;
-    void *fBackStore=nullptr,*fSpareStore=nullptr,*fGceStore=nullptr;size_t fBackStoreSize=0,fSpareStoreSize=0,fGceStoreSize=0;
+    void *fBackStore=nullptr,*fSpareStore=nullptr,*fGceStore=nullptr,*fGcePgdStore=nullptr;size_t fBackStoreSize=0,fSpareStoreSize=0,fGceStoreSize=0,fGcePgdStoreSize=0;
     YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSpare=nullptr,*fSurface=nullptr;
     Buffer *fScaled=nullptr,*fComposition=nullptr;
     IOLock *fLock=nullptr;Clients *fClients=nullptr;WorkLoop *fWorkLoop=nullptr;

@@ -10,8 +10,10 @@ extern "C" {
 
 /* GCE-D (display) MMIO base and MT6895 platform parameters (gce_plat_v5). */
 #define PEARL_GCE_D_BASE            0x1e980000ULL
+#define PEARL_GCE_D_DBG_BASE        0x1e983000ULL
 #define PEARL_GCE_MMINFRA_CFG_BASE  0x1e800000ULL
 #define PEARL_GCE_DISP_IOMMU_BASE   0x1e802000ULL
+#define PEARL_GCE_SMI_MDP_BASE      0x1e80f000ULL
 #define PEARL_GCE_MDP_IOMMU_BASE    0x1e810000ULL
 
 #define PEARL_GCE_SHIFT             3U
@@ -29,7 +31,50 @@ extern "C" {
 #define PEARL_GCE_SYNC_TOKEN_ID     0x060U
 #define PEARL_GCE_SYNC_TOKEN_VAL    0x064U
 #define PEARL_GCE_SYNC_TOKEN_UPD    0x068U
+#define PEARL_GCE_PREFETCH_GSIZE    0x0c0U
 #define PEARL_GCE_TPR_MASK          0x0d0U
+
+/* GCE debug registers (page 0x1e983000, offsets 0x000..0x010). */
+#define PEARL_GCE_DBG_CTL           0x000U
+#define PEARL_GCE_DBG0              0x004U
+#define PEARL_GCE_DBG2              0x00cU
+#define PEARL_GCE_DBG3              0x010U
+
+/* MT6895 MDP IOMMU (0x1e810000) registers & ARMv7s MTK_EXT (ias=34, 64 KiB PGD). */
+#define PEARL_IOMMU_PT_BASE         0x000U
+#define PEARL_IOMMU_STA             0x008U
+#define PEARL_IOMMU_INVALIDATE      0x020U
+#define PEARL_IOMMU_INV_SEL_GEN2    0x02cU
+#define PEARL_IOMMU_MISC_CTRL       0x048U
+#define PEARL_IOMMU_DCM_DIS         0x050U
+#define PEARL_IOMMU_WR_LEN_CTRL     0x054U
+#define PEARL_IOMMU_CTRL_REG        0x110U
+#define PEARL_IOMMU_IVRP_PADDR      0x114U
+#define PEARL_IOMMU_INT_CONTROL0    0x120U
+#define PEARL_IOMMU_INT_MAIN_CTL    0x124U
+#define PEARL_IOMMU_CPE_DONE        0x12cU
+#define PEARL_IOMMU_FAULT_ST0       0x130U
+#define PEARL_IOMMU_FAULT_ID0       0x150U
+
+#define PEARL_IOMMU_HYP_TYPE2_EN    0xBB00FFA4UL
+#define PEARL_IOMMU_HYP_TYPE2_INV   0xBB00FFA7UL
+
+#define PEARL_IOMMU_CTRL_MT6895     0x0000100aU
+#define PEARL_IOMMU_INT0_EN         0x00000063U
+#define PEARL_IOMMU_INT_MAIN_EN     0x00003fffU
+#define PEARL_IOMMU_PGD_ENTRIES     16384U
+#define PEARL_IOMMU_PGD_BYTES       (PEARL_IOMMU_PGD_ENTRIES * 4U)
+#define PEARL_IOMMU_SECTION_FLAGS   0x000b1002U
+
+/* Encode MT6895 ARMv7s MTK_EXT 1 MiB L1 section PTE (ARM_NS | NO_PERMS | MTK_EXT). */
+static inline lk_u32 pearl_gce_iommu_section_pte(lk_u64 pa)
+{
+    lk_u32 pte = (lk_u32)(pa & 0xfff00000ULL) | PEARL_IOMMU_SECTION_FLAGS;
+    if (pa & (1ULL << 32)) pte |= (1U << 9);
+    if (pa & (1ULL << 33)) pte |= (1U << 4);
+    if (pa & (1ULL << 34)) pte |= (1U << 5);
+    return pte;
+}
 
 /* Global GCE-D control values (mtk-cmdq-mailbox-ext.c). */
 #define PEARL_GCE_SLOT_CYCLES_VAL   0x3200U
@@ -48,8 +93,10 @@ extern "C" {
 #define PEARL_GCE_THR_SECURITY      0x18U
 #define PEARL_GCE_THR_CURR_ADDR     0x20U
 #define PEARL_GCE_THR_END_ADDR      0x24U
+#define PEARL_GCE_THR_CNT           0x28U
 #define PEARL_GCE_THR_WAIT_TOKEN    0x30U
 #define PEARL_GCE_THR_CFG           0x40U
+#define PEARL_GCE_THR_PREFETCH      0x44U
 #define PEARL_GCE_THR_INST_CYCLES   0x50U
 
 /* Thread status / IRQ / control bits. */
@@ -85,7 +132,7 @@ extern "C" {
 #define PEARL_GCE_SPR_TEMP          0U
 #define PEARL_GCE_LOGIC_ASSIGN      0U
 
-#define PEARL_GCE_NOOP_INSTS        2U
+#define PEARL_GCE_NOOP_INSTS        3U
 #define PEARL_GCE_EOF_PROBE_INSTS   4U
 #define PEARL_GCE_DUAL_FLIP_INSTS   10U
 
@@ -157,12 +204,14 @@ static inline lk_u64 pearl_gce_jump_pass(void)
         0U, (lk_u16)(off >> 16), (lk_u16)(off & 0xffffU));
 }
 
-/* Self-Test 1 packet: [EOC, JUMP(+8)] — zero display register writes. */
+/* Self-Test 1 packet: [CLEAR_EVENT(DSI0_EOF), EOC, JUMP(+8)] — zero display
+ * register writes, avoids placing EOC at PC0. */
 static inline unsigned pearl_gce_build_noop(lk_u64 *out, unsigned cap)
 {
     if (!out || cap < PEARL_GCE_NOOP_INSTS) return 0U;
-    out[0] = pearl_gce_eoc();
-    out[1] = pearl_gce_jump_pass();
+    out[0] = pearl_gce_clear_event(PEARL_GCE_EVENT_DSI0_EOF);
+    out[1] = pearl_gce_eoc();
+    out[2] = pearl_gce_jump_pass();
     return PEARL_GCE_NOOP_INSTS;
 }
 

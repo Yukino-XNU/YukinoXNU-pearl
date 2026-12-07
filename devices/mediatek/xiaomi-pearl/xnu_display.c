@@ -33,41 +33,63 @@ static struct {
     struct pearl_display_timing registers;
 } timing_samples[TIMING_SAMPLES];
 
+static inline lk_u32 mmio_read32(vm_offset_t addr)
+{
+#if defined(__aarch64__)
+    lk_u32 v;
+    /* Never emit `ldr wzr, [addr]` (SRT=31): MT6895 EL2 HYP-MMU Stage-2 MMIO
+     * trap emulator writes regs[SRT] without skipping 31 (ELR_EL2!). */
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+#else
+    return *(volatile lk_u32 *)addr;
+#endif
+}
+
+static inline void mmio_write32(vm_offset_t addr, lk_u32 value)
+{
+#if defined(__aarch64__)
+    /* Use "r" (never "rZ"/wzr) so Stage-2 MMIO traps never read regs[31]. */
+    __asm__ volatile("dsb sy\n\tstr %w0, [%1]\n\tdsb sy"
+        :: "r"(value), "r"(addr) : "memory");
+#else
+    *(volatile lk_u32 *)addr = value;
+#endif
+}
+
+static vm_offset_t map_page(struct display_mappings *mappings, lk_u64 base)
+{
+    if (!mappings || (base & 0xfffULL)) return 0;
+    unsigned i;
+    for (i = 0; i < mappings->count; ++i)
+        if (mappings->pages[i].physical == base)
+            return mappings->pages[i].virtual_address;
+    if (i >= sizeof(mappings->pages) / sizeof(mappings->pages[0])) return 0;
+    vm_offset_t address = ml_io_map(base, 0x1000);
+    if (!address) return 0;
+    mappings->pages[i].physical = base;
+    mappings->pages[i].virtual_address = address;
+    ++mappings->count;
+    return address;
+}
+
 static int read32(void *context, lk_u64 base, lk_u32 offset, lk_u32 *value)
 {
-    struct display_mappings *mappings=context ? context : &diagnostic_mappings;
-    if ((base & 0xfff) || (offset & 3) || offset>0xffc || !value) return -1;
-    unsigned i;
-    for (i=0;i<mappings->count;++i) if (mappings->pages[i].physical==base) break;
-    if (i==mappings->count) {
-        if (i>=sizeof(mappings->pages)/sizeof(mappings->pages[0])) return -1;
-        vm_offset_t address=ml_io_map(base,0x1000);
-        if (!address) return -1;
-        mappings->pages[i].physical=base;
-        mappings->pages[i].virtual_address=address;
-        ++mappings->count;
-    }
-    *value=*(volatile lk_u32 *)(mappings->pages[i].virtual_address+offset);
+    struct display_mappings *mappings = context ? context : &diagnostic_mappings;
+    if ((base & 0xfff) || (offset & 3) || offset > 0xffc || !value) return -1;
+    vm_offset_t va = map_page(mappings, base);
+    if (!va) return -1;
+    *value = mmio_read32(va + offset);
     return 0;
 }
 
 static int write32(lk_u64 base, lk_u32 offset, lk_u32 value)
 {
-    lk_u32 ignored;
-    if (read32(NULL, base, offset, &ignored)) return -1;
-    for (unsigned i = 0; i < diagnostic_mappings.count; ++i) {
-        if (diagnostic_mappings.pages[i].physical == base) {
-#if defined(__aarch64__)
-            __asm__ volatile("dsb sy" ::: "memory");
-#endif
-            *(volatile lk_u32 *)(diagnostic_mappings.pages[i].virtual_address + offset) = value;
-#if defined(__aarch64__)
-            __asm__ volatile("dsb sy" ::: "memory");
-#endif
-            return 0;
-        }
-    }
-    return -1;
+    if ((base & 0xfff) || (offset & 3) || offset > 0xffc) return -1;
+    vm_offset_t va = map_page(&diagnostic_mappings, base);
+    if (!va) return -1;
+    mmio_write32(va + offset, value);
+    return 0;
 }
 
 static int scanout_lines(lk_u32 lines[4])
@@ -134,20 +156,11 @@ static struct pearl_scanout_transaction scanout_flip;
 
 static int write32_scanout(lk_u64 base, lk_u32 offset, lk_u32 value)
 {
-    lk_u32 ignored;
-    if (read32(&scanout_mappings, base, offset, &ignored)) return -1;
-    for (unsigned i = 0; i < scanout_mappings.count; ++i) {
-        if (scanout_mappings.pages[i].physical != base) continue;
-#if defined(__aarch64__)
-        __asm__ volatile("dsb sy" ::: "memory");
-#endif
-        *(volatile lk_u32 *)(scanout_mappings.pages[i].virtual_address + offset) = value;
-#if defined(__aarch64__)
-        __asm__ volatile("dsb sy" ::: "memory");
-#endif
-        return 0;
-    }
-    return -1;
+    if ((base & 0xfff) || (offset & 3) || offset > 0xffc) return -1;
+    vm_offset_t va = map_page(&scanout_mappings, base);
+    if (!va) return -1;
+    mmio_write32(va + offset, value);
+    return 0;
 }
 
 static int read_layer(lk_u64 base, unsigned layer, lk_u32 *src_con,
@@ -578,10 +591,50 @@ static int gce_thr_start(unsigned thr, lk_u64 pa, unsigned inst_count, lk_u64 mm
     return 0;
 }
 
+struct gce_test_snap {
+    lk_u32 irq, en, st, curr, end, wait, cnt;
+    lk_u32 iommu_int, iommu_f0, iommu_id0;
+};
+
+#if defined(__aarch64__)
+static void gce_enable_debug_smc(void)
+{
+    register unsigned long x0 __asm__("x0") = 0xC2000518UL; /* MTK_SIP_CMDQ_CONTROL */
+    register unsigned long x1 __asm__("x1") = 0UL;          /* CMDQ_ENABLE_DEBUG */
+    register unsigned long x2 __asm__("x2") = 0UL;          /* hwid 0 (GCE-D) */
+    register unsigned long x3 __asm__("x3") = 0UL;
+    __asm__ volatile("smc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        :
+        : "x4", "x5", "x6", "x7", "memory");
+}
+#else
+static void gce_enable_debug_smc(void) {}
+#endif
+
+static void gce_dump_dbg(void)
+{
+    gce_enable_debug_smc();
+    lk_u32 dbg0[3] = {0}, dbg2[6] = {0}, dbg3 = 0;
+    for (unsigned i = 0; i < 6U; ++i) {
+        lk_u32 sel = i < 3U ? ((i << 8) | i) : (i << 8);
+        if (write32_scanout(PEARL_GCE_D_DBG_BASE, PEARL_GCE_DBG_CTL, sel)) return;
+        if (i < 3U)
+            (void)read32(&scanout_mappings, PEARL_GCE_D_DBG_BASE, PEARL_GCE_DBG0, &dbg0[i]);
+        (void)read32(&scanout_mappings, PEARL_GCE_D_DBG_BASE, PEARL_GCE_DBG2, &dbg2[i]);
+    }
+    (void)read32(&scanout_mappings, PEARL_GCE_D_DBG_BASE, PEARL_GCE_DBG3, &dbg3);
+    printf("YukinoXNU: GCE-D DBG dbg0=%08x/%08x/%08x dbg2=%08x/%08x/%08x/%08x/%08x/%08x dbg3=%08x\n",
+        dbg0[0], dbg0[1], dbg0[2],
+        dbg2[0], dbg2[1], dbg2[2], dbg2[3], dbg2[4], dbg2[5], dbg3);
+}
+
 static int gce_run_sync_test(unsigned thr, lk_u64 pa, unsigned inst_count,
-    lk_u64 mminfra, lk_u64 timeout_us, lk_u64 *elapsed_us_out, lk_u32 *irq_out)
+    lk_u64 mminfra, lk_u64 timeout_us, lk_u64 *elapsed_us_out,
+    struct gce_test_snap *snap_out, int dump_dbg_on_fail)
 {
     const lk_u32 base = PEARL_GCE_THR_OFF(thr);
+    struct gce_test_snap snap = {0};
     lk_u64 start = scanout_now_ns(NULL);
     if (gce_thr_start(thr, pa, inst_count, mminfra)) return -1;
     lk_u32 irq = 0;
@@ -596,12 +649,25 @@ static int gce_run_sync_test(unsigned thr, lk_u64 pa, unsigned inst_count,
         if (elapsed_ns >= timeout_us * 1000ULL) break;
     }
     if (elapsed_us_out) *elapsed_us_out = elapsed_ns / 1000ULL;
-    if (irq_out) *irq_out = irq;
+    snap.irq = irq;
     if ((irq & PEARL_GCE_IRQ_DONE) && !(irq & PEARL_GCE_IRQ_ERROR)) {
         (void)gce_write32(base + PEARL_GCE_THR_IRQ_STATUS, ~irq);
         (void)gce_write32(base + PEARL_GCE_THR_ENABLE_TASK, PEARL_GCE_THR_DISABLED);
+        if (snap_out) *snap_out = snap;
         return 0;
     }
+    /* Capture live thread + MDP IOMMU + GCE_DBG state BEFORE warm reset wipes it. */
+    (void)gce_read32(base + PEARL_GCE_THR_ENABLE_TASK, &snap.en);
+    (void)gce_read32(base + PEARL_GCE_THR_CURR_STATUS, &snap.st);
+    (void)gce_read32(base + PEARL_GCE_THR_CURR_ADDR, &snap.curr);
+    (void)gce_read32(base + PEARL_GCE_THR_END_ADDR, &snap.end);
+    (void)gce_read32(base + PEARL_GCE_THR_WAIT_TOKEN, &snap.wait);
+    (void)gce_read32(base + PEARL_GCE_THR_CNT, &snap.cnt);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x124, &snap.iommu_int);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x130, &snap.iommu_f0);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x150, &snap.iommu_id0);
+    if (dump_dbg_on_fail) gce_dump_dbg();
+    if (snap_out) *snap_out = snap;
     gce_thr_stop(thr);
     return -1;
 }
@@ -622,7 +688,117 @@ static int gce_ovl_matches(lk_u64 expected_base)
     return matched;
 }
 
-int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes)
+#if defined(__aarch64__)
+static unsigned long gce_hypmmu_smc(unsigned long fid, unsigned long a1,
+    unsigned long a2, unsigned long a3)
+{
+    register unsigned long x0 __asm__("x0") = fid;
+    register unsigned long x1 __asm__("x1") = a1;
+    register unsigned long x2 __asm__("x2") = a2;
+    register unsigned long x3 __asm__("x3") = a3;
+    __asm__ volatile("smc #0"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        :
+        : "x4", "x5", "x6", "x7", "memory");
+    return x0;
+}
+#else
+static unsigned long gce_hypmmu_smc(unsigned long fid, unsigned long a1,
+    unsigned long a2, unsigned long a3)
+{
+    (void)fid; (void)a1; (void)a2; (void)a3;
+    return 0;
+}
+#endif
+
+static lk_u32 gce_iommu_tlb_addr(lk_u64 iova)
+{
+    return ((lk_u32)(iova & 0xfffff000ULL)) | ((lk_u32)(iova >> 32));
+}
+
+static int gce_setup_mdp_iommu(lk_u64 buf_pa, void *pgd_va, lk_u64 pgd_pa,
+    lk_u32 pgd_bytes)
+{
+    if (!pgd_va || !pgd_pa || (pgd_pa & 0xffffULL) || pgd_pa >= (1ULL << 32) ||
+        pgd_bytes < PEARL_IOMMU_PGD_BYTES || buf_pa >= (1ULL << 34))
+        return -1;
+
+    lk_u32 existing_pt = 0;
+    if (read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, PEARL_IOMMU_PT_BASE,
+            &existing_pt) || existing_pt != 0U) {
+        printf("YukinoXNU: GCE-D MDP-IOMMU already owns pt=%08x; skipping setup\n",
+            existing_pt);
+        return -1;
+    }
+
+    unsigned long hyp_type2 = gce_hypmmu_smc(PEARL_IOMMU_HYP_TYPE2_EN, 0, 0, 0);
+
+    memset(pgd_va, 0, PEARL_IOMMU_PGD_BYTES);
+    lk_u32 *pgd = (lk_u32 *)pgd_va;
+    lk_u32 pte = pearl_gce_iommu_section_pte(buf_pa);
+    unsigned idx0 = (unsigned)((buf_pa >> 20) & (PEARL_IOMMU_PGD_ENTRIES - 1U));
+    unsigned idx1 = (unsigned)(((buf_pa + PEARL_GCE_MMINFRA_DEFAULT) >> 20) &
+        (PEARL_IOMMU_PGD_ENTRIES - 1U));
+    pgd[idx0] = pte;
+    pgd[idx1] = pte;
+    gce_flush_buf(pgd_va, PEARL_IOMMU_PGD_BYTES);
+
+    /* Match mainline mt6895_data_mdp mtk_iommu_hw_init (keeping IRQs masked
+     * since XNU has no GIC SPI 393 ISR). All MMIO accesses use inline asm so
+     * LLVM never emits ldr/str wzr (SRT=31), which corrupts ELR_EL2 in MTK's
+     * EL2 HYP-MMU Stage-2 trap emulator. */
+    const lk_u64 iommu = PEARL_GCE_MDP_IOMMU_BASE;
+    lk_u32 ctrl = 0, wr_len = 0, misc = 0;
+    if (read32(&scanout_mappings, iommu, PEARL_IOMMU_CTRL_REG, &ctrl) ||
+        read32(&scanout_mappings, iommu, PEARL_IOMMU_WR_LEN_CTRL, &wr_len) ||
+        read32(&scanout_mappings, iommu, PEARL_IOMMU_MISC_CTRL, &misc))
+        return -1;
+    ctrl |= (1U << 3) | (1U << 1);
+    wr_len &= ~((1U << 5) | (1U << 21));
+    misc &= ~((1U << 3) | (1U << 19) | (1U << 1) | (1U << 17));
+    lk_u32 ivrp = (lk_u32)(buf_pa & 0xffffffffULL) | (lk_u32)(buf_pa >> 32);
+    lk_u32 pt_val = (lk_u32)(pgd_pa & 0xffffff80ULL) | (lk_u32)(pgd_pa >> 32);
+
+    if (write32_scanout(iommu, PEARL_IOMMU_CTRL_REG, ctrl) ||
+        write32_scanout(iommu, PEARL_IOMMU_DCM_DIS, 0U) ||
+        write32_scanout(iommu, PEARL_IOMMU_WR_LEN_CTRL, wr_len) ||
+        write32_scanout(iommu, PEARL_IOMMU_MISC_CTRL, misc) ||
+        write32_scanout(iommu, PEARL_IOMMU_IVRP_PADDR, ivrp) ||
+        write32_scanout(iommu, PEARL_IOMMU_PT_BASE, pt_val))
+        return -1;
+
+    unsigned long inv0 = 0, inv1 = 0;
+    if (hyp_type2 == 1UL) {
+        lk_u64 sec0 = buf_pa & ~0xfffffULL;
+        lk_u64 sec1 = (buf_pa + PEARL_GCE_MMINFRA_DEFAULT) & ~0xfffffULL;
+        inv0 = gce_hypmmu_smc(PEARL_IOMMU_HYP_TYPE2_INV,
+            gce_iommu_tlb_addr(sec0), gce_iommu_tlb_addr(sec0 + 0xfffffULL), 0);
+        inv1 = gce_hypmmu_smc(PEARL_IOMMU_HYP_TYPE2_INV,
+            gce_iommu_tlb_addr(sec1), gce_iommu_tlb_addr(sec1 + 0xfffffULL), 0);
+    }
+
+    if (write32_scanout(iommu, PEARL_IOMMU_INV_SEL_GEN2, 0x3U) ||
+        write32_scanout(iommu, PEARL_IOMMU_INVALIDATE, 0x2U))
+        return -1;
+
+    lk_u32 verify_pt = 0, verify_ivrp = 0, verify_ctrl = 0, verify_misc = 0;
+    (void)read32(&scanout_mappings, iommu, PEARL_IOMMU_PT_BASE, &verify_pt);
+    (void)read32(&scanout_mappings, iommu, PEARL_IOMMU_IVRP_PADDR, &verify_ivrp);
+    (void)read32(&scanout_mappings, iommu, PEARL_IOMMU_CTRL_REG, &verify_ctrl);
+    (void)read32(&scanout_mappings, iommu, PEARL_IOMMU_MISC_CTRL, &verify_misc);
+    printf("YukinoXNU: GCE-D MDP-IOMMU ready hyp2=%lu inv=%lu/%lu pgd=%llx pt=%08x ivrp=%08x ctrl=%08x misc=%08x pte[%u/%u]=%08x\n",
+        hyp_type2, inv0, inv1, (unsigned long long)pgd_pa,
+        verify_pt, verify_ivrp, verify_ctrl, verify_misc, idx0, idx1, pte);
+    /* Under MTK EL2 HYP-MMU type2, EL2 traps PT_BASE writes and installs its
+     * own shadow PGD PA in hardware (e.g. 0x7d100000), syncing guest PTEs on
+     * HYP_PMM_HYPMMU_TYPE2_INV (inv=0/0). */
+    if (hyp_type2 == 1UL)
+        return (verify_pt != 0U && inv0 == 0UL && inv1 == 0UL) ? 0 : -1;
+    return verify_pt == pt_val ? 0 : -1;
+}
+
+int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes,
+    void *pgd_va, lk_u64 pgd_pa, lk_u32 pgd_bytes)
 {
     gce_active = 0;
     gce_in_flight = 0;
@@ -659,20 +835,47 @@ int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes)
         return -1;
     }
 
-    /* Diagnostic readout of MDP IOMMU (0x1e810000) & MMINFRA CG (0x1e800000). */
-    lk_u32 mctrl = 0, mpt = 0, mfault = 0, mva = 0, cg0 = 0, cg1 = 0;
-    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x210, &mctrl);
+    /* Read inherited GCE-D global regs, real MT6895 MDP IOMMU (0x1e810000),
+     * SMI MDP common (0x1e80f000), and MMINFRA config (0x1e800000). */
+    lk_u32 gslot = 0, gbus = 0, ggctl = 0, gout = 0, gpref = 0, gtpr = 0;
+    (void)gce_read32(PEARL_GCE_THR_SLOT_CYCLES, &gslot);
+    (void)gce_read32(PEARL_GCE_BUS_GCTL, &gbus);
+    (void)gce_read32(PEARL_GCE_GCTL_VALUE, &ggctl);
+    (void)gce_read32(PEARL_GCE_OUTPIN_EVENT, &gout);
+    (void)gce_read32(PEARL_GCE_PREFETCH_GSIZE, &gpref);
+    (void)gce_read32(PEARL_GCE_TPR_MASK, &gtpr);
+    printf("YukinoXNU: GCE-D INIT global slot=%08x bus=%08x gctl=%08x out=%08x pref=%08x tpr=%08x\n",
+        gslot, gbus, ggctl, gout, gpref, gtpr);
+
+    lk_u32 mpt = 0, msta = 0, mmisc = 0, mctrl = 0, mint = 0, mf0 = 0, mid0 = 0;
     (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x000, &mpt);
-    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x224, &mfault);
-    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x228, &mva);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x008, &msta);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x048, &mmisc);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x110, &mctrl);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x124, &mint);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x130, &mf0);
+    (void)read32(&scanout_mappings, PEARL_GCE_MDP_IOMMU_BASE, 0x150, &mid0);
+    lk_u32 sbus = 0, sm4u = 0, sdcm = 0, cg0 = 0, cg1 = 0, hre = 0;
+    (void)read32(&scanout_mappings, PEARL_GCE_SMI_MDP_BASE, 0x220, &sbus);
+    (void)read32(&scanout_mappings, PEARL_GCE_SMI_MDP_BASE, 0x234, &sm4u);
+    (void)read32(&scanout_mappings, PEARL_GCE_SMI_MDP_BASE, 0x300, &sdcm);
     (void)read32(&scanout_mappings, PEARL_GCE_MMINFRA_CFG_BASE, 0x100, &cg0);
     (void)read32(&scanout_mappings, PEARL_GCE_MMINFRA_CFG_BASE, 0x110, &cg1);
-    printf("YukinoXNU: GCE-D INIT mdp-iommu ctrl=%08x pt=%08x fault=%08x va=%08x mminfra-cg=%08x/%08x\n",
-        mctrl, mpt, mfault, mva, cg0, cg1);
+    (void)read32(&scanout_mappings, PEARL_GCE_MMINFRA_CFG_BASE, 0x280, &hre);
+    printf("YukinoXNU: GCE-D INIT mdp-iommu pt=%08x sta=%08x misc=%08x ctrl=%08x int=%08x f0=%08x id0=%08x\n",
+        mpt, msta, mmisc, mctrl, mint, mf0, mid0);
+    printf("YukinoXNU: GCE-D INIT smi-mdp bus=%08x m4u=%08x dcm=%08x mminfra-cg=%08x/%08x hre=%08x\n",
+        sbus, sm4u, sdcm, cg0, cg1, hre);
 
-    /* Minimal MT6895 GCE-D global control setup (mtk-cmdq-mailbox-ext.c). */
+    /* GCE-D (M4U_LARB32_GCE_D) translates unconditionally through MDP IOMMU
+     * (0x1e810000); install a 64 KiB ARMv7s identity L1 table for buf_pa. */
+    if (gce_setup_mdp_iommu(buf_pa, pgd_va, pgd_pa, pgd_bytes) != 0) {
+        printf("YukinoXNU: GCE-D MDP-IOMMU setup skipped/failed; staying on CPU Fast-VFP\n");
+        return -1;
+    }
+
+    /* Minimal MT6895 GCE-D global setup; preserve inherited GCE_GCTL_VALUE first. */
     if (gce_write32(PEARL_GCE_TPR_MASK, PEARL_GCE_TPR_EN) ||
-        gce_write32(PEARL_GCE_GCTL_VALUE, PEARL_GCE_GCTL_DDR_SW) ||
         gce_write32(PEARL_GCE_OUTPIN_EVENT, 0U) ||
         gce_write32(PEARL_GCE_BUS_GCTL, PEARL_GCE_ULTRA_EN) ||
         gce_write32(PEARL_GCE_THR_SLOT_CYCLES, PEARL_GCE_SLOT_CYCLES_VAL)) {
@@ -680,30 +883,36 @@ int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes)
         return -1;
     }
 
-    /* Self-Test 1: No-op [EOC, JUMP(+8)] DMA fetch with zero display writes.
-     * Probe mminfra=0x40000000 (MT6895 gce_plat_v5) first, then mminfra=0. */
+    /* Self-Test 1: No-op [CLEAR_EVENT, EOC, JUMP(+8)] DMA fetch with zero display
+     * writes. Try (mminfra=0x40000000, inherited GCTL), (0, inherited GCTL),
+     * then (0x40000000, sw_ddr GCTL). */
     lk_u64 *pkt = (lk_u64 *)buf_va;
     unsigned nnoop = pearl_gce_build_noop(pkt, buf_bytes / PEARL_GCE_INST_SIZE);
     if (!nnoop) return -1;
     gce_flush_buf(buf_va, 64);
 
-    static const lk_u64 candidates[2] = { PEARL_GCE_MMINFRA_DEFAULT, 0ULL };
+    static const struct { lk_u64 mminfra; lk_u32 set_gctl; } trials[3] = {
+        { PEARL_GCE_MMINFRA_DEFAULT, 0U },
+        { 0ULL, 0U },
+        { PEARL_GCE_MMINFRA_DEFAULT, PEARL_GCE_GCTL_DDR_SW },
+    };
     int noop_ok = 0;
     lk_u64 chosen_mminfra = 0, noop_us = 0;
-    for (unsigned c = 0; c < 2U; ++c) {
-        lk_u32 irq = 0;
+    for (unsigned c = 0; c < 3U; ++c) {
+        if (trials[c].set_gctl)
+            (void)gce_write32(PEARL_GCE_GCTL_VALUE, trials[c].set_gctl);
+        struct gce_test_snap snap = {0};
         if (gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, nnoop,
-                candidates[c], 5000ULL, &noop_us, &irq) == 0) {
-            chosen_mminfra = candidates[c];
+                trials[c].mminfra, 5000ULL, &noop_us, &snap, c == 0U) == 0) {
+            chosen_mminfra = trials[c].mminfra;
             noop_ok = 1;
             break;
         }
-        lk_u32 curr = 0, end = 0, wait = 0;
-        (void)gce_read32(tbase + PEARL_GCE_THR_CURR_ADDR, &curr);
-        (void)gce_read32(tbase + PEARL_GCE_THR_END_ADDR, &end);
-        (void)gce_read32(tbase + PEARL_GCE_THR_WAIT_TOKEN, &wait);
-        printf("YukinoXNU: GCE-D noop probe mminfra=%#llx failed irq=%08x curr=%08x end=%08x wait=%08x us=%llu\n",
-            (unsigned long long)candidates[c], irq, curr, end, wait,
+        printf("YukinoXNU: GCE-D noop[%u] mminfra=%#llx gctl=%08x failed irq=%08x en=%x st=%08x curr=%08x end=%08x cnt=%08x wait=%08x iommu=%08x/%08x/%08x us=%llu\n",
+            c, (unsigned long long)trials[c].mminfra,
+            trials[c].set_gctl ? trials[c].set_gctl : ggctl,
+            snap.irq, snap.en, snap.st, snap.curr, snap.end, snap.cnt, snap.wait,
+            snap.iommu_int, snap.iommu_f0, snap.iommu_id0,
             (unsigned long long)noop_us);
     }
     if (!noop_ok) {
@@ -720,14 +929,15 @@ int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes)
     gce_flush_buf(buf_va, 64);
 
     lk_u64 eof1_us = 0, eof2_us = 0;
-    lk_u32 irq1 = 0, irq2 = 0;
+    struct gce_test_snap s1 = {0}, s2 = {0};
     if (gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
-            chosen_mminfra, 25000ULL, &eof1_us, &irq1) != 0 ||
+            chosen_mminfra, 25000ULL, &eof1_us, &s1, 0) != 0 ||
         gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
-            chosen_mminfra, 25000ULL, &eof2_us, &irq2) != 0 ||
+            chosen_mminfra, 25000ULL, &eof2_us, &s2, 0) != 0 ||
         eof2_us < 4000ULL) {
-        printf("YukinoXNU: GCE-D EOF probe failed irq=%08x/%08x eof1-us=%llu eof2-us=%llu; staying on CPU Fast-VFP\n",
-            irq1, irq2, (unsigned long long)eof1_us, (unsigned long long)eof2_us);
+        printf("YukinoXNU: GCE-D EOF probe failed irq=%08x/%08x eof1-us=%llu eof2-us=%llu curr=%08x/%08x wait=%08x/%08x; staying on CPU Fast-VFP\n",
+            s1.irq, s2.irq, (unsigned long long)eof1_us, (unsigned long long)eof2_us,
+            s1.curr, s2.curr, s1.wait, s2.wait);
         return -1;
     }
 
