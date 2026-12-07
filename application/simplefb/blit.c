@@ -8,6 +8,21 @@ static int valid(const struct lk_framebuffer *f)
         f->stride>=f->width*4 && (lk_u64)f->stride*f->height<=f->size &&
         f->format>=LK_PIXEL_XRGB8888 && f->format<=LK_PIXEL_ABGR8888;
 }
+static inline lk_u32 blend_premul_bgra(lk_u32 base, lk_u32 over)
+{
+    unsigned a = over >> 24;
+    if (a == 0xffU)
+        return over;
+    unsigned inv = 255U - a;
+    unsigned b = (over & 0xffU) + ((((base & 0xffU) * inv + 128U) * 257U) >> 16);
+    unsigned g = ((over >> 8) & 0xffU) + (((((base >> 8) & 0xffU) * inv + 128U) * 257U) >> 16);
+    unsigned r = ((over >> 16) & 0xffU) + (((((base >> 16) & 0xffU) * inv + 128U) * 257U) >> 16);
+    if (b > 255U) b = 255U;
+    if (g > 255U) g = 255U;
+    if (r > 255U) r = 255U;
+    return 0xff000000U | (r << 16) | (g << 8) | b;
+}
+
 int lk_fb_blit(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
                int sx,int sy,int dx,int dy,int width,int height,int blend)
 {
@@ -25,14 +40,35 @@ int lk_fb_blit(const struct lk_framebuffer *d,const struct lk_framebuffer *s,
     int reverse=(s->format==LK_PIXEL_XBGR8888 || s->format==LK_PIXEL_ABGR8888) !=
                 (d->format==LK_PIXEL_XBGR8888 || d->format==LK_PIXEL_ABGR8888);
     int alpha=blend && (s->format==LK_PIXEL_ARGB8888 || s->format==LK_PIXEL_ABGR8888);
+    int aligned=!((s->base|d->base|s->stride|d->stride)&3);
     for(long long row=0;row<h;++row){
         const unsigned char *in=(const void *)(lk_uptr)(s->base+(lk_u64)(y+row)*s->stride+(lk_u64)x*4);
         unsigned char *out=(void *)(lk_uptr)(d->base+(lk_u64)(v+row)*d->stride+(lk_u64)u*4);
         if(!reverse && !alpha){memcpy(out,in,(lk_u64)w*4);continue;}
+        if(!reverse && aligned){
+            const lk_u32 *sp=(const lk_u32 *)(const void *)in;
+            lk_u32 *dp=(lk_u32 *)(void *)out;
+            for(long long col=0;col<w;++col){
+                lk_u32 ov=sp[col];
+                if(ov==0){dp[col]|=0xff000000U;continue;}
+                if((ov>>24)==0xffU){dp[col]=ov;continue;}
+                dp[col]=blend_premul_bgra(dp[col],ov);
+            }
+            continue;
+        }
         for(long long col=0;col<w;++col,in+=4,out+=4){
+            if(alpha && !in[0] && !in[1] && !in[2] && !in[3]){out[3]=255;continue;}
             unsigned a=alpha ? in[3]:255;
+            if(a==255){
+                out[0]=in[reverse ? 2:0];
+                out[1]=in[1];
+                out[2]=in[reverse ? 0:2];
+                out[3]=255;
+                continue;
+            }
+            unsigned inv=255U-a;
             for(unsigned c=0;c<3;++c){
-                unsigned value=in[reverse ? 2-c:c]+((unsigned)out[c]*(255-a)+127)/255;
+                unsigned value=in[reverse ? 2-c:c]+((((unsigned)out[c]*inv+128U)*257U)>>16);
                 out[c]=(unsigned char)(value>255 ? 255:value);
             }
             out[3]=255;
@@ -179,12 +215,24 @@ int lk_fb_blit_scaled_rows(const struct lk_framebuffer *d,const struct lk_frameb
                     if(reverse)pixel=(pixel&0xff00ff00U)|((pixel&255)<<16)|((pixel>>16)&255);
                     *(lk_u32 *)out=pixel|0xff000000U;
                 }else{
-                    unsigned a=alpha ? in[3]:255;
-                    for(unsigned c=0;c<3;++c){
-                        unsigned value=in[reverse ? 2-c:c]+(alpha ? ((unsigned)out[c]*(255-a)+127)/255:0);
-                        out[c]=(unsigned char)(value>255 ? 255:value);
+                    if(alpha && !in[0] && !in[1] && !in[2] && !in[3]){
+                        out[3]=255;
+                    }else{
+                        unsigned a=alpha ? in[3]:255;
+                        if(a==255){
+                            out[0]=in[reverse ? 2:0];
+                            out[1]=in[1];
+                            out[2]=in[reverse ? 0:2];
+                            out[3]=255;
+                        }else{
+                            unsigned inv=255U-a;
+                            for(unsigned c=0;c<3;++c){
+                                unsigned value=in[reverse ? 2-c:c]+((((unsigned)out[c]*inv+128U)*257U)>>16);
+                                out[c]=(unsigned char)(value>255 ? 255:value);
+                            }
+                            out[3]=255;
+                        }
                     }
-                    out[3]=255;
                 }
                 changed=1;
             }
@@ -193,6 +241,219 @@ int lk_fb_blit_scaled_rows(const struct lk_framebuffer *d,const struct lk_frameb
         }
     }
     return changed;
+}
+
+static void composite2_run(lk_u32 *target, const lk_u32 *s0, const lk_u32 *s1, unsigned length)
+{
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+    while (length >= 4) {
+        lk_u32 a0 = s1[0], a1 = s1[1], a2 = s1[2], a3 = s1[3];
+        if ((a0 | a1 | a2 | a3) == 0U) {
+            unsigned blocks = 1;
+            const lk_u32 *scan = s1 + 4;
+            unsigned rem = length - 4;
+            while (rem >= 4) {
+                if ((scan[0] | scan[1] | scan[2] | scan[3]) != 0U)
+                    break;
+                ++blocks;
+                scan += 4;
+                rem -= 4;
+            }
+            unsigned pairs = blocks >> 1;
+            if (pairs) {
+                __asm__ volatile(
+                    "movi v2.4s, #255, lsl #24\n"
+                    "1:\n"
+                    "ldp q0, q1, [%[s0]], #32\n"
+                    "orr v0.16b, v0.16b, v2.16b\n"
+                    "orr v1.16b, v1.16b, v2.16b\n"
+                    "stp q0, q1, [%[dst]], #32\n"
+                    "subs %w[n], %w[n], #1\n"
+                    "b.ne 1b\n"
+                    : [s0] "+&r"(s0), [dst] "+&r"(target), [n] "+&r"(pairs)
+                    : : "v0", "v1", "v2", "cc", "memory");
+            }
+            if (blocks & 1U) {
+                __asm__ volatile(
+                    "movi v1.4s, #255, lsl #24\n"
+                    "ldr q0, [%[s0]], #16\n"
+                    "orr v0.16b, v0.16b, v1.16b\n"
+                    "str q0, [%[dst]], #16\n"
+                    : [s0] "+&r"(s0), [dst] "+&r"(target)
+                    : : "v0", "v1", "memory");
+            }
+            s1 += blocks * 4;
+            length -= blocks * 4;
+            continue;
+        }
+        if ((a0 & a1 & a2 & a3) >= 0xff000000U) {
+            unsigned blocks = 1;
+            const lk_u32 *scan = s1 + 4;
+            unsigned rem = length - 4;
+            while (rem >= 4) {
+                if ((scan[0] & scan[1] & scan[2] & scan[3]) < 0xff000000U)
+                    break;
+                ++blocks;
+                scan += 4;
+                rem -= 4;
+            }
+            unsigned pairs = blocks >> 1;
+            if (pairs) {
+                __asm__ volatile(
+                    "1:\n"
+                    "ldp q0, q1, [%[s1]], #32\n"
+                    "stp q0, q1, [%[dst]], #32\n"
+                    "subs %w[n], %w[n], #1\n"
+                    "b.ne 1b\n"
+                    : [s1] "+&r"(s1), [dst] "+&r"(target), [n] "+&r"(pairs)
+                    : : "v0", "v1", "cc", "memory");
+            }
+            if (blocks & 1U) {
+                __asm__ volatile(
+                    "ldr q0, [%[s1]], #16\n"
+                    "str q0, [%[dst]], #16\n"
+                    : [s1] "+&r"(s1), [dst] "+&r"(target)
+                    : : "v0", "memory");
+            }
+            s0 += blocks * 4;
+            length -= blocks * 4;
+            continue;
+        }
+        lk_u32 tmp[4];
+        tmp[0] = (a0 == 0U) ? (s0[0] | 0xff000000U)
+               : (a0 >= 0xff000000U) ? a0 : blend_premul_bgra(s0[0], a0);
+        tmp[1] = (a1 == 0U) ? (s0[1] | 0xff000000U)
+               : (a1 >= 0xff000000U) ? a1 : blend_premul_bgra(s0[1], a1);
+        tmp[2] = (a2 == 0U) ? (s0[2] | 0xff000000U)
+               : (a2 >= 0xff000000U) ? a2 : blend_premul_bgra(s0[2], a2);
+        tmp[3] = (a3 == 0U) ? (s0[3] | 0xff000000U)
+               : (a3 >= 0xff000000U) ? a3 : blend_premul_bgra(s0[3], a3);
+        const lk_u32 *tp = tmp;
+        __asm__ volatile(
+            "ldr q0, [%[tp]]\n"
+            "str q0, [%[dst]], #16\n"
+            : [dst] "+&r"(target)
+            : [tp] "r"(tp)
+            : "v0", "memory");
+        s0 += 4;
+        s1 += 4;
+        length -= 4;
+    }
+#endif
+    while (length >= 2) {
+        lk_u32 o0 = s1[0], o1 = s1[1];
+        if ((o0 | o1) == 0U) {
+            target[0] = s0[0] | 0xff000000U;
+            target[1] = s0[1] | 0xff000000U;
+        } else {
+            target[0] = (o0 == 0U) ? (s0[0] | 0xff000000U)
+                      : (o0 >= 0xff000000U) ? o0
+                      : blend_premul_bgra(s0[0], o0);
+            target[1] = (o1 == 0U) ? (s0[1] | 0xff000000U)
+                      : (o1 >= 0xff000000U) ? o1
+                      : blend_premul_bgra(s0[1], o1);
+        }
+        s0 += 2;
+        s1 += 2;
+        target += 2;
+        length -= 2;
+    }
+    if (length) {
+        lk_u32 o0 = s1[0];
+        target[0] = (o0 == 0U) ? (s0[0] | 0xff000000U)
+                  : (o0 >= 0xff000000U) ? o0
+                  : blend_premul_bgra(s0[0], o0);
+    }
+}
+
+int lk_fb_blit_composite_rows(const struct lk_framebuffer *d,
+                              const struct lk_framebuffer *layers, unsigned layer_count,
+                              int dx, int dy, int dw, int dh,
+                              int y_begin, int y_end)
+{
+    if (!valid(d) || !layers || layer_count < 2 || layer_count > 4)
+        return -1;
+    if (d->format != LK_PIXEL_XRGB8888 && d->format != LK_PIXEL_ARGB8888)
+        return -1;
+    if ((d->base | d->stride) & 3)
+        return -1;
+    lk_u32 sw = layers[0].width, sh = layers[0].height;
+    for (unsigned i = 0; i < layer_count; ++i) {
+        if (!valid(&layers[i]) || layers[i].width != sw || layers[i].height != sh ||
+            layers[i].format != LK_PIXEL_ARGB8888 ||
+            ((layers[i].base | layers[i].stride) & 3))
+            return -1;
+        if (d->base < layers[i].base + layers[i].size &&
+            layers[i].base < d->base + d->size)
+            return -1;
+    }
+    if (dw <= 0 || dh <= 0)
+        return 0;
+    long long left = dx < 0 ? 0 : dx, top = dy < 0 ? 0 : dy;
+    long long right = (long long)dx + dw, bottom = (long long)dy + dh;
+    if (right > d->width) right = d->width;
+    if (bottom > d->height) bottom = d->height;
+    if (y_begin > top) top = y_begin;
+    if (y_end < bottom) bottom = y_end;
+    if (right <= left || bottom <= top)
+        return 0;
+
+    long long start = (left - dx) * (long long)sw;
+    long long first = start / dw, remainder = start % dw;
+    long long step = (long long)sw / dw, fraction = (long long)sw % dw;
+    long long last = (right - 1 - dx) * (long long)sw / dw;
+    if (first < 0 || last >= (long long)sw)
+        return -1;
+
+    struct opaque_run runs[64];
+    unsigned run_count = 0;
+    if (step <= 1)
+        run_count = build_opaque_runs(runs, sizeof(runs) / sizeof(runs[0]),
+                                      (unsigned)(right - left), (unsigned)first,
+                                      (unsigned)remainder, (unsigned)step,
+                                      (unsigned)fraction, (unsigned)dw);
+
+    const lk_u32 *row_ptrs[4];
+    for (long long y = top; y < bottom; ++y) {
+        long long iy = (y - dy) * (long long)sh / dh;
+        if (iy < 0 || iy >= (long long)sh)
+            continue;
+        for (unsigned i = 0; i < layer_count; ++i)
+            row_ptrs[i] = (const lk_u32 *)(const void *)(lk_uptr)(
+                layers[i].base + (lk_u64)iy * layers[i].stride);
+        lk_u32 *target = (lk_u32 *)(void *)(lk_uptr)(
+            d->base + (lk_u64)y * d->stride + (lk_u64)left * 4);
+
+        if (layer_count == 2 && run_count) {
+            const lk_u32 *r0 = row_ptrs[0];
+            const lk_u32 *r1 = row_ptrs[1];
+            for (unsigned r = 0; r < run_count; ++r) {
+                composite2_run(target, r0 + runs[r].source, r1 + runs[r].source, runs[r].length);
+                target += runs[r].length;
+            }
+            continue;
+        }
+
+        unsigned index = (unsigned)first, carry = (unsigned)remainder;
+        unsigned count = (unsigned)(right - left), advance = (unsigned)step;
+        unsigned part = (unsigned)fraction, denominator = (unsigned)dw;
+        for (unsigned col = 0; col < count; ++col) {
+            lk_u32 acc = row_ptrs[0][index] | 0xff000000U;
+            for (unsigned i = 1; i < layer_count; ++i) {
+                lk_u32 ov = row_ptrs[i][index];
+                if (ov == 0) continue;
+                acc = ((ov >> 24) == 0xffU) ? ov : blend_premul_bgra(acc, ov);
+            }
+            target[col] = acc;
+            index += advance;
+            carry += part;
+            if (carry >= denominator) {
+                ++index;
+                carry -= denominator;
+            }
+        }
+    }
+    return 1;
 }
 
 int lk_fb_blit_scaled(const struct lk_framebuffer *d,const struct lk_framebuffer *s,

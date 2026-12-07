@@ -497,6 +497,7 @@ static void *gce_buf_va;
 static lk_u64 gce_buf_pa;
 static lk_u64 gce_mminfra;
 static lk_u32 gce_active;
+static lk_u16 gce_flip_event = PEARL_GCE_EVENT_DSI0_EOF;
 static lk_u32 gce_in_flight;
 
 #if defined(__aarch64__)
@@ -920,27 +921,81 @@ int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes,
         return -1;
     }
 
-    /* Self-Test 2: Two back-to-back hardware DSI0_EOF (0x139) probes with zero
-     * display writes. Proves DSI0_EOF wakes GCE-D AND is pulse-triggered (second
-     * WFE right inside VFP waits a full frame period >= 4000 us). */
-    unsigned neof = pearl_gce_build_eof_probe(pkt, buf_bytes / PEARL_GCE_INST_SIZE,
-        PEARL_GCE_EVENT_DSI0_EOF);
-    if (!neof) return -1;
-    gce_flush_buf(buf_va, 64);
+    /* Self-Test 2: Read-only 2-frame pulse probes on MUTEX0_EOF (0x156) and
+     * DSI0_EOF (0x139) with immediate DSI VFP + OVL/RDMA line sampling.
+     * Prefer MUTEX0_EOF when it pulses in VFP so OVL4/OVL6 addresses are never
+     * written after VSA/VBP line-0 pre-fetch under BYPASS_SHADOW=1. */
+    lk_u32 ovl4_sh = 0, ovl4_en = 0, ovl6_sh = 0, ovl6_en = 0;
+    (void)read32(&scanout_mappings, 0x14004000ULL, 0x004, &ovl4_sh);
+    (void)read32(&scanout_mappings, 0x14004000ULL, 0x00c, &ovl4_en);
+    (void)read32(&scanout_mappings, 0x14404000ULL, 0x004, &ovl6_sh);
+    (void)read32(&scanout_mappings, 0x14404000ULL, 0x00c, &ovl6_en);
+    printf("YukinoXNU: OVL4 sh=%08x en=%08x OVL6 sh=%08x en=%08x\n",
+        ovl4_sh, ovl4_en, ovl6_sh, ovl6_en);
+    lk_u32 r0_ints = 0, r0_gmc0 = 0, r0_gmc1 = 0, r0_gmc2 = 0, r0_fifo = 0, r0_flog = 0;
+    lk_u32 o4_g1 = 0, o4_fc = 0, o4_g2 = 0, o4_sta = 0, dsi_sta = 0;
+    (void)read32(&scanout_mappings, 0x14006000ULL, 0x004, &r0_ints);
+    (void)read32(&scanout_mappings, 0x14006000ULL, 0x030, &r0_gmc0);
+    (void)read32(&scanout_mappings, 0x14006000ULL, 0x034, &r0_gmc1);
+    (void)read32(&scanout_mappings, 0x14006000ULL, 0x03c, &r0_gmc2);
+    (void)read32(&scanout_mappings, 0x14006000ULL, 0x040, &r0_fifo);
+    (void)read32(&scanout_mappings, 0x14006000ULL, 0x044, &r0_flog);
+    (void)read32(&scanout_mappings, 0x14004000ULL, 0x0c8, &o4_g1);
+    (void)read32(&scanout_mappings, 0x14004000ULL, 0x0d0, &o4_fc);
+    (void)read32(&scanout_mappings, 0x14004000ULL, 0x1e0, &o4_g2);
+    (void)read32(&scanout_mappings, 0x14004000ULL, 0x008, &o4_sta);
+    (void)read32(&scanout_mappings, PEARL_SCANOUT_DSI_BASE, 0x00c, &dsi_sta);
+    printf("YukinoXNU: RDMA0 ints=%08x gmc=%08x/%08x/%08x fifo=%08x/%08x OVL4 g=%08x/%08x/%08x sta=%08x DSI0 sta=%08x\n",
+        r0_ints, r0_gmc0, r0_gmc1, r0_gmc2, r0_fifo, r0_flog, o4_g1, o4_fc, o4_g2, o4_sta, dsi_sta);
 
-    lk_u64 eof1_us = 0, eof2_us = 0;
-    struct gce_test_snap s1 = {0}, s2 = {0};
-    if (gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
-            chosen_mminfra, 25000ULL, &eof1_us, &s1, 0) != 0 ||
-        gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
-            chosen_mminfra, 25000ULL, &eof2_us, &s2, 0) != 0 ||
-        eof2_us < 4000ULL) {
+    static const lk_u16 probe_events[2] = {
+        PEARL_GCE_EVENT_MUTEX0_EOF, PEARL_GCE_EVENT_DSI0_EOF
+    };
+    int ev_ok[2] = { 0, 0 };
+    int ev_vfp[2] = { 0, 0 };
+    lk_u64 ev_eof1[2] = { 0, 0 }, ev_eof2[2] = { 0, 0 };
+    struct gce_test_snap ev_s1[2] = {{0}}, ev_s2[2] = {{0}};
+    for (unsigned ei = 0; ei < 2U; ++ei) {
+        unsigned neof = pearl_gce_build_eof_probe(pkt, buf_bytes / PEARL_GCE_INST_SIZE,
+            probe_events[ei]);
+        if (!neof) continue;
+        gce_flush_buf(buf_va, 64);
+        int ok = (gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
+                      chosen_mminfra, 25000ULL, &ev_eof1[ei], &ev_s1[ei], 0) == 0 &&
+                  gce_run_sync_test(PEARL_GCE_DISP_THR, buf_pa, neof,
+                      chosen_mminfra, 25000ULL, &ev_eof2[ei], &ev_s2[ei], 0) == 0 &&
+                  ev_eof2[ei] >= 4000ULL);
+        lk_u32 dbg7 = 0, roi4 = 0, roi6 = 0, out0 = 0, out2 = 0;
+        (void)read32(&scanout_mappings, PEARL_SCANOUT_DSI_BASE, 0x164, &dbg7);
+        (void)read32(&scanout_mappings, 0x14004000ULL, 0x244, &roi4);
+        (void)read32(&scanout_mappings, 0x14404000ULL, 0x244, &roi6);
+        (void)read32(&scanout_mappings, 0x14006000ULL, 0x12c, &out0);
+        (void)read32(&scanout_mappings, 0x14406000ULL, 0x12c, &out2);
+        ev_ok[ei] = ok;
+        ev_vfp[ei] = (dbg7 & (1U << 12)) ? 1 : 0;
+        printf("YukinoXNU: GCE-D event 0x%x probe ok=%d eof1=%llu eof2=%llu dbg7=%08x vfp=%d ovl=%u/%u rdma=%u/%u\n",
+            probe_events[ei], ok, (unsigned long long)ev_eof1[ei],
+            (unsigned long long)ev_eof2[ei], dbg7, ev_vfp[ei],
+            (roi4 >> 16) & 0x1fffU, (roi6 >> 16) & 0x1fffU, out0, out2);
+    }
+
+    int chosen_ei = -1;
+    if (ev_ok[0] && (ev_vfp[0] || !ev_vfp[1])) {
+        chosen_ei = 0;
+    } else if (ev_ok[1]) {
+        chosen_ei = 1;
+    } else if (ev_ok[0]) {
+        chosen_ei = 0;
+    }
+    if (chosen_ei < 0) {
         printf("YukinoXNU: GCE-D EOF probe failed irq=%08x/%08x eof1-us=%llu eof2-us=%llu curr=%08x/%08x wait=%08x/%08x; staying on CPU Fast-VFP\n",
-            s1.irq, s2.irq, (unsigned long long)eof1_us, (unsigned long long)eof2_us,
-            s1.curr, s2.curr, s1.wait, s2.wait);
+            ev_s1[1].irq, ev_s2[1].irq, (unsigned long long)ev_eof1[1],
+            (unsigned long long)ev_eof2[1], ev_s1[1].curr, ev_s2[1].curr,
+            ev_s1[1].wait, ev_s2[1].wait);
         return -1;
     }
 
+    gce_flip_event = probe_events[chosen_ei];
     gce_buf_va = buf_va;
     gce_buf_pa = buf_pa;
     gce_mminfra = chosen_mminfra;
@@ -949,9 +1004,9 @@ int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes,
     if (scanout_flip.report.events == 0ULL) scanout_flip.report.events = 1ULL;
     printf("YukinoXNU: GCE-D CMDQ flip active thr=%u pa=%llx mminfra=%#llx eof-event=0x%x noop-us=%llu eof1-us=%llu eof2-us=%llu\n",
         PEARL_GCE_DISP_THR, (unsigned long long)buf_pa,
-        (unsigned long long)chosen_mminfra, PEARL_GCE_EVENT_DSI0_EOF,
-        (unsigned long long)noop_us, (unsigned long long)eof1_us,
-        (unsigned long long)eof2_us);
+        (unsigned long long)chosen_mminfra, gce_flip_event,
+        (unsigned long long)noop_us, (unsigned long long)ev_eof1[chosen_ei],
+        (unsigned long long)ev_eof2[chosen_ei]);
     return 1;
 }
 
@@ -994,7 +1049,7 @@ static int gce_scanout_begin(lk_u64 from, lk_u64 to, lk_u32 pitch, lk_u32 period
     const struct pearl_scanout_plane *p0 = &scanout_flip.plane[0];
     const struct pearl_scanout_plane *p1 = &scanout_flip.plane[1];
     unsigned ninst = pearl_gce_build_dual_flip((lk_u64 *)gce_buf_va, 32U,
-        PEARL_GCE_EVENT_DSI0_EOF,
+        gce_flip_event,
         (lk_u32)(p0->base + PEARL_OVL_ADDR + 0x20U * p0->layer),
         (lk_u32)(p0->base + PEARL_OVL_ADDR_MSB + 0x20U * p0->layer),
         to + (lk_u64)p0->x * 4ULL,

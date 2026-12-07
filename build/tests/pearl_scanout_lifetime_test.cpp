@@ -24,6 +24,7 @@ struct IOTimerEventSource:OSObject {
     void cancelTimeout(){++cancelled;}
 };
 struct WorkLoop:OSObject {void removeEventSource(IOTimerEventSource *){}};
+using IOWorkLoop = WorkLoop;
 struct Clients:OSObject {unsigned getCount(){return 0;}OSObject *getObject(unsigned){return nullptr;}};
 struct IOMobileFramebufferUserClient {void notify(unsigned,const uint64_t *,unsigned){}};
 struct YukinoSurface:OSObject {
@@ -77,15 +78,16 @@ int pearl_display_scanout_cancel(pearl_scanout_report *r)
 
 struct AppleCLCD:IOService {
     struct ScanoutFrame {uintptr_t pixels;uint32_t stride,id;uint64_t begin,composed,scaled;} fPrepared{};
-    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0,fGceStorePhys=0,fGcePgdStorePhys=0;
+    uint64_t fPhys=0xfe14f000ULL,fBackStorePhys=0x54e08000ULL,fSpareStorePhys=0,fCoolStorePhys=0,fGceStorePhys=0,fGcePgdStorePhys=0;
     uint32_t fWidth=1080,fHeight=2460,fRowBytes=4352;
-    uintptr_t fPixels=0,fBackPixels=0,fSparePixels=0,fActivePhys=fPhys,fBackPhys=fBackStorePhys,fSparePhys=0;
-    uint32_t fActivePitch=4352,fBackPitch=4352,fSparePitch=0;
-    uint64_t fActiveBytes=0,fBackBytes=0,fSpareBytes=0;
-    void *fBackStore=nullptr,*fSpareStore=nullptr,*fGceStore=nullptr,*fGcePgdStore=nullptr;size_t fBackStoreSize=0,fSpareStoreSize=0,fGceStoreSize=0,fGcePgdStoreSize=0;
-    YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSpare=nullptr,*fSurface=nullptr;
+    uintptr_t fPixels=0,fBackPixels=0,fSparePixels=0,fCoolPixels=0,fActivePhys=fPhys,fBackPhys=fBackStorePhys,fSparePhys=0,fCoolPhys=0;
+    uint32_t fActivePitch=4352,fBackPitch=4352,fSparePitch=0,fCoolPitch=0;
+    uint64_t fActiveBytes=0,fBackBytes=0,fSpareBytes=0,fCoolBytes=0;
+    void *fBackStore=nullptr,*fSpareStore=nullptr,*fCoolStore=nullptr,*fGceStore=nullptr,*fGcePgdStore=nullptr;
+    size_t fBackStoreSize=0,fSpareStoreSize=0,fCoolStoreSize=0,fGceStoreSize=0,fGcePgdStoreSize=0;
+    YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSpare=nullptr,*fCool=nullptr,*fSurface=nullptr;
     Buffer *fScaled=nullptr,*fComposition=nullptr;
-    IOLock *fLock=nullptr;Clients *fClients=nullptr;WorkLoop *fWorkLoop=nullptr;
+    IOLock *fLock=nullptr;Clients *fClients=nullptr;WorkLoop *fWorkLoop=nullptr,*fVsyncWorkLoop=nullptr;
     IOTimerEventSource *fVsync=nullptr,*fScanoutTimer=nullptr,*fPresentTimer=nullptr;
     uint32_t fPanelPeriodUs=0,fRequestedHz=0;
     uint64_t fVsyncInterval=0,fNextVsync=0;
@@ -97,9 +99,15 @@ struct AppleCLCD:IOService {
     uint64_t fFlipPendingNs=0,fFlipConfirmNs=0,fMaxFlipWaitNs=0;
     uint64_t fFrames=0,fCpuFrames=0,fComposeTicks=0,fScaleTicks=0,fCopyTicks=0,fMaxFrameTicks=0;
     uint64_t fLastActive=0,fScanoutDeadline=1000000,fLastEofMach=0,fEofLeadTicks=1500,fMeasuredPeriodTicks=0,fVblankEdgeWindow=1250,fVblankPollInterval=250;
-    uint64_t fVsyncCount=0,fVblankDrops=0;
+    uint64_t fVsyncCount=0,fLastPumpVsync=0,fVblankDrops=0;
     uint8_t fPending[YUKINO_FB_SWAP_REC_SIZE]{};
     YukinoSurface *fPendingSurface[YUKINO_FB_LAYERS]{};
+    bool isScanoutPhys(uintptr_t phys) const {
+        return phys != 0 &&
+            (phys == fPhys || phys == fBackStorePhys ||
+             (fSpareStorePhys && phys == fSpareStorePhys) ||
+             (fCoolStorePhys && phys == fCoolStorePhys));
+    }
     bool scanoutBusy(void) const;
     bool canStageSpare(void) const;
     void stopBlitHelpers(void) {}

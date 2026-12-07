@@ -34,3 +34,11 @@ int lk_fb_blit_scaled(const struct lk_framebuffer *dst,const struct lk_framebuff
 int lk_fb_blit_scaled_rows(const struct lk_framebuffer *dst,const struct lk_framebuffer *src,
                            int sx,int sy,int sw,int sh,int dx,int dy,int dw,int dh,int blend,
                            int y_begin,int y_end);
+/* Fused multi-layer nearest-neighbour composite into a row slice of dst.
+ * All layers must share dimensions and BGRA (LK_PIXEL_ARGB8888) format;
+ * layer 0 is treated as opaque and layers 1..layer_count-1 use premultiplied
+ * alpha over the accumulated result, writing each output pixel once. */
+int lk_fb_blit_composite_rows(const struct lk_framebuffer *dst,
+                              const struct lk_framebuffer *layers,unsigned layer_count,
+                              int dx,int dy,int dw,int dh,
+                              int y_begin,int y_end);
