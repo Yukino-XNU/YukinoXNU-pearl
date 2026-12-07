@@ -2546,11 +2546,23 @@ PearlMali610UserClient::groupSubmit(struct drm_panthor_group_submit *req)
 		}
 
 		/* 3. Flush CPU-cached MiniIOSurface pixels before enqueuing GPU job. */
-		flushImportedSurfacesPreSubmitLocked();
-
 		uint64_t gpu_seq = 0ull;
-		int serr = pearl_mali610_queue_submit(hw_group, qs.queue_index,
-		    qs.stream_addr, qs.stream_size, qs.latest_flush, &gpu_seq);
+		int serr = 0;
+		for (unsigned slot_retry = 0u; slot_retry < 500u; slot_retry++) {
+			flushImportedSurfacesPreSubmitLocked();
+			serr = pearl_mali610_queue_submit(hw_group, qs.queue_index,
+			    qs.stream_addr, qs.stream_size, qs.latest_flush, &gpu_seq);
+			if (serr != EAGAIN) {
+				break;
+			}
+			IOLockUnlock(gPanthorLock);
+			IOSleep(1);
+			IOLockLock(gPanthorLock);
+			if (fGroups[req->group_handle - 1u] != hw_group) {
+				IOLockUnlock(gPanthorLock);
+				return kIOReturnNotFound;
+			}
+		}
 		if (serr != 0) {
 			IOLockUnlock(gPanthorLock);
 			return panthor_errno_to_ior(serr);

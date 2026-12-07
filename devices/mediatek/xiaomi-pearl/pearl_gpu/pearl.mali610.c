@@ -3110,6 +3110,8 @@ struct cs_output {
 /* The group request word, from panthor_fw.h:138-148. */
 #define kCsgStateMask       0x7u
 #define kCsgStateStart      1u
+#define kCsgStateSuspend    2u
+#define kCsgStateResume     3u
 #define kCsgEndpointConfig  (1u << 4)
 #define kCsgStatusUpdate    (1u << 5)
 #define kCsgSyncUpdate      (1u << 28)
@@ -6643,12 +6645,14 @@ extern bool pearl_mali610_tiler_oom_grow(uint32_t vm_id, uint64_t heap_ctx_va,
 #define kCsFaultBit             (1u << 31)
 #define kCsEvtMask              (kCsTilerOomBit | kCsProTmPendingBit | kCsFatalBit | kCsFaultBit)
 
-#define MALI_UVM_SLOTS          7u              /* AS1..AS7 */
+#define MALI_UVM_HW_SLOTS       7u              /* hardware AS1..AS7 */
+#define MALI_UVM_SLOTS          32u             /* virtualized software VMs mapped onto AS1..AS7 */
 #define MALI_UVM_DEFAULT_USER   (1ull << 47)
 #define MALI_UVM_FULL_VA        (1ull << 48)
 #define MALI_UVM_KVA_HOLES      64u
 
-#define MALI_UAPI_MAX_CSGS      8u              /* matches Mali-G610 CSF glb_ctl->group_num (8 slots) */
+#define MALI_UAPI_HW_CSGS       8u              /* matches Mali-G610 CSF glb_ctl->group_num (8 HW slots) */
+#define MALI_UAPI_MAX_CSGS      64u             /* virtualized software groups multiplexed onto 8 HW CSGs */
 #define MALI_UAPI_MAX_QUEUES    4u
 #define MALI_UAPI_JOB_WORDS     16u             /* 16 * 8 = 128 B (2 cache lines) per submit */
 #define MALI_UAPI_JOB_BYTES     (MALI_UAPI_JOB_WORDS * sizeof(uint64_t))
@@ -6673,7 +6677,9 @@ struct mali_uvm {
 	bool active;
 	bool unusable;
 	bool hw_parked;
-	unsigned as_slot;                       /* 1..7 */
+	unsigned as_slot;                       /* 0 = unbound/parked, 1..7 = active HW AS */
+	uint32_t vm_id;                         /* 1..MALI_UVM_SLOTS */
+	uint64_t last_used;
 	struct mali_uvm_pt *root;
 	struct mali_uvm_pt *tables;
 	uint64_t user_va_range;
@@ -6699,23 +6705,37 @@ struct mali_uapi_queue {
 	volatile struct cs_input *cs_in;
 	volatile struct cs_output *cs_out;
 	uint64_t insert_pos;
+	uint64_t saved_extract;
 	uint64_t submitted_seq;
 	uint64_t completed_seq;
 };
 
 struct mali_uapi_group {
 	bool active;
+	bool hw_bound;
+	bool suspended;
 	bool terminated;
 	bool timedout;
 	uint32_t fatal_queues;
-	unsigned csg_slot;                      /* 0..7 */
-	uint32_t vm_id;                         /* 1..7 */
+	unsigned csg_slot;                      /* 0..7 when hw_bound, else MALI_UAPI_HW_CSGS */
+	uint32_t group_id;                      /* 1..MALI_UAPI_MAX_CSGS */
+	uint32_t vm_id;                         /* 1..MALI_UVM_SLOTS */
 	uint32_t queue_count;
+	uint8_t max_compute;
+	uint8_t max_fragment;
+	uint8_t max_tiler;
+	uint8_t priority;
+	uint64_t compute_mask;
+	uint64_t fragment_mask;
+	uint64_t tiler_mask;
+	uint64_t last_used;
 	struct mali_uapi_queue queues[MALI_UAPI_MAX_QUEUES];
 	struct mali_mem sync_mem;               /* 64 B per queue at sync_mem.kva + q * 64 */
 	uint64_t sync_gpu_va;
 	uint32_t sus_off;
 	uint32_t sus_pages;
+	vm_offset_t sus_saved_kva;
+	size_t sus_saved_size;
 	uint32_t protm_off;
 	uint32_t protm_pages;
 	volatile struct csg_input *csg_in;
@@ -6726,6 +6746,9 @@ struct mali_uapi_group {
 
 static struct mali_uvm gUserVms[MALI_UVM_SLOTS];
 static struct mali_uapi_group gUserGroups[MALI_UAPI_MAX_CSGS];
+static struct mali_uvm *gHwAsOwner[MALI_UVM_HW_SLOTS + 1u];
+static struct mali_uapi_group *gHwCsgOwner[MALI_UAPI_HW_CSGS];
+static uint64_t gMaliSlotTick;
 /* The last user command stream handed to a queue: the fault report walks the address space for it. */
 static uint64_t gLastSubmitVa;
 static uint32_t gLastSubmitVm;
@@ -6921,9 +6944,13 @@ mali_uvm_map_pas_locked(struct mali_uvm *vm, uint64_t va, const uint64_t *pas,
 			return EINVAL;
 		}
 	}
-	if (!mali_as_lock_region_locked(vm->as_slot, va, size)) {
-		vm->unusable = true;
-		return EIO;
+	bool hw_locked = false;
+	if (!vm->hw_parked && vm->as_slot != 0u) {
+		if (!mali_as_lock_region_locked(vm->as_slot, va, size)) {
+			vm->unusable = true;
+			return EIO;
+		}
+		hw_locked = true;
 	}
 
 	uint64_t idx = (map_flags & MALI_MAP_UNCACHED) ? IDX_NC : IDX_CACHE;
@@ -6971,7 +6998,7 @@ mali_uvm_map_pas_locked(struct mali_uvm *vm, uint64_t va, const uint64_t *pas,
 		FlushPoC_DcacheRegion((vm_offset_t)leaf, sizeof(*leaf));
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
-	if (!mali_as_unlock_region_locked(vm->as_slot)) {
+	if (hw_locked && !mali_as_unlock_region_locked(vm->as_slot)) {
 		vm->unusable = true;
 		if (err == 0) {
 			err = EIO;
@@ -6994,7 +7021,7 @@ mali_uvm_unmap_locked(struct mali_uvm *vm, uint64_t va, uint64_t size)
 	    va >= MALI_UVM_FULL_VA || size > MALI_UVM_FULL_VA - va) {
 		return EINVAL;
 	}
-	bool locked = !vm->hw_parked && mali_uapi_hw_live_locked() &&
+	bool locked = !vm->hw_parked && vm->as_slot != 0u && mali_uapi_hw_live_locked() &&
 	    mali_as_lock_region_locked(vm->as_slot, va, size);
 	struct mali_uvm_pt *retired = NULL;
 	uint64_t end = va + size;
@@ -7210,24 +7237,39 @@ mali_uvm_map_kmem_locked(struct mali_uvm *vm, const struct mali_mem *mem,
 static bool
 mali_uvm_park_hw_locked(struct mali_uvm *vm)
 {
-	if (!vm || !vm->active || vm->hw_parked) {
+	if (!vm || !vm->active || vm->hw_parked || vm->as_slot == 0u) {
+		if (vm) {
+			vm->hw_parked = true;
+			vm->as_slot = 0u;
+		}
 		return true;
 	}
-	if (!gGpu || !gpueb_bringup_held || !as_ready(vm->as_slot)) {
+	unsigned as = vm->as_slot;
+	if (!gGpu || !gpueb_bringup_held || !as_ready(as)) {
 		return false;
+	}
+	uint32_t fault_status = mrd(asReg(as, kAsFaultStatus)) & 0xffu;
+	if (fault_status != 0u) {
+		mwr(asReg(as, kAsFaultStatus), fault_status);
+		mwr(asReg(as, kAsFaultAddress), 0u);
+		vm->unusable = true;
 	}
 	(void)mali_gpu_flush_all_caches_locked();
-	gpu_wr64(asReg(vm->as_slot, kAsTranstab), 0ull);
-	gpu_wr64(asReg(vm->as_slot, kAsMemattr), 0ull);
-	gpu_wr64(asReg(vm->as_slot, kAsTranscfg), kAsTranscfgUnmapped);
+	gpu_wr64(asReg(as, kAsTranstab), 0ull);
+	gpu_wr64(asReg(as, kAsMemattr), 0ull);
+	gpu_wr64(asReg(as, kAsTranscfg), kAsTranscfgUnmapped);
 	__asm__ volatile ("dsb sy" ::: "memory");
-	if (!as_command(vm->as_slot, kAsCmdUpdate) ||
-	    gpu_rd64(asReg(vm->as_slot, kAsTranstab)) != 0ull ||
-	    gpu_rd64(asReg(vm->as_slot, kAsTranscfg)) != kAsTranscfgUnmapped) {
-		printf("mali: uapi: AS%u park not confirmed\n", vm->as_slot);
+	if (!as_command(as, kAsCmdUpdate) ||
+	    gpu_rd64(asReg(as, kAsTranstab)) != 0ull ||
+	    gpu_rd64(asReg(as, kAsTranscfg)) != kAsTranscfgUnmapped) {
+		printf("mali: uapi: AS%u park not confirmed\n", as);
 		return false;
 	}
-	mwr(kMmuIntClear, (1u << vm->as_slot) | (1u << (vm->as_slot + 16u)));
+	mwr(kMmuIntClear, (1u << as) | (1u << (as + 16u)));
+	if (as <= MALI_UVM_HW_SLOTS && gHwAsOwner[as] == vm) {
+		gHwAsOwner[as] = NULL;
+	}
+	vm->as_slot = 0u;
 	vm->hw_parked = true;
 	return true;
 }
@@ -7287,9 +7329,44 @@ mali_shared_free_pages_locked(uint32_t offset, unsigned count)
 }
 
 static bool
+mali_uapi_group_is_idle_locked(struct mali_uapi_group *grp)
+{
+	if (!grp || !grp->active || !grp->hw_bound) {
+		return true;
+	}
+	for (unsigned q = 0; q < grp->queue_count; q++) {
+		struct mali_uapi_queue *qu = &grp->queues[q];
+		if (!qu->active) {
+			continue;
+		}
+		if (qu->oom_handling) {
+			return false;
+		}
+		volatile uint64_t *seqp =
+		    (volatile uint64_t *)(grp->sync_mem.kva + (size_t)q * 64u);
+		FlushPoC_DcacheRegion((vm_offset_t)seqp, 64u);
+		if (qu->uout != NULL) {
+			FlushPoC_DcacheRegion((vm_offset_t)qu->uout, sizeof(*qu->uout));
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		uint64_t cur_seq = *seqp;
+		if (cur_seq > qu->completed_seq) {
+			qu->completed_seq = cur_seq;
+		}
+		if (qu->completed_seq < qu->submitted_seq) {
+			return false;
+		}
+		if (qu->uout != NULL && qu->uout->extract != qu->insert_pos) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
 mali_uapi_group_terminate_locked(struct mali_uapi_group *grp)
 {
-	if (!grp || !grp->active || grp->terminated) {
+	if (!grp || !grp->active || !grp->hw_bound || grp->terminated) {
 		return true;
 	}
 	if (!gGpu || !gpueb_bringup_held || !grp->csg_in || !grp->csg_out ||
@@ -7317,7 +7394,7 @@ mali_uapi_group_terminate_locked(struct mali_uapi_group *grp)
 	__asm__ volatile ("dsb sy" ::: "memory");
 	mwr(kCsfDoorbellBase, 1u);
 
-	for (unsigned i = 0; i < 200u; i++) {
+	for (unsigned i = 0; i < 240u; i++) {
 		FlushPoC_DcacheRegion((vm_offset_t)grp->csg_out, sizeof(*grp->csg_out));
 		FlushPoC_DcacheRegion((vm_offset_t)grp->glb_out, sizeof(*grp->glb_out));
 		__asm__ volatile ("dsb sy" ::: "memory");
@@ -7326,12 +7403,162 @@ mali_uapi_group_terminate_locked(struct mali_uapi_group *grp)
 			grp->terminated = true;
 			return true;
 		}
-		delay(1000);
+		delay(i < 40u ? 50u : 1000u);
 	}
 	printf("mali: uapi: CSG%u terminate timed out (ack %#x glb_db %#x/%#x)\n",
 	    grp->csg_slot, grp->csg_out->ack,
 	    grp->glb_in->doorbell_req, grp->glb_out->doorbell_ack);
 	return false;
+}
+
+static bool
+mali_uapi_group_suspend_locked(struct mali_uapi_group *grp)
+{
+	if (!grp || !grp->active || !grp->hw_bound || grp->terminated || grp->timedout ||
+	    grp->fatal_queues != 0u || grp->sus_pages == 0u ||
+	    !gGpu || !gpueb_bringup_held || !gShared || !gShared->mem.kva ||
+	    !grp->csg_in || !grp->csg_out || !grp->glb_in || !grp->glb_out) {
+		return false;
+	}
+	uint32_t slot_bit = 1u << grp->csg_slot;
+
+	FlushPoC_DcacheRegion((vm_offset_t)grp->csg_out, sizeof(*grp->csg_out));
+	FlushPoC_DcacheRegion((vm_offset_t)grp->glb_out, sizeof(*grp->glb_out));
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	grp->csg_in->req = (grp->csg_out->ack & ~kCsgStateMask) | kCsgStateSuspend;
+	grp->glb_in->doorbell_req = (grp->glb_in->doorbell_req & ~slot_bit) |
+	    ((grp->glb_out->doorbell_ack ^ slot_bit) & slot_bit);
+	mem_flush(&gShared->mem);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mwr(kCsfDoorbellBase, 1u);
+
+	bool acked = false;
+	for (unsigned i = 0; i < 240u; i++) {
+		FlushPoC_DcacheRegion((vm_offset_t)grp->csg_out, sizeof(*grp->csg_out));
+		FlushPoC_DcacheRegion((vm_offset_t)grp->glb_out, sizeof(*grp->glb_out));
+		__asm__ volatile ("dsb sy" ::: "memory");
+		if ((grp->csg_out->ack & kCsgStateMask) == kCsgStateSuspend &&
+		    ((grp->glb_out->doorbell_ack ^ grp->glb_in->doorbell_req) & slot_bit) == 0u) {
+			acked = true;
+			break;
+		}
+		delay(i < 40u ? 50u : 1000u);
+	}
+	if (!acked) {
+		printf("mali: uapi: CSG%u suspend timed out (grp=%u ack %#x glb_db %#x/%#x)\n",
+		    grp->csg_slot, grp->group_id, grp->csg_out->ack,
+		    grp->glb_in->doorbell_req, grp->glb_out->doorbell_ack);
+		return false;
+	}
+
+	size_t bytes = (size_t)grp->sus_pages << 12;
+	if (grp->sus_saved_kva != 0 && grp->sus_saved_size != bytes) {
+		kmem_free(kernel_map, grp->sus_saved_kva, grp->sus_saved_size);
+		grp->sus_saved_kva = 0;
+		grp->sus_saved_size = 0;
+	}
+	if (grp->sus_saved_kva == 0) {
+		vm_offset_t kva = 0;
+		if (kmem_alloc(kernel_map, &kva, bytes,
+		    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			printf("mali: uapi: CSG%u suspend save alloc failed (%zu bytes)\n",
+			    grp->csg_slot, bytes);
+			return false;
+		}
+		grp->sus_saved_kva = kva;
+		grp->sus_saved_size = bytes;
+	}
+	FlushPoC_DcacheRegion(gShared->mem.kva + grp->sus_off, bytes);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	memcpy((void *)grp->sus_saved_kva, (const void *)(gShared->mem.kva + grp->sus_off), bytes);
+
+	for (unsigned q = 0; q < grp->queue_count; q++) {
+		struct mali_uapi_queue *qu = &grp->queues[q];
+		if (!qu->active || qu->uout == NULL) {
+			continue;
+		}
+		FlushPoC_DcacheRegion((vm_offset_t)qu->uout, sizeof(*qu->uout));
+		__asm__ volatile ("dsb sy" ::: "memory");
+		qu->saved_extract = qu->uout->extract;
+	}
+	grp->suspended = true;
+	return true;
+}
+
+static bool
+mali_uapi_group_unbind_hw_locked(struct mali_uapi_group *grp, bool for_evict)
+{
+	if (!grp || !grp->active || !grp->hw_bound) {
+		return true;
+	}
+	/* Preserve any fatal flags before tearing down the hardware CSG slot. */
+	for (unsigned q = 0; q < grp->queue_count; q++) {
+		struct mali_uapi_queue *qu = &grp->queues[q];
+		if (qu->active && qu->cs_out != NULL && qu->cs_in != NULL) {
+			FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
+			__asm__ volatile ("dsb sy" ::: "memory");
+			if (qu->cs_out->fatal != 0u ||
+			    ((qu->cs_out->ack ^ qu->cs_in->req) & kCsFatalBit) != 0u) {
+				grp->fatal_queues |= (1u << q);
+			}
+		}
+	}
+	bool unbind_ok = false;
+	if (for_evict && grp->fatal_queues == 0u && !grp->terminated && !grp->timedout &&
+	    grp->sus_pages != 0u) {
+		unbind_ok = mali_uapi_group_suspend_locked(grp);
+	}
+	if (!unbind_ok) {
+		grp->suspended = false;
+		bool term_ok = mali_uapi_group_terminate_locked(grp);
+		bool mcu_off = gMaliStopped || (gGpu != 0 && (mrd(kMcuStatus) & 0xfu) == 0u);
+		if (!term_ok && !mcu_off) {
+			return false;
+		}
+	}
+	for (unsigned q = 0; q < grp->queue_count; q++) {
+		struct mali_uapi_queue *qu = &grp->queues[q];
+		if (!qu->active) {
+			continue;
+		}
+		if (qu->shared_off != 0u) {
+			mali_shared_free_pages_locked(qu->shared_off, 1u);
+			qu->shared_off = 0u;
+		}
+		qu->user_in_va = 0ull;
+		qu->user_out_va = 0ull;
+		qu->uin = NULL;
+		qu->uout = NULL;
+		qu->cs_in = NULL;
+		qu->cs_out = NULL;
+		qu->doorbell_id = 0u;
+		if (!grp->suspended) {
+			qu->insert_pos = 0ull;
+			qu->saved_extract = 0ull;
+		}
+	}
+	if (grp->sus_pages != 0u) {
+		mali_shared_free_pages_locked(grp->sus_off, grp->sus_pages);
+		grp->sus_pages = 0u;
+		grp->sus_off = 0u;
+	}
+	if (grp->protm_pages != 0u) {
+		mali_shared_free_pages_locked(grp->protm_off, grp->protm_pages);
+		grp->protm_pages = 0u;
+		grp->protm_off = 0u;
+	}
+	if (grp->csg_slot < MALI_UAPI_HW_CSGS && gHwCsgOwner[grp->csg_slot] == grp) {
+		gHwCsgOwner[grp->csg_slot] = NULL;
+	}
+	grp->csg_slot = MALI_UAPI_HW_CSGS;
+	grp->csg_in = NULL;
+	grp->csg_out = NULL;
+	grp->glb_in = NULL;
+	grp->glb_out = NULL;
+	grp->hw_bound = false;
+	grp->terminated = false;
+	return true;
 }
 
 static void
@@ -7340,11 +7567,34 @@ mali_uapi_group_release_locked(struct mali_uapi_group *grp)
 	if (!grp || !grp->active) {
 		return;
 	}
-	printf("mali: release group slot=%u queues=%u sus=%u protm=%u\n",
-	    grp->csg_slot, grp->queue_count, grp->sus_pages, grp->protm_pages);
-	bool term_ok = mali_uapi_group_terminate_locked(grp);
-	bool mcu_off = gMaliStopped || (gGpu != 0 && (mrd(kMcuStatus) & 0xfu) == 0u);
-	bool can_free_dma = term_ok || mcu_off;
+	bool was_bound = grp->hw_bound;
+	unsigned prev_slot = grp->csg_slot;
+	printf("mali: release group id=%u bound=%u slot=%u queues=%u sus=%u protm=%u\n",
+	    grp->group_id, was_bound ? 1u : 0u, prev_slot, grp->queue_count,
+	    grp->sus_pages, grp->protm_pages);
+	bool can_free_dma = true;
+	if (was_bound) {
+		bool unbind_ok = mali_uapi_group_unbind_hw_locked(grp, false);
+		bool mcu_off = gMaliStopped || (gGpu != 0 && (mrd(kMcuStatus) & 0xfu) == 0u);
+		can_free_dma = unbind_ok || mcu_off;
+		if (!unbind_ok) {
+			/* Free shared-pool pages even if terminate timed out (as before). */
+			for (unsigned q = 0; q < grp->queue_count; q++) {
+				if (grp->queues[q].active && grp->queues[q].shared_off != 0u) {
+					mali_shared_free_pages_locked(grp->queues[q].shared_off, 1u);
+				}
+			}
+			if (grp->sus_pages != 0u) {
+				mali_shared_free_pages_locked(grp->sus_off, grp->sus_pages);
+			}
+			if (grp->protm_pages != 0u) {
+				mali_shared_free_pages_locked(grp->protm_off, grp->protm_pages);
+			}
+			if (prev_slot < MALI_UAPI_HW_CSGS && gHwCsgOwner[prev_slot] == grp) {
+				gHwCsgOwner[prev_slot] = NULL;
+			}
+		}
+	}
 	struct mali_uvm *vm = mali_uvm_by_id_locked(grp->vm_id);
 
 	for (unsigned q = 0; q < grp->queue_count; q++) {
@@ -7359,12 +7609,6 @@ mali_uapi_group_release_locked(struct mali_uapi_group *grp)
 		if (can_free_dma && qu->ring_mem.kva != 0) {
 			kmem_free(kernel_map, qu->ring_mem.kva, qu->ring_mem.size);
 		}
-		/*
-		 * The per-queue page is a firmware-visible buffer, not DMA, and the pool it comes from is
-		 * only 60 pages: a create that fails half way (PanVK retries a lot while it probes) leaks
-		 * one page per queue if this waits for a terminate that never happened.
-		 */
-		mali_shared_free_pages_locked(qu->shared_off, 1u);
 	}
 	if (vm != NULL && grp->sync_gpu_va != 0ull) {
 		(void)mali_uvm_unmap_locked(vm, grp->sync_gpu_va, PT_LEAF_GRANULE);
@@ -7373,15 +7617,12 @@ mali_uapi_group_release_locked(struct mali_uapi_group *grp)
 	if (can_free_dma && grp->sync_mem.kva != 0) {
 		kmem_free(kernel_map, grp->sync_mem.kva, grp->sync_mem.size);
 	}
-	if (grp->sus_pages != 0u) {
-		mali_shared_free_pages_locked(grp->sus_off, grp->sus_pages);
-	}
-	if (grp->protm_pages != 0u) {
-		mali_shared_free_pages_locked(grp->protm_off, grp->protm_pages);
+	if (grp->sus_saved_kva != 0 && grp->sus_saved_size != 0) {
+		kmem_free(kernel_map, grp->sus_saved_kva, grp->sus_saved_size);
 	}
 	if (!can_free_dma) {
 		printf("mali: uapi: retaining CSG%u DMA pages across unconfirmed terminate\n",
-		    grp->csg_slot);
+		    prev_slot);
 	}
 	memset(grp, 0, sizeof(*grp));
 }
@@ -7390,7 +7631,7 @@ static void
 mali_uapi_stop_groups(void)
 {
 	for (unsigned i = 0; i < MALI_UAPI_MAX_CSGS; i++) {
-		if (gUserGroups[i].active) {
+		if (gUserGroups[i].active && gUserGroups[i].hw_bound) {
 			(void)mali_uapi_group_terminate_locked(&gUserGroups[i]);
 		}
 	}
@@ -7400,7 +7641,7 @@ static void
 mali_uapi_park_all_vms(void)
 {
 	for (unsigned i = 0; i < MALI_UVM_SLOTS; i++) {
-		if (gUserVms[i].active) {
+		if (gUserVms[i].active && !gUserVms[i].hw_parked) {
 			(void)mali_uvm_park_hw_locked(&gUserVms[i]);
 		}
 	}
@@ -7461,8 +7702,8 @@ mali_get_csif_locked(struct mali610_csif_info *out)
 		return false;
 	}
 	uint32_t groups = glb->group_num;
-	if (groups > MALI_UAPI_MAX_CSGS) {
-		groups = MALI_UAPI_MAX_CSGS;
+	if (groups > MALI_UAPI_HW_CSGS) {
+		groups = MALI_UAPI_HW_CSGS;
 	}
 	uint32_t regs = (cs->features & 0xffu) + 1u;
 	uint32_t sbs = (cs->features >> 8) & 0xffu;
@@ -7571,7 +7812,7 @@ pearl_mali610_report_fault(const char *why)
 	    (unsigned long long)gpu_rd64(kGpuFaultAddress),
 	    mrd(kIntRaw), mrd(kJobIntRaw), mrd(kMmuIntRaw));
 	for (unsigned i = 0; i < MALI_UVM_SLOTS; i++) {
-		if (gUserVms[i].active) {
+		if (gUserVms[i].active && !gUserVms[i].hw_parked && gUserVms[i].as_slot != 0u) {
 			unsigned as = gUserVms[i].as_slot;
 			printf("mali: fault AS%u: status %#x faultstatus %#x faultaddr %#llx "
 			    "root %#llx transcfg %#llx\n",
@@ -7626,7 +7867,7 @@ pearl_mali610_report_fault(const char *why)
 	}
 	for (unsigned g = 0; g < MALI_UAPI_MAX_CSGS; g++) {
 		struct mali_uapi_group *grp = &gUserGroups[g];
-		if (!grp->active || !grp->csg_out) {
+		if (!grp->active || !grp->hw_bound || !grp->csg_out) {
 			continue;
 		}
 		FlushPoC_DcacheRegion((vm_offset_t)grp->csg_out, sizeof(*grp->csg_out));
@@ -7707,13 +7948,16 @@ pearl_mali610_vm_create(uint64_t *inout_user_va_range, uint32_t *out_vm_id)
 		return ENXIO;
 	}
 	uint32_t as_present = mrd(kAsPresent);
+	if ((as_present & 0xfeu) == 0u) {
+		lck_mtx_unlock(&gMaliApiLock);
+		return ENXIO;
+	}
 	struct mali_uvm *vm = NULL;
-	unsigned slot = 0;
+	uint32_t vm_id = 0u;
 	for (unsigned i = 0; i < MALI_UVM_SLOTS; i++) {
-		unsigned candidate = i + 1u;
-		if (!gUserVms[i].active && (as_present & (1u << candidate)) != 0u) {
+		if (!gUserVms[i].active) {
 			vm = &gUserVms[i];
-			slot = candidate;
+			vm_id = i + 1u;
 			break;
 		}
 	}
@@ -7722,44 +7966,23 @@ pearl_mali610_vm_create(uint64_t *inout_user_va_range, uint32_t *out_vm_id)
 		return ENOSPC;
 	}
 	memset(vm, 0, sizeof(*vm));
-	vm->as_slot = slot;
+	vm->vm_id = vm_id;
+	vm->as_slot = 0u;
+	vm->hw_parked = true;
 	vm->root = mali_uvm_alloc_pt(vm);
 	if (vm->root == NULL) {
 		memset(vm, 0, sizeof(*vm));
 		lck_mtx_unlock(&gMaliApiLock);
 		return ENOMEM;
 	}
-	if (!as_ready(slot)) {
-		kmem_free(kernel_map, (vm_offset_t)vm->root, PAGE_SIZE);
-		memset(vm, 0, sizeof(*vm));
-		lck_mtx_unlock(&gMaliApiLock);
-		return EIO;
-	}
-	mwr(kMmuIntClear, (1u << slot) | (1u << (slot + 16u)));
-	gpu_wr64(asReg(slot, kAsTranstab), vm->root->pa);
-	gpu_wr64(asReg(slot, kAsMemattr), MALI_MEMATTR);
-	gpu_wr64(asReg(slot, kAsTranscfg), 0x42000006ull);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	if (!as_command(slot, kAsCmdUpdate) ||
-	    gpu_rd64(asReg(slot, kAsTranstab)) != vm->root->pa ||
-	    gpu_rd64(asReg(slot, kAsMemattr)) != MALI_MEMATTR ||
-	    gpu_rd64(asReg(slot, kAsTranscfg)) != 0x42000006ull ||
-	    (mrd(asReg(slot, kAsFaultStatus)) & 0xffu) != 0u) {
-		(void)mali_uvm_park_hw_locked(vm);
-		kmem_free(kernel_map, (vm_offset_t)vm->root, PAGE_SIZE);
-		memset(vm, 0, sizeof(*vm));
-		lck_mtx_unlock(&gMaliApiLock);
-		return EIO;
-	}
 	vm->active = true;
 	vm->unusable = false;
-	vm->hw_parked = false;
 	vm->user_va_range = uva;
 	vm->kva_base = uva;
 	vm->kva_next = uva;
 	vm->kva_end = MALI_UVM_FULL_VA;
 	*inout_user_va_range = uva;
-	*out_vm_id = slot;
+	*out_vm_id = vm_id;
 	lck_mtx_unlock(&gMaliApiLock);
 	return 0;
 }
@@ -7814,7 +8037,7 @@ pearl_mali610_vm_get_state(uint32_t vm_id, uint32_t *out_state)
 	uint32_t fault_status = 0u;
 	uint64_t fault_address = 0u;
 	unsigned fault_slot = 0u;
-	if (!vm->hw_parked && gGpu != 0 && gpueb_bringup_held) {
+	if (!vm->hw_parked && vm->as_slot != 0u && gGpu != 0 && gpueb_bringup_held) {
 		fault_status = mrd(asReg(vm->as_slot, kAsFaultStatus)) & 0xffu;
 		if (fault_status != 0u) {
 			fault_address = gpu_rd64(asReg(vm->as_slot, kAsFaultAddress));
@@ -7898,6 +8121,389 @@ pearl_mali610_vm_free_kernel_va(uint32_t vm_id, uint64_t va, uint64_t size)
 	lck_mtx_unlock(&gMaliApiLock);
 }
 
+static int
+mali_uvm_ensure_hw_locked(struct mali_uvm *vm)
+{
+	if (!vm || !vm->active || vm->unusable || !vm->root) {
+		return EINVAL;
+	}
+	if (vm->as_slot != 0u && !vm->hw_parked) {
+		vm->last_used = ++gMaliSlotTick;
+		return 0;
+	}
+	uint32_t as_present = mrd(kAsPresent);
+	unsigned slot = 0u;
+	bool evicted = false;
+	for (unsigned s = 1u; s <= MALI_UVM_HW_SLOTS; s++) {
+		if ((as_present & (1u << s)) != 0u && gHwAsOwner[s] == NULL) {
+			slot = s;
+			break;
+		}
+	}
+	if (slot == 0u) {
+		struct mali_uvm *victim = NULL;
+		unsigned victim_slot = 0u;
+		for (unsigned attempt = 0u; attempt <= 100u; attempt++) {
+			uint64_t oldest = ~0ull;
+			for (unsigned s = 1u; s <= MALI_UVM_HW_SLOTS; s++) {
+				struct mali_uvm *cand = gHwAsOwner[s];
+				if (!cand || !cand->active || cand == vm) {
+					continue;
+				}
+				bool busy = false;
+				for (unsigned g = 0u; g < MALI_UAPI_MAX_CSGS; g++) {
+					struct mali_uapi_group *cg = &gUserGroups[g];
+					if (cg->active && cg->hw_bound &&
+					    cg->vm_id == cand->vm_id &&
+					    !mali_uapi_group_is_idle_locked(cg)) {
+						busy = true;
+						break;
+					}
+				}
+				if (!busy && cand->last_used < oldest) {
+					oldest = cand->last_used;
+					victim = cand;
+					victim_slot = s;
+				}
+			}
+			if (victim != NULL) {
+				break;
+			}
+			if (attempt == 100u) {
+				return EAGAIN;
+			}
+			delay(50u);
+		}
+		for (unsigned g = 0u; g < MALI_UAPI_MAX_CSGS; g++) {
+			struct mali_uapi_group *cg = &gUserGroups[g];
+			if (cg->active && cg->hw_bound && cg->vm_id == victim->vm_id) {
+				if (!mali_uapi_group_unbind_hw_locked(cg, true)) {
+					return EIO;
+				}
+			}
+		}
+		if (!mali_uvm_park_hw_locked(victim)) {
+			return EIO;
+		}
+		slot = victim_slot;
+		evicted = true;
+	}
+	if (!as_ready(slot)) {
+		return EIO;
+	}
+	mwr(kMmuIntClear, (1u << slot) | (1u << (slot + 16u)));
+	gpu_wr64(asReg(slot, kAsTranstab), vm->root->pa);
+	gpu_wr64(asReg(slot, kAsMemattr), MALI_MEMATTR);
+	gpu_wr64(asReg(slot, kAsTranscfg), 0x42000006ull);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (!as_command(slot, kAsCmdUpdate) ||
+	    gpu_rd64(asReg(slot, kAsTranstab)) != vm->root->pa ||
+	    gpu_rd64(asReg(slot, kAsMemattr)) != MALI_MEMATTR ||
+	    gpu_rd64(asReg(slot, kAsTranscfg)) != 0x42000006ull ||
+	    (mrd(asReg(slot, kAsFaultStatus)) & 0xffu) != 0u) {
+		vm->as_slot = slot;
+		vm->hw_parked = false;
+		(void)mali_uvm_park_hw_locked(vm);
+		return EIO;
+	}
+	vm->as_slot = slot;
+	vm->hw_parked = false;
+	vm->last_used = ++gMaliSlotTick;
+	gHwAsOwner[slot] = vm;
+	if (evicted) {
+		static unsigned as_evict_logs;
+		if (as_evict_logs++ < 24u) {
+			printf("mali: uapi: AS%u rebound to vm=%u (evicts=%u)\n",
+			    slot, vm->vm_id, as_evict_logs);
+		}
+	}
+	return 0;
+}
+
+static int
+mali_uapi_group_ensure_hw_locked(struct mali_uapi_group *grp, struct mali_uvm *vm)
+{
+	int err = mali_uvm_ensure_hw_locked(vm);
+	if (err != 0) {
+		return err;
+	}
+	if (grp->hw_bound) {
+		grp->last_used = ++gMaliSlotTick;
+		return 0;
+	}
+	volatile struct glb_control *glb_ctl = (volatile struct glb_control *)gShared->mem.kva;
+	volatile struct glb_input *glb_in =
+	    (volatile struct glb_input *)shared_at(glb_ctl->input_va);
+	volatile struct glb_output *glb_out =
+	    (volatile struct glb_output *)shared_at(glb_ctl->output_va);
+	if (!glb_in || !glb_out || glb_ctl->group_num == 0u || glb_ctl->group_stride == 0u) {
+		return EIO;
+	}
+	uint32_t max_slots = glb_ctl->group_num < MALI_UAPI_HW_CSGS
+	    ? glb_ctl->group_num : MALI_UAPI_HW_CSGS;
+	unsigned csg_slot = MALI_UAPI_HW_CSGS;
+	bool evicted = false;
+	for (unsigned s = 0u; s < max_slots; s++) {
+		if (gHwCsgOwner[s] == NULL) {
+			csg_slot = s;
+			break;
+		}
+	}
+	if (csg_slot == MALI_UAPI_HW_CSGS) {
+		struct mali_uapi_group *victim = NULL;
+		unsigned victim_slot = 0u;
+		for (unsigned attempt = 0u; attempt <= 100u; attempt++) {
+			uint64_t oldest = ~0ull;
+			for (unsigned s = 0u; s < max_slots; s++) {
+				struct mali_uapi_group *cand = gHwCsgOwner[s];
+				if (!cand || !cand->active || cand == grp) {
+					continue;
+				}
+				if (mali_uapi_group_is_idle_locked(cand) &&
+				    cand->last_used < oldest) {
+					oldest = cand->last_used;
+					victim = cand;
+					victim_slot = s;
+				}
+			}
+			if (victim != NULL) {
+				break;
+			}
+			if (attempt == 100u) {
+				return EAGAIN;
+			}
+			delay(50u);
+		}
+		if (!mali_uapi_group_unbind_hw_locked(victim, true)) {
+			return EIO;
+		}
+		csg_slot = victim_slot;
+		evicted = true;
+	}
+
+	uint64_t csg_ctl_va = MALI_SHARED_VA + kCsfGroupControlOffset +
+	    (uint64_t)csg_slot * glb_ctl->group_stride;
+	volatile struct csg_control *csg_ctl =
+	    (volatile struct csg_control *)shared_at(csg_ctl_va);
+	if (!csg_ctl || grp->queue_count > csg_ctl->stream_num) {
+		return EIO;
+	}
+	volatile struct csg_input *csg_in =
+	    (volatile struct csg_input *)shared_at(csg_ctl->input_va);
+	volatile struct csg_output *csg_out =
+	    (volatile struct csg_output *)shared_at(csg_ctl->output_va);
+	if (!csg_in || !csg_out) {
+		return EIO;
+	}
+
+	grp->csg_slot = csg_slot;
+	grp->csg_in = csg_in;
+	grp->csg_out = csg_out;
+	grp->glb_in = glb_in;
+	grp->glb_out = glb_out;
+	grp->sus_pages = 0u;
+	grp->sus_off = 0u;
+	grp->protm_pages = 0u;
+	grp->protm_off = 0u;
+
+	if (csg_ctl->suspend_size > 0u) {
+		grp->sus_pages = (csg_ctl->suspend_size + 0xfffu) >> 12;
+		if (!mali_shared_alloc_pages_locked(grp->sus_pages, &grp->sus_off)) {
+			printf("mali: uapi group ENOMEM: suspend %u pages, pool mask %#llx/%#llx\n",
+			    grp->sus_pages, (unsigned long long)gSharedPageMask[0],
+			    (unsigned long long)gSharedPageMask[1]);
+			grp->sus_pages = 0u;
+			err = ENOMEM;
+			goto bind_fail;
+		}
+	}
+	size_t sus_bytes = (size_t)grp->sus_pages << 12;
+	bool resuming = grp->suspended && grp->sus_saved_kva != 0 &&
+	    sus_bytes != 0 && grp->sus_saved_size == sus_bytes;
+	if (sus_bytes != 0) {
+		if (resuming) {
+			memcpy((void *)(gShared->mem.kva + grp->sus_off),
+			    (const void *)grp->sus_saved_kva, sus_bytes);
+		} else {
+			bzero((void *)(gShared->mem.kva + grp->sus_off), sus_bytes);
+		}
+	}
+
+	for (uint32_t q = 0u; q < grp->queue_count; q++) {
+		struct mali_uapi_queue *qu = &grp->queues[q];
+		uint64_t cs_ctl_va = csg_ctl_va + kCsfStreamControlOffset +
+		    (uint64_t)q * csg_ctl->stream_stride;
+		volatile struct cs_control *cs_ctl =
+		    (volatile struct cs_control *)shared_at(cs_ctl_va);
+		if (!cs_ctl) {
+			err = EIO;
+			goto bind_fail;
+		}
+		qu->cs_in = (volatile struct cs_input *)shared_at(cs_ctl->input_va);
+		qu->cs_out = (volatile struct cs_output *)shared_at(cs_ctl->output_va);
+		if (!qu->cs_in || !qu->cs_out) {
+			err = EIO;
+			goto bind_fail;
+		}
+		qu->doorbell_id = (uint8_t)(csg_slot + 1u);
+		if (!mali_shared_alloc_pages_locked(1u, &qu->shared_off)) {
+			printf("mali: uapi group ENOMEM: queue %u page, pool mask %#llx/%#llx\n",
+			    q, (unsigned long long)gSharedPageMask[0],
+			    (unsigned long long)gSharedPageMask[1]);
+			qu->shared_off = 0u;
+			err = ENOMEM;
+			goto bind_fail;
+		}
+		qu->user_in_va = MALI_SHARED_VA + qu->shared_off;
+		qu->user_out_va = MALI_SHARED_VA + qu->shared_off + 0x800u;
+		qu->uin = (volatile struct cs_user_input *)(gShared->mem.kva + qu->shared_off);
+		qu->uout = (volatile struct cs_user_output *)(gShared->mem.kva + qu->shared_off + 0x800u);
+		bzero((void *)(gShared->mem.kva + qu->shared_off), 4096u);
+		if (resuming) {
+			qu->uin->insert = qu->insert_pos;
+			qu->uin->extract_init = qu->saved_extract;
+			qu->uout->extract = qu->saved_extract;
+		} else {
+			qu->insert_pos = 0ull;
+			qu->saved_extract = 0ull;
+		}
+
+		FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
+		__asm__ volatile ("dsb sy" ::: "memory");
+		qu->cs_in->config = kCsConfigPriority(qu->priority) |
+		    kCsConfigDoorbell(qu->doorbell_id);
+		qu->cs_in->ack_irq_mask = 0xffffffffu;
+		qu->cs_in->ringbuf_base = qu->ring_gpu_va;
+		qu->cs_in->ringbuf_size = qu->ring_size;
+		qu->cs_in->heap_start = 0ull;
+		qu->cs_in->heap_end = 0ull;
+		qu->cs_in->ringbuf_input = qu->user_in_va;
+		qu->cs_in->ringbuf_output = qu->user_out_va;
+		qu->cs_in->instr_config = 0u;
+		qu->cs_in->instrbuf_size = 0u;
+		qu->cs_in->instrbuf_base = 0ull;
+		qu->cs_in->instrbuf_offset_ptr = 0ull;
+		qu->cs_in->req = (qu->cs_out->ack & kCsEvtMask) |
+		    kCsStateStart | kCsIdleSyncWait | kCsIdleEmpty;
+	}
+
+	FlushPoC_DcacheRegion((vm_offset_t)csg_out, sizeof(*csg_out));
+	FlushPoC_DcacheRegion((vm_offset_t)glb_out, sizeof(*glb_out));
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	csg_in->allow_compute = grp->compute_mask;
+	csg_in->allow_fragment = grp->fragment_mask;
+	csg_in->allow_other = (uint32_t)grp->tiler_mask;
+	uint64_t ep_req = ((uint64_t)grp->max_compute & 0xffull) |
+	    (((uint64_t)grp->max_fragment & 0xffull) << 8) |
+	    (((uint64_t)grp->max_tiler & 0xfull) << 16) |
+	    (((uint64_t)(csg_slot & 0xfu)) << 28);
+	if (glb_ctl->version >= 0x04000000u) {
+		csg_in->endpoint_req2 = ep_req;
+		csg_in->endpoint_req = 0u;
+	} else {
+		csg_in->endpoint_req = (uint32_t)ep_req;
+		csg_in->endpoint_req2 = 0ull;
+	}
+	csg_in->suspend_buf = grp->sus_pages ? (MALI_SHARED_VA + grp->sus_off) : 0ull;
+	csg_in->protm_suspend_buf = 0ull;
+	csg_in->config = vm->as_slot;
+	csg_in->ack_irq_mask = 0xffffffffu;
+	csg_in->cs_irq_ack = csg_out->cs_irq_req;
+
+	uint32_t want_state = resuming ? kCsgStateResume : kCsgStateStart;
+	uint32_t want_ep = (csg_out->ack ^ kCsgEndpointConfig) & kCsgEndpointConfig;
+	csg_in->req = (csg_out->ack & ~(kCsgStateMask | kCsgEndpointConfig)) |
+	    want_state | want_ep;
+	uint32_t qmask = (1u << grp->queue_count) - 1u;
+	uint32_t slot_bit = 1u << csg_slot;
+	csg_in->doorbell_req = (csg_in->doorbell_req & ~qmask) |
+	    ((csg_out->doorbell_ack ^ qmask) & qmask);
+	glb_in->doorbell_req = (glb_in->doorbell_req & ~slot_bit) |
+	    ((glb_out->doorbell_ack ^ slot_bit) & slot_bit);
+	mem_flush(&gShared->mem);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mwr(kCsfDoorbellBase, 1u);
+
+	bool started = false;
+	for (unsigned waited = 0u; waited < 240u; waited++) {
+		FlushPoC_DcacheRegion((vm_offset_t)csg_out, sizeof(*csg_out));
+		__asm__ volatile ("dsb sy" ::: "memory");
+		uint32_t ack_state = csg_out->ack & kCsgStateMask;
+		if ((ack_state == want_state || (resuming && ack_state == kCsgStateStart)) &&
+		    (csg_out->ack & kCsgEndpointConfig) == want_ep) {
+			bool all_cs = true;
+			for (uint32_t q = 0u; q < grp->queue_count; q++) {
+				FlushPoC_DcacheRegion((vm_offset_t)grp->queues[q].cs_out,
+				    sizeof(*grp->queues[q].cs_out));
+				__asm__ volatile ("dsb sy" ::: "memory");
+				if ((grp->queues[q].cs_out->ack & kCsStateMask) != kCsStateStart) {
+					all_cs = false;
+					break;
+				}
+			}
+			if (all_cs) {
+				started = true;
+				break;
+			}
+		}
+		delay(waited < 40u ? 50u : 1000u);
+	}
+	if (!started) {
+		printf("mali: uapi: CSG%u failed to %s (grp=%u ack %#x want_ep %#x)\n",
+		    csg_slot, resuming ? "resume" : "start", grp->group_id, csg_out->ack, want_ep);
+		err = EIO;
+		goto bind_fail;
+	}
+	grp->hw_bound = true;
+	grp->suspended = false;
+	grp->terminated = false;
+	grp->last_used = ++gMaliSlotTick;
+	gHwCsgOwner[csg_slot] = grp;
+	{
+		static unsigned bind_logs;
+		if (bind_logs++ < 32u || evicted || resuming) {
+			printf("mali: uapi group bind: id=%u slot=%u vm=%u as=%u evict=%u resume=%u q=%u ring0=%#llx/%u\n",
+			    grp->group_id, csg_slot, grp->vm_id, vm->as_slot,
+			    evicted ? 1u : 0u, resuming ? 1u : 0u, grp->queue_count,
+			    (unsigned long long)(grp->queue_count ? grp->queues[0].ring_gpu_va : 0),
+			    grp->queue_count ? grp->queues[0].ring_size : 0);
+		}
+	}
+	return 0;
+
+bind_fail:
+	for (uint32_t q = 0u; q < grp->queue_count; q++) {
+		struct mali_uapi_queue *qu = &grp->queues[q];
+		if (qu->shared_off != 0u) {
+			mali_shared_free_pages_locked(qu->shared_off, 1u);
+			qu->shared_off = 0u;
+		}
+		qu->user_in_va = 0ull;
+		qu->user_out_va = 0ull;
+		qu->uin = NULL;
+		qu->uout = NULL;
+		qu->cs_in = NULL;
+		qu->cs_out = NULL;
+		qu->doorbell_id = 0u;
+		if (!grp->suspended) {
+			qu->insert_pos = 0ull;
+		}
+	}
+	if (grp->sus_pages != 0u) {
+		mali_shared_free_pages_locked(grp->sus_off, grp->sus_pages);
+		grp->sus_pages = 0u;
+		grp->sus_off = 0u;
+	}
+	grp->csg_slot = MALI_UAPI_HW_CSGS;
+	grp->csg_in = NULL;
+	grp->csg_out = NULL;
+	grp->glb_in = NULL;
+	grp->glb_out = NULL;
+	grp->hw_bound = false;
+	return err;
+}
+
 int
 pearl_mali610_group_create(const struct mali610_group_create_args *args,
     uint32_t *out_hw_group)
@@ -7939,22 +8545,23 @@ pearl_mali610_group_create(const struct mali610_group_create_args *args,
 	}
 
 	volatile struct glb_control *glb_ctl = (volatile struct glb_control *)gShared->mem.kva;
-	volatile struct glb_input *glb_in =
-	    (volatile struct glb_input *)shared_at(glb_ctl->input_va);
-	volatile struct glb_output *glb_out =
-	    (volatile struct glb_output *)shared_at(glb_ctl->output_va);
-	if (!glb_in || !glb_out || glb_ctl->group_num == 0u || glb_ctl->group_stride == 0u) {
+	if (!glb_ctl || glb_ctl->group_num == 0u || glb_ctl->group_stride == 0u) {
 		lck_mtx_unlock(&gMaliApiLock);
 		return EIO;
 	}
-	uint32_t max_slots = glb_ctl->group_num < MALI_UAPI_MAX_CSGS
-	    ? glb_ctl->group_num : MALI_UAPI_MAX_CSGS;
+	volatile struct csg_control *csg0_ctl =
+	    (volatile struct csg_control *)shared_at(MALI_SHARED_VA + kCsfGroupControlOffset);
+	if (!csg0_ctl || args->queue_count > csg0_ctl->stream_num) {
+		lck_mtx_unlock(&gMaliApiLock);
+		return EINVAL;
+	}
+
 	struct mali_uapi_group *grp = NULL;
-	unsigned csg_slot = 0;
-	for (unsigned i = 0; i < max_slots; i++) {
+	uint32_t group_id = 0u;
+	for (unsigned i = 0; i < MALI_UAPI_MAX_CSGS; i++) {
 		if (!gUserGroups[i].active) {
 			grp = &gUserGroups[i];
-			csg_slot = i;
+			group_id = i + 1u;
 			break;
 		}
 	}
@@ -7963,56 +8570,22 @@ pearl_mali610_group_create(const struct mali610_group_create_args *args,
 		return ENOSPC;
 	}
 
-	uint64_t csg_ctl_va = MALI_SHARED_VA + kCsfGroupControlOffset +
-	    (uint64_t)csg_slot * glb_ctl->group_stride;
-	volatile struct csg_control *csg_ctl =
-	    (volatile struct csg_control *)shared_at(csg_ctl_va);
-	if (!csg_ctl || args->queue_count > csg_ctl->stream_num) {
-		lck_mtx_unlock(&gMaliApiLock);
-		return EINVAL;
-	}
-	volatile struct csg_input *csg_in =
-	    (volatile struct csg_input *)shared_at(csg_ctl->input_va);
-	volatile struct csg_output *csg_out =
-	    (volatile struct csg_output *)shared_at(csg_ctl->output_va);
-	if (!csg_in || !csg_out) {
-		lck_mtx_unlock(&gMaliApiLock);
-		return EIO;
-	}
-
 	memset(grp, 0, sizeof(*grp));
 	grp->active = true;
-	grp->csg_slot = csg_slot;
+	grp->hw_bound = false;
+	grp->csg_slot = MALI_UAPI_HW_CSGS;
+	grp->group_id = group_id;
 	grp->vm_id = args->vm_id;
 	grp->queue_count = args->queue_count;
-	grp->csg_in = csg_in;
-	grp->csg_out = csg_out;
-	grp->glb_in = glb_in;
-	grp->glb_out = glb_out;
+	grp->max_compute = args->max_compute;
+	grp->max_fragment = args->max_fragment;
+	grp->max_tiler = args->max_tiler;
+	grp->priority = args->priority;
+	grp->compute_mask = args->compute_mask;
+	grp->fragment_mask = args->fragment_mask;
+	grp->tiler_mask = args->tiler_mask;
 
 	int err = 0;
-	if (csg_ctl->suspend_size > 0u) {
-		grp->sus_pages = (csg_ctl->suspend_size + 0xfffu) >> 12;
-		if (!mali_shared_alloc_pages_locked(grp->sus_pages, &grp->sus_off)) {
-			printf("mali: uapi group ENOMEM: suspend %u pages, pool mask %#llx/%#llx\n",
-			    grp->sus_pages, (unsigned long long)gSharedPageMask[0],
-			    (unsigned long long)gSharedPageMask[1]);
-			grp->sus_pages = 0u;
-			err = ENOMEM;
-			goto fail;
-		}
-	}
-	/*
-	 * The protected-memory suspend buffer is only needed by protected (content-protected) work,
-	 * which this driver never exposes: no group-create flag asks for it, so the 7 pages the
-	 * firmware reports would sit in the 60-page shared pool unused while starving the fourth
-	 * group (4 groups x 7 pages = 28 of 60). Skip it; the group still runs unprotected content
-	 * normally. If protected work is ever added, allocate it here behind a new flag.
-	 */
-	if (csg_ctl->protm_suspend_size > 0u && csg_ctl->protm_suspend_size <= 0x8000u) {
-		grp->protm_pages = 0u;
-		grp->protm_off = 0u;
-	}
 	if (!mem_alloc_high(&grp->sync_mem, PAGE_SIZE)) {
 		printf("mali: uapi group ENOMEM: sync page\n");
 		err = ENOMEM;
@@ -8028,37 +8601,9 @@ pearl_mali610_group_create(const struct mali610_group_create_args *args,
 
 	for (uint32_t q = 0; q < args->queue_count; q++) {
 		struct mali_uapi_queue *qu = &grp->queues[q];
-		uint64_t cs_ctl_va = csg_ctl_va + kCsfStreamControlOffset +
-		    (uint64_t)q * csg_ctl->stream_stride;
-		volatile struct cs_control *cs_ctl =
-		    (volatile struct cs_control *)shared_at(cs_ctl_va);
-		if (!cs_ctl) {
-			err = EIO;
-			goto fail;
-		}
-		qu->cs_in = (volatile struct cs_input *)shared_at(cs_ctl->input_va);
-		qu->cs_out = (volatile struct cs_output *)shared_at(cs_ctl->output_va);
-		if (!qu->cs_in || !qu->cs_out) {
-			err = EIO;
-			goto fail;
-		}
-		/* Share doorbell (csg_slot + 1) across queues in the same group (matches Panthor). */
 		qu->active = true;
-		qu->doorbell_id = (uint8_t)(csg_slot + 1u);
 		qu->priority = args->queues[q].priority;
 		qu->ring_size = args->queues[q].ringbuf_size;
-		if (!mali_shared_alloc_pages_locked(1u, &qu->shared_off)) {
-			printf("mali: uapi group ENOMEM: queue %u page, pool mask %#llx/%#llx\n",
-			    q, (unsigned long long)gSharedPageMask[0],
-			    (unsigned long long)gSharedPageMask[1]);
-			qu->shared_off = 0u;
-			err = ENOMEM;
-			goto fail;
-		}
-		qu->user_in_va = MALI_SHARED_VA + qu->shared_off;
-		qu->user_out_va = MALI_SHARED_VA + qu->shared_off + 0x800u;
-		qu->uin = (volatile struct cs_user_input *)(gShared->mem.kva + qu->shared_off);
-		qu->uout = (volatile struct cs_user_output *)(gShared->mem.kva + qu->shared_off + 0x800u);
 
 		size_t ring_alloc = ((size_t)qu->ring_size + PAGE_MASK) & ~(size_t)PAGE_MASK;
 		if (!mem_alloc_high(&qu->ring_mem, ring_alloc)) {
@@ -8073,105 +8618,13 @@ pearl_mali610_group_create(const struct mali610_group_create_args *args,
 		if (err != 0) {
 			goto fail;
 		}
-
-		FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
-		__asm__ volatile ("dsb sy" ::: "memory");
-		qu->cs_in->config = kCsConfigPriority(qu->priority) |
-		    kCsConfigDoorbell(qu->doorbell_id);
-		qu->cs_in->ack_irq_mask = 0xffffffffu;
-		qu->cs_in->ringbuf_base = qu->ring_gpu_va;
-		qu->cs_in->ringbuf_size = qu->ring_size;
-		qu->cs_in->heap_start = 0ull;
-		qu->cs_in->heap_end = 0ull;
-		qu->cs_in->ringbuf_input = qu->user_in_va;
-		qu->cs_in->ringbuf_output = qu->user_out_va;
-		qu->cs_in->instr_config = 0u;
-		qu->cs_in->instrbuf_size = 0u;
-		qu->cs_in->instrbuf_base = 0ull;
-		qu->cs_in->instrbuf_offset_ptr = 0ull;
-		qu->cs_in->req = (qu->cs_out->ack & kCsEvtMask) |
-		    kCsStateStart | kCsIdleSyncWait | kCsIdleEmpty;
 	}
 
-	FlushPoC_DcacheRegion((vm_offset_t)csg_out, sizeof(*csg_out));
-	FlushPoC_DcacheRegion((vm_offset_t)glb_out, sizeof(*glb_out));
-	__asm__ volatile ("dsb sy" ::: "memory");
-
-	csg_in->allow_compute = args->compute_mask;
-	csg_in->allow_fragment = args->fragment_mask;
-	csg_in->allow_other = (uint32_t)args->tiler_mask;
-	uint64_t ep_req = ((uint64_t)args->max_compute & 0xffull) |
-	    (((uint64_t)args->max_fragment & 0xffull) << 8) |
-	    (((uint64_t)args->max_tiler & 0xfull) << 16) |
-	    (((uint64_t)(csg_slot & 0xfu)) << 28);
-	if (glb_ctl->version >= 0x04000000u) {
-		csg_in->endpoint_req2 = ep_req;
-		csg_in->endpoint_req = 0u;
-	} else {
-		csg_in->endpoint_req = (uint32_t)ep_req;
-		csg_in->endpoint_req2 = 0ull;
-	}
-	csg_in->suspend_buf = grp->sus_pages ? (MALI_SHARED_VA + grp->sus_off) : 0ull;
-	csg_in->protm_suspend_buf = grp->protm_pages ? (MALI_SHARED_VA + grp->protm_off) : 0ull;
-	csg_in->config = vm->as_slot;
-	csg_in->ack_irq_mask = 0xffffffffu;
-	csg_in->cs_irq_ack = csg_out->cs_irq_req;
-
-	uint32_t want_ep = (csg_out->ack ^ kCsgEndpointConfig) & kCsgEndpointConfig;
-	csg_in->req = (csg_out->ack & ~(kCsgStateMask | kCsgEndpointConfig)) |
-	    kCsgStateStart | want_ep;
-	uint32_t qmask = (1u << args->queue_count) - 1u;
-	uint32_t slot_bit = 1u << csg_slot;
-	csg_in->doorbell_req = (csg_in->doorbell_req & ~qmask) |
-	    ((csg_out->doorbell_ack ^ qmask) & qmask);
-	printf("mali: uapi group: slot=%u vm=%u as=%u ver=%#x ep=%#x ep2=%#llx "
-	    "req=%#x ack=%#x q=%u ring0=%#llx/%u\n",
-	    csg_slot, args->vm_id, vm->as_slot, glb_ctl->version,
-	    csg_in->endpoint_req, (unsigned long long)csg_in->endpoint_req2,
-	    csg_in->req, csg_out->ack, args->queue_count,
-	    (unsigned long long)(args->queue_count ? grp->queues[0].ring_gpu_va : 0),
-	    args->queue_count ? grp->queues[0].ring_size : 0);
-	glb_in->doorbell_req = (glb_in->doorbell_req & ~slot_bit) |
-	    ((glb_out->doorbell_ack ^ slot_bit) & slot_bit);
-	mem_flush(&gShared->mem);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	mwr(kCsfDoorbellBase, 1u);
-
-	bool started = false;
-	for (unsigned waited = 0; waited < 200u; waited++) {
-		FlushPoC_DcacheRegion((vm_offset_t)csg_out, sizeof(*csg_out));
-		__asm__ volatile ("dsb sy" ::: "memory");
-		if ((csg_out->ack & kCsgStateMask) == kCsgStateStart &&
-		    (csg_out->ack & kCsgEndpointConfig) == want_ep) {
-			bool all_cs = true;
-			for (uint32_t q = 0; q < args->queue_count; q++) {
-				FlushPoC_DcacheRegion((vm_offset_t)grp->queues[q].cs_out,
-				    sizeof(*grp->queues[q].cs_out));
-				__asm__ volatile ("dsb sy" ::: "memory");
-				if ((grp->queues[q].cs_out->ack & kCsStateMask) != kCsStateStart) {
-					all_cs = false;
-					break;
-				}
-			}
-			if (all_cs) {
-				started = true;
-				break;
-			}
-		}
-		delay(1000);
-	}
-	if (!started) {
-		printf("mali: uapi: CSG%u failed to start (ack %#x want_ep %#x)\n",
-		    csg_slot, csg_out->ack, want_ep);
-		err = EIO;
-		goto fail;
-	}
-	*out_hw_group = csg_slot + 1u;
+	*out_hw_group = group_id;
 	lck_mtx_unlock(&gMaliApiLock);
 	return 0;
 
 fail:
-	grp->terminated = true;
 	mali_uapi_group_release_locked(grp);
 	lck_mtx_unlock(&gMaliApiLock);
 	return err;
@@ -8212,7 +8665,7 @@ pearl_mali610_group_get_state(uint32_t hw_group, uint32_t *out_state,
 	int diag_q = -1;
 	for (uint32_t q = 0; q < grp->queue_count; q++) {
 		struct mali_uapi_queue *qu = &grp->queues[q];
-		if (qu->active && qu->cs_out != NULL) {
+		if (grp->hw_bound && qu->active && qu->cs_out != NULL && qu->cs_in != NULL) {
 			FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
 			__asm__ volatile ("dsb sy" ::: "memory");
 			if (qu->cs_out->fatal != 0u ||
@@ -8375,6 +8828,13 @@ pearl_mali610_queue_submit(uint32_t hw_group, uint32_t queue_idx,
 		waitall_mask = 0ull;
 	}
 
+	/* Ensure this group and its VM are bound to hardware CSG + AS slots. */
+	int berr = mali_uapi_group_ensure_hw_locked(grp, vm);
+	if (berr != 0) {
+		lck_mtx_unlock(&gMaliApiLock);
+		return berr;
+	}
+
 	/* Ensure space in the circular CS ring before writing 128 bytes. */
 	for (unsigned w = 0; w < 1000u; w++) {
 		FlushPoC_DcacheRegion((vm_offset_t)qu->uout, sizeof(*qu->uout));
@@ -8491,6 +8951,16 @@ pearl_mali610_queue_poll(uint32_t hw_group, uint32_t queue_idx,
 
 	volatile uint64_t *seqp = (volatile uint64_t *)(grp->sync_mem.kva + queue_idx * 64u);
 	FlushPoC_DcacheRegion((vm_offset_t)seqp, 64u);
+	if (!grp->hw_bound || !qu->uout || !qu->cs_out || !grp->csg_out) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+		uint64_t cur_seq = *seqp;
+		if (cur_seq > qu->completed_seq) {
+			qu->completed_seq = cur_seq;
+		}
+		*out_done = (qu->completed_seq >= target_seq);
+		lck_mtx_unlock(&gMaliApiLock);
+		return 0;
+	}
 	FlushPoC_DcacheRegion((vm_offset_t)qu->uout, sizeof(*qu->uout));
 	FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
 	FlushPoC_DcacheRegion((vm_offset_t)grp->csg_out, sizeof(*grp->csg_out));
@@ -8540,8 +9010,9 @@ pearl_mali610_queue_poll(uint32_t hw_group, uint32_t queue_idx,
 			    &encoded_va, &chunk_cnt);
 			lck_mtx_lock(&gMaliApiLock);
 
-			if (!grp->active || queue_idx >= grp->queue_count ||
-			    !grp->queues[queue_idx].active) {
+			if (!grp->active || !grp->hw_bound || queue_idx >= grp->queue_count ||
+			    !grp->queues[queue_idx].active || !qu->cs_out || !qu->cs_in ||
+			    !grp->csg_out || !grp->csg_in) {
 				qu->oom_handling = false;
 				lck_mtx_unlock(&gMaliApiLock);
 				return EINVAL;

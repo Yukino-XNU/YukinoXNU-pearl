@@ -1,6 +1,6 @@
 --- a/bsd/kern/yukino_amfi.c
 +++ b/bsd/kern/yukino_amfi.c
-@@ -262,8 +262,7 @@
+@@ -262,10 +262,9 @@
      __unused int flags, __unused unsigned int platform,
      __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
  {
@@ -8,5 +8,8 @@
 -	    !(*cs_flags & CS_VALID) || !cs_blob->csb_cd) return EPERM;
 +	if (!yukino_ios_enabled() || !vp || !cs_blob || !cs_flags) return EPERM;
  	mount_t mp = vnode_mount(vp);
- 	if (mp == NULL || !(vfs_flags(mp) & MNT_ROOTFS)) return EPERM;
+-	if (mp == NULL || !(vfs_flags(mp) & MNT_ROOTFS)) return EPERM;
++	if (mp == NULL || !(vfs_flags(mp) & (MNT_ROOTFS | MNT_LOCAL))) return EPERM;
  	*cs_flags |= CS_SIGNED | CS_PLATFORM_BINARY | CS_HARD | CS_KILL;
+ 	if (cs_blob != cs_blob->csb_ro_addr && cs_blob->csb_entitlements == NULL) {
+ 		void *xml = NULL;

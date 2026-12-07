@@ -51,7 +51,9 @@ struct apfs_node;
  * Object ids from here up are synthetic: the last few of the 60 bits an id has.  (Not
  * 0x0FFFFFFF00000000: the Darwin root volume numbers its own objects from there.)
  */
-#define APFS_SYNTH_BASE    0x0FFFFFFFFFFFF000ULL
+#define APFS_SYNTH_BASE         0x0FFFFFFFFFFFF000ULL
+#define APFS_SYNTH_PEARL_METAL  0x0FFFFFFFFFFFFF00ULL
+#define APFS_PEARL_METAL_TARGET "/private/var/ngpu/PearlMetal"
 
 struct apfs_synth {
 	uint64_t parent;                /* the directory it is in (a real one, or synthetic) */

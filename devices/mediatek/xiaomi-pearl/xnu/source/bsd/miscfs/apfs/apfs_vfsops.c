@@ -558,7 +558,14 @@ apfs_node_vnode(struct apfs_mount *am, uint64_t obj_id, vnode_t dvp,
 		}
 	}
 
-	if (obj_id >= APFS_SYNTH_BASE) {
+	if (obj_id == APFS_SYNTH_PEARL_METAL) {
+		bzero(&ino, sizeof(ino));
+		ino.obj_id = obj_id;
+		ino.parent_id = (dvp != NULLVP) ? APFS_VP(dvp)->an_id : am->am_root_id;
+		ino.mode = APFS_S_IFLNK | 0777;
+		size = sizeof(APFS_PEARL_METAL_TARGET) - 1;
+		error = 0;
+	} else if (obj_id >= APFS_SYNTH_BASE) {
 		/* a synthetic directory: an empty one, root's, made up here */
 		const struct apfs_synth *sy = NULL;
 		uint32_t i;

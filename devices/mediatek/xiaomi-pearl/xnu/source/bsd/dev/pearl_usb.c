@@ -3541,7 +3541,7 @@ shell_store(const char *path, uint32_t bytes, unsigned mode)
     }
     shell_trace("store begin %s size=%u", path, bytes);
 
-    static uint8_t io[4096];
+    static uint8_t io[65536];
     uint32_t offset = 0;
     while (offset < bytes) {
         uint32_t n = bytes - offset;
@@ -3555,7 +3555,7 @@ shell_store(const char *path, uint32_t bytes, unsigned mode)
         int resid = 0;
         shell_trace("store wr %s off=%u n=%u", path, offset, n);
         error = vn_rdwr(UIO_WRITE, vp, (caddr_t)io, n, (off_t)offset,
-            UIO_SYSSPACE, IO_NOAUTH | IO_SYNC, vfs_context_ucred(ctx),
+            UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
             &resid, current_proc());
         shell_trace("store wr done %s off=%u err=%d resid=%d", path,
             offset, error, resid);

@@ -9,6 +9,9 @@
 #include <mach/task_info.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <dlfcn.h>
+#include <notify.h>
+#include <objc/message.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -79,9 +82,59 @@ static void logDynamicImageMaps(void)
  * this marker, and the plugin's own thread reboots the device. */
 extern "C" int reboot(int);
 #define RB_QUICK 0x400
+static void registerAppFromMarker(const char *marker){
+ char buf[512]={};
+ FILE *f=fopen(marker,"r");
+ if(!f)return;
+ size_t n=fread(buf,1,sizeof(buf)-1,f);
+ fclose(f);
+ unlink(marker);
+ while(n>0&&(buf[n-1]=='\n'||buf[n-1]=='\r'||buf[n-1]==' '||buf[n-1]=='\t'))buf[--n]=0;
+ if(n==0||buf[0]!='/')return;
+ @autoreleasepool{
+  NSString *appPath=[NSString stringWithUTF8String:buf];
+  NSDictionary *info=[NSDictionary dictionaryWithContentsOfFile:[appPath stringByAppendingPathComponent:@"Info.plist"]];
+  NSString *bundleId=[info[@"CFBundleIdentifier"] isKindOfClass:NSString.class]?info[@"CFBundleIdentifier"]:nil;
+  if(!NSClassFromString(@"LSApplicationWorkspace")){
+   dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices",RTLD_LAZY);
+   dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",RTLD_LAZY);
+  }
+  Class wsCls=NSClassFromString(@"LSApplicationWorkspace");
+  Class pxCls=NSClassFromString(@"LSApplicationProxy");
+  SEL defSel=sel_registerName("defaultWorkspace");
+  SEL regUrlSel=sel_registerName("registerApplication:");
+  SEL regDictSel=sel_registerName("registerApplicationDictionary:");
+  SEL pxSel=sel_registerName("applicationProxyForIdentifier:");
+  SEL urlSel=sel_registerName("bundleURL");
+  id ws=(wsCls&&[wsCls respondsToSelector:defSel])?((id(*)(id,SEL))objc_msgSend)(wsCls,defSel):nil;
+  BOOL okUrl=NO,okDict=NO;
+  @try{
+   if(ws&&[ws respondsToSelector:regUrlSel])
+    okUrl=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,regUrlSel,[NSURL fileURLWithPath:appPath]);
+   if(!okUrl&&ws&&bundleId&&[ws respondsToSelector:regDictSel]){
+    NSDictionary *rec=@{@"CFBundleIdentifier":bundleId,@"Path":appPath,@"ApplicationType":@"System"};
+    okDict=((BOOL(*)(id,SEL,id))objc_msgSend)(ws,regDictSel,rec);
+   }
+  }@catch(NSException *e){
+   metalLog("Pearl Metal: register-app exception %s: %s",e.name.UTF8String?:"?",e.reason.UTF8String?:"?");
+  }
+  NSString *resolved=nil;
+  if(bundleId&&pxCls&&[pxCls respondsToSelector:pxSel]){
+   id px=((id(*)(id,SEL,id))objc_msgSend)(pxCls,pxSel,bundleId);
+   NSURL *u=(px&&[px respondsToSelector:urlSel])?((id(*)(id,SEL))objc_msgSend)(px,urlSel):nil;
+   resolved=u.path;
+  }
+  if(okUrl||okDict)notify_post("com.apple.mobile.application_installed");
+  metalLog("Pearl Metal: register-app path=%s id=%s uid=%u ws=%d url=%d dict=%d resolved=%s",
+      buf,bundleId?bundleId.UTF8String:"?",(unsigned)geteuid(),ws!=nil,(int)okUrl,(int)okDict,
+      resolved?resolved.UTF8String:"nil");
+ }
+}
 static void *rebootWatch(void *){
  for(;;){
   sleep(1);
+  if(access("/private/var/ngpu/debug/register-app",F_OK)==0)
+   registerAppFromMarker("/private/var/ngpu/debug/register-app");
   if(access("/private/var/ngpu/debug/reboot",F_OK)==0){
    unlink("/private/var/ngpu/debug/reboot");
    metalLog("Pearl Metal: reboot marker, restarting");
@@ -92,6 +145,8 @@ static void *rebootWatch(void *){
  return nullptr;
 }
 __attribute__((constructor)) static void startRebootWatch(void){
+ const char *prog=getprogname();
+ if(!prog||strcmp(prog,"backboardd")!=0)return;
  pthread_t thread;
  if(pthread_create(&thread,nullptr,rebootWatch,nullptr)==0)pthread_detach(thread);
 }
@@ -104,14 +159,21 @@ extern "C" void pearl_metal_coreimage_log(const char *line){metalLog("PearlCoreI
 static const char *cacheDirectory(void){
  static NSString *path;
  if(!path){
-  path=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/org.pearl.metal"];
-  NSError *error=nil;
-  /* Where the runtime's notes go: the degraded textures' reasons are in <cache>/shadow.log, and
-   * nothing else names the directory the process's home resolves to. */
-  metalLog("Pearl Metal: cache directory %s",path.UTF8String?: "?");
-  if(![[NSFileManager defaultManager]createDirectoryAtPath:path withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&error]){
-   metalLog("Pearl Metal: cache directory unavailable");return NULL;
+  NSString *primary=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches/org.pearl.metal"];
+  NSString *fallback=[NSTemporaryDirectory() stringByAppendingPathComponent:@"org.pearl.metal"];
+  NSArray<NSString *> *candidates=@[primary,fallback];
+  for(NSString *cand in candidates){
+   NSError *error=nil;
+   if([[NSFileManager defaultManager]createDirectoryAtPath:cand withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions:@0700} error:&error]){
+    struct stat st;const char *name=cand.fileSystemRepresentation;
+    if(!lstat(name,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==getuid()&&!access(name,W_OK)){
+     path=cand;
+     metalLog("Pearl Metal: cache directory %s",path.UTF8String?: "?");
+     break;
+    }
+   }
   }
+  if(!path){metalLog("Pearl Metal: cache directory unavailable");return NULL;}
  }
  struct stat st;const char *name=path.fileSystemRepresentation;
  return !lstat(name,&st)&&S_ISDIR(st.st_mode)&&st.st_uid==getuid()&&!access(name,W_OK)?name:NULL;
@@ -208,7 +270,11 @@ static int inDeviceClearTest(id<MTLDevice> device);
  const char *process=getprogname();
  if(!self||!port||!process)return nil;
  const bool compositor=!strcmp(process,"backboardd");
- bool allowed=pearl_metal_client_allowed(process)!=0;
+ bool byName=pearl_metal_client_allowed(process)!=0;
+ char execPath[1024]={};uint32_t execSize=sizeof(execPath);
+ bool byPath=(!byName && _NSGetExecutablePath(execPath,&execSize)==0 &&
+     pearl_metal_path_allowed(execPath)!=0);
+ bool allowed=byName || byPath;
  if(!allowed&&!strcmp(process,"mediaserverd")){
   char bargs[2048]={};size_t blen=sizeof(bargs)-1;char val[16]={};
   if(sysctlbyname("kern.bootargs",bargs,&blen,NULL,0)==0&&
@@ -216,6 +282,7 @@ static int inDeviceClearTest(id<MTLDevice> device);
    allowed=true;
  }
  if(!allowed)return nil;
+ if(byPath)metalLog("Pearl Metal: auto-allowed app %s (%s)",process,execPath);
  static id device;static BOOL attempted;
  @synchronized([PearlMetalDevice class]){
   if(attempted)return device;attempted=YES;

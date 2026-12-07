@@ -596,29 +596,41 @@ void YukinoHIDTouch::pollFired(OSObject *owner,IOTimerEventSource *sender)
         self->setProperty("YukinoInputBackend","Goodix SPI6");
     }
     struct lk_touch_frame report;
-    int status=yukino_touch_poll(&report);
-    if(status<0){
+    int status = 0;
+    unsigned drained = 0;
+    while (drained < 16) {
+        status = yukino_touch_poll(&report);
+        if (status != 1)
+            break;
+        self->fErrors = 0;
+        lk_u32 max_x, max_y;
+        yukino_touch_bounds(&max_x, &max_y);
+        self->frame(report, max_x, max_y);
+        if (report.mask && !self->fFirstFrame) {
+            self->fFirstFrame = true;
+            IOLog("YukinoXNU HID: first physical touch frame received\n");
+        }
+        ++drained;
+    }
+    if (status < 0) {
         /* Linux keeps servicing subsequent packets after a bad checksum or
          * an unsupported firmware request. An uncertain bus/ACK operation
          * still ends ownership; never retry that transaction. */
-        if(status==-2 || status==-3){
-            struct lk_touch_frame released={0};self->frame(released,1,1);
-            IOLog("YukinoXNU HID: touch stopped after transport error %d\n",status);
+        if (status == -2 || status == -3) {
+            struct lk_touch_frame released = {0};
+            self->frame(released, 1, 1);
+            IOLog("YukinoXNU HID: touch stopped after transport error %d\n", status);
             return;
         }
-        if(self->fErrors<8 && ++self->fErrors==8){
-            struct lk_touch_frame released={0};self->frame(released,1,1);
+        if (self->fErrors < 8 && ++self->fErrors == 8) {
+            struct lk_touch_frame released = {0};
+            self->frame(released, 1, 1);
             IOLog("YukinoXNU HID: invalid touch packets dropped; polling continues\n");
         }
-    }else{
-        self->fErrors=0;
-        if(status==1){
-            lk_u32 max_x,max_y;yukino_touch_bounds(&max_x,&max_y);
-            self->frame(report,max_x,max_y);
-            if(report.mask && !self->fFirstFrame){self->fFirstFrame=true;IOLog("YukinoXNU HID: first physical touch frame received\n");}
-        }
+    } else if (drained == 0) {
+        self->fErrors = 0;
     }
-    sender->setTimeoutMS(status<0 ? 32:8);
+    sender->setTimeoutMS(status < 0 ? 32 : 4);
 }
 
 void YukinoHIDTouch::touch(int finger,bool down,int x,int y)

@@ -338,6 +338,26 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
 	if (error) {
 		return error;
 	}
+	/*
+	 * Redirect /System/Library/Extensions/PearlMetal.bundle/PearlMetal via a
+	 * native APFS synthetic symlink to /private/var/ngpu/PearlMetal (same-mount
+	 * VLNK, never returning a foreign HFSX vnode from APFS VNOP_LOOKUP).
+	 */
+	if (cnp->cn_namelen == 10 && memcmp(cnp->cn_nameptr, "PearlMetal", 10) == 0) {
+		const char *dname = vnode_getname(dvp);
+		bool is_bundle = (dname != NULL && strcmp(dname, "PearlMetal.bundle") == 0);
+		if (dname != NULL) {
+			vnode_putname(dname);
+		}
+		if (is_bundle) {
+			static bool logged_symlink;
+			if (!logged_symlink) {
+				logged_symlink = true;
+				printf("apfs: PearlMetal -> %s (synthetic VLNK)\n", APFS_PEARL_METAL_TARGET);
+			}
+			id = APFS_SYNTH_PEARL_METAL;
+		}
+	}
 	return apfs_node_vnode(am, id, dvp, cnp, ap->a_vpp);
 }
 
@@ -942,6 +962,10 @@ apfs_vnop_readlink(struct vnop_readlink_args *ap)
 
 	if (!vnode_islnk(vp)) {
 		return EINVAL;
+	}
+	if (an->an_id == APFS_SYNTH_PEARL_METAL) {
+		return uiomove(APFS_PEARL_METAL_TARGET,
+		    (int)(sizeof(APFS_PEARL_METAL_TARGET) - 1), ap->a_uio);
 	}
 	link = os_atomic_load(&an->an_link, acquire);
 	if (link == NULL) {

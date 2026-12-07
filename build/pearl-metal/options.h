@@ -23,6 +23,25 @@ static int pearl_metal_client_allowed(const char *name)
     return 0;
 }
 
+/* Automatically enable Metal GPU for all installed user/system apps by bundle
+ * location so newly installed IPAs require zero manual allowlisting. */
+static int pearl_metal_path_allowed(const char *path)
+{
+    static const char *const prefixes[] = {
+        "/Applications/",
+        "/var/containers/Bundle/Application/",
+        "/private/var/containers/Bundle/Application/",
+        "/var/jb/Applications/",
+        "/private/var/jb/Applications/",
+    };
+    if (!path) return 0;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+        size_t len = strlen(prefixes[i]);
+        if (!strncmp(path, prefixes[i], len)) return 1;
+    }
+    return 0;
+}
+
 static int pearl_metal_space(char c)
 {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';

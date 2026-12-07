@@ -51,6 +51,7 @@ extern void yukino_hid_touch_diagnostics(lk_u32 *, lk_u32 *);
  * The checksum still covers only the first 65 bytes (POINT_DATA_CHECKSUM_LEN
  * in nt36xxx.h).  nvt-10s=0 restores the old 65-byte packed decode. */
 #define NVT_REPORT_LEN_10S   108U
+#define NVT_RING_SIZE        16U
 
 static struct {
     lk_uptr spi;
@@ -94,6 +95,9 @@ static struct {
     unsigned frame_seq;
     unsigned frame_seen;
     unsigned frame_mask;
+    unsigned ring_head;
+    unsigned ring_tail;
+    struct lk_touch_frame ring[NVT_RING_SIZE];
     unsigned irq_highs;
     unsigned irq_edges;
     lk_u32 irq_din;
@@ -699,6 +703,22 @@ static unsigned nvt_parse_report(const unsigned char *report,
     return count;
 }
 
+static void nvt_push_frame(const struct lk_touch_frame *f)
+{
+    unsigned head = touch.ring_head;
+    unsigned tail = __atomic_load_n(&touch.ring_tail, __ATOMIC_ACQUIRE);
+    touch.frame_mask = f->mask;
+    for (unsigned i = 0; i < 10; ++i) {
+        touch.frame_x[i] = f->x[i];
+        touch.frame_y[i] = f->y[i];
+    }
+    if ((head - tail) < NVT_RING_SIZE) {
+        touch.ring[head & (NVT_RING_SIZE - 1U)] = *f;
+        __atomic_store_n(&touch.ring_head, head + 1U, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&touch.frame_seq, 1U, __ATOMIC_RELEASE);
+}
+
 static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
 {
     unsigned last_irq = 0, edges = 0, highs = 0, reads = 0, bad = 0;
@@ -718,8 +738,8 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
             /* A dark display must not generate touches or reset the scanning
              * engine merely because its event page contains an idle report. */
             if (touch.frame_mask) {
-                touch.frame_mask = 0;
-                __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
+                struct lk_touch_frame zero = {0};
+                nvt_push_frame(&zero);
             }
             stuck = recoveries = 0;
             IOSleep(20);
@@ -756,7 +776,7 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
         if (asserted)
             ++highs;
         last_irq = asserted;
-        for (unsigned ms = 0; !asserted && ms < 10; ++ms) {
+        for (unsigned ms = 0; !asserted && ms < 8; ++ms) {
             IOSleep(1);
             int now = pin_in(touch.pins[4]);
             if (now) {
@@ -771,14 +791,9 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
         touch.irq_edges = edges;
         touch.irq_din = rd(touch.gpio, 0x200 + group * 0x10);
         /* A short assertion may fall between GPIO samples. Poll at least
-         * every20ms while awake instead of delaying a missed tap for2s. */
-        if (!asserted && !force_poll) {
-            if (++quiet_ticks < 2)
-                continue;
-            quiet_ticks = 0;
-        } else {
-            quiet_ticks = 0;
-        }
+         * every 8 ms while awake so brief taps are never dropped. */
+        (void)quiet_ticks;
+        (void)force_poll;
 
         unsigned char report[NVT_REPORT_LEN_10S + 1] = {0};
         struct lk_touch_frame frame = {0};
@@ -788,8 +803,8 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
             ++bad;
             if (asserted) ++stuck;
             if (stuck >= 3 && touch.frame_mask) {
-                touch.frame_mask = 0;
-                __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
+                struct lk_touch_frame zero = {0};
+                nvt_push_frame(&zero);
             }
         } else {
             ++reads;
@@ -839,14 +854,12 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
             }
             /* Valid zero-contact packets release immediately. A malformed
              * empty packet does not turn a transient read race into a lift;
-             * repeated bad reads still release stale contacts after30ms. */
+             * repeated bad reads still release stale contacts after 30ms.
+             * Enqueue into SPSC ring so rapid down+up taps never coalesce away. */
             if (valid || csum_ok || (stuck >= 3 && touch.frame_mask)) {
-                touch.frame_mask = frame.mask;
-                for (unsigned i = 0; i < 10; ++i) {
-                    touch.frame_x[i] = frame.x[i];
-                    touch.frame_y[i] = frame.y[i];
+                if (frame.mask || touch.frame_mask) {
+                    nvt_push_frame(&frame);
                 }
-                __atomic_add_fetch(&touch.frame_seq, 1, __ATOMIC_RELEASE);
             }
             if (!valid && !csum_ok)
                 ++bad;
@@ -857,13 +870,12 @@ static void nvt_thread(__unused void *parameter, __unused wait_result_t result)
                    reads, goods, bad, idle, edges, highs, stuck,
                    touch.last_vx, touch.last_vy);
         }
-        /* Let the next GPIO assertion wake the poll loop after a release.
-         * Back off if the line is still high without an active contact so
-         * repeated reads cannot consume reports before the next scan. */
+        /* Sample up to ~240 Hz during active touch/drag (4 ms) so 120 Hz
+         * UI swipes and fast taps stay crisp without hogging CPU. */
         if (points)
-            IOSleep(10);
+            IOSleep(4);
         else if (pin_in(pin))
-            IOSleep(10);
+            IOSleep(4);
     }
 }
 
@@ -871,15 +883,13 @@ static int nvt_poll(struct lk_touch_frame *out)
 {
     if (!out || !touch.ready)
         return 0;
-    unsigned seq = __atomic_load_n(&touch.frame_seq, __ATOMIC_ACQUIRE);
-    if (seq == touch.frame_seen)
+    unsigned tail = touch.ring_tail;
+    unsigned head = __atomic_load_n(&touch.ring_head, __ATOMIC_ACQUIRE);
+    if (tail == head)
         return 0;
-    touch.frame_seen = seq;
-    out->mask = touch.frame_mask;
-    for (unsigned i = 0; i < 10; ++i) {
-        out->x[i] = touch.frame_x[i];
-        out->y[i] = touch.frame_y[i];
-    }
+    *out = touch.ring[tail & (NVT_RING_SIZE - 1U)];
+    __atomic_store_n(&touch.ring_tail, tail + 1U, __ATOMIC_RELEASE);
+    touch.frame_seen = __atomic_load_n(&touch.frame_seq, __ATOMIC_RELAXED);
     return 1;
 }
 
