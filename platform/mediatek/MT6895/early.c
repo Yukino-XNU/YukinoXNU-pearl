@@ -57,6 +57,14 @@ __attribute__((weak)) int lk_device_xnu_scp(struct lk_adt_writer *w,
     return 0;
 }
 
+__attribute__((weak)) int lk_device_xnu_modem(struct lk_adt_writer *w,
+                                            const struct lk_xnu_environment *env)
+{
+    (void)w;
+    (void)env;
+    return 0;
+}
+
 /* pearl's bootloader leaves apuart0 initialized (the live FDT names
  * serial@11001000 and the stock cmdline keeps 8250.nr_uarts=4). This is the
  * only log channel claimed before display handoff is verified. */
@@ -280,7 +288,8 @@ static int mt6895_xnu_describe(struct lk_adt_writer *w, const struct lk_xnu_envi
         lk_adt_end(w)) return -1;
     return mt6895_xnu_describe_serial(w, env->tree) ||
         lk_device_xnu_touch(w, env) || lk_device_xnu_power(w, env) ||
-        lk_device_xnu_wifi(w, env) || lk_device_xnu_gpu(w, env) || lk_device_xnu_scp(w, env);
+        lk_device_xnu_wifi(w, env) || lk_device_xnu_gpu(w, env) ||
+        lk_device_xnu_scp(w, env) || lk_device_xnu_modem(w, env);
 }
 
 static int mt6895_xnu_resources(const struct lk_fdt *tree, struct lk_xnu_io *io)

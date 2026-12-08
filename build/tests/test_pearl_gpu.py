@@ -236,7 +236,7 @@ class PearlGpuTests(unittest.TestCase):
 #include <sys/types.h>
 static jmp_buf panic_target;
 static int storage_failure, at;
-static char calls[8];
+static char calls[16];
 int yukino_storage_rootdev(dev_t *root)
 {
     calls[at++] = 'R';
@@ -249,6 +249,7 @@ void pearl_cpufreq_lock_max(void) { calls[at++] = 'L'; }
 void pearl_gpu_probe_start(void) { calls[at++] = 'G'; }
 void pearl_mali610_init(void) { calls[at++] = 'M'; }
 void pearl_scp_probe_start(void) { calls[at++] = 'S'; }
+void pearl_modem_probe(void) { calls[at++] = 'D'; }
 #define OSSafeReleaseNULL(p) ((p) = NULL)
 #define panic(...) longjmp(panic_target, 1)
 #define IOLog(...) ((void)0)
@@ -284,7 +285,7 @@ int main(void)
     memset(calls, 0, sizeof(calls));
     storage_failure = 0;
     assert(native_root("yukino0") == 0);
-    assert(at == 7 && !strcmp(calls, "RUCLGMS"));
+    assert(at == 8 && !strcmp(calls, "RUCLGMSD"));
     return 0;
 }
 '''

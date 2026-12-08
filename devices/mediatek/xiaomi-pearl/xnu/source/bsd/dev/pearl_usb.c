@@ -4208,6 +4208,15 @@ shell_execute(char *line)
         shell_printf(error ? "ERR %d\n" : "OK\n", error);
         return error;
     }
+    if (!strcmp(line, "modem") || !strncmp(line, "modem ", 6)) {
+        extern void pearl_modem_shell(const char *, void (*)(const char *)) __attribute__((weak));
+        if (pearl_modem_shell) {
+            pearl_modem_shell(line[5] ? line + 6 : "", shell_puts);
+            return 0;
+        }
+        shell_puts("ERR nomodem\n");
+        return ENODEV;
+    }
     shell_puts("ERR unknown\n");
     return EINVAL;
 }

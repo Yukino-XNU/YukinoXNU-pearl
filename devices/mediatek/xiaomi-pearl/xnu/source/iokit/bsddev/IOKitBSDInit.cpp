@@ -807,6 +807,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		extern void pearl_gpu_probe_start(void);
 		extern void pearl_mali610_init(void);
 		extern void pearl_scp_probe_start(void);
+		extern void pearl_modem_probe(void);
 		OSSafeReleaseNULL(matching);
 		int error=yukino_storage_rootdev(root);
 		if (error) panic("YukinoXNU: block root unavailable: %d",error);
@@ -816,6 +817,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 		pearl_gpu_probe_start();
 		pearl_mali610_init();
 		pearl_scp_probe_start();
+		pearl_modem_probe();
 		strlcpy(rootName,"yukino0",rootNameSize);
 		IOLog("BSD root: %s, major %d, minor %d\n",rootName,major(*root),minor(*root));
 		*oflags=0;

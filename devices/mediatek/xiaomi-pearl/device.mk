@@ -98,6 +98,12 @@ XNU_DEVICE_SOURCES += application/include/lk/pearl_scp.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_sensors.h
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/sensor_values.c
 XNU_DEVICE_SOURCES += application/hid/pearl_sensors.cpp
+# Native MT6895 MD1 CCCI/CCIF/RPC/FS/AT/MIPC + DPMAIF v3 driver.
+XNU_DEVICE_SOURCES += application/include/lk/pearl_modem.h
+XNU_DEVICE_SOURCES += application/include/lk/pearl_modem_proto.h
+XNU_DEVICE_SOURCES += application/modem/pearl_modem_proto.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_modem.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_modem_dpmaif.c
 # Read-only MT6895 CPU frequency-domain snapshot.
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_cpufreq.c
 # Opt-in MT6895 GPU snapshot and GPUEB power handshake.
@@ -160,6 +166,8 @@ DEVICE_SOURCES += application/wifi/pearl_memory.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/gpu.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/scp.c
 DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/scp_protocol.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/modem.c
+DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/modem_protocol.c
 
 # Lets application/main.c call the Pearl-only touch preload.
 PLATFORM_FLAGS += -DDEVICE_XIAOMI_PEARL=1
