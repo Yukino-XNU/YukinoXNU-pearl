@@ -2,6 +2,9 @@
  * driver. Format: kernel.org/doc/html/latest/filesystems/ext4/ . */
 #include <lk/ext4.h>
 #include <lk/endian.h>
+#define EXT4_INCOMPAT_ENCRYPT 0x10000U
+#define EXT4_INODE_ENCRYPT   0x00800U
+
 static unsigned u16(const unsigned char *p){return p[0]|(unsigned)p[1]<<8;}
 static unsigned crc(unsigned v,const void *data,unsigned size)
 {
@@ -34,9 +37,10 @@ int lk_ext4_open(struct lk_ext4 *f,const struct lk_ext4_io *io)
     unsigned log=lk_read_le32(s+24);if(log>2 || lk_read_le32(s+28)!=log)return LK_BLOCK_UNSUPPORTED;
     f->block_size=1024U<<log;f->first_data=lk_read_le32(s+20);
     f->incompat=lk_read_le32(s+96);unsigned ro=lk_read_le32(s+100);
-    /* FILETYPE, RECOVER (reported, never replayed), EXTENTS, 64BIT,
-     * FLEX_BG, CSUM_SEED, LARGEDIR. Reject META_BG, inline and encryption. */
-    if(f->incompat&~(2U|4U|0x40U|0x80U|0x200U|0x2000U|0x4000U) || ro&0x200U)return LK_BLOCK_UNSUPPORTED;
+    /* The ENCRYPT feature permits encrypted inodes. Plaintext files remain
+     * readable when inode() accepts the file and every directory in its path. */
+    if(f->incompat&~(2U|4U|0x40U|0x80U|0x200U|0x2000U|0x4000U|EXT4_INCOMPAT_ENCRYPT) ||
+       ro&0x200U)return LK_BLOCK_UNSUPPORTED;
     f->needs_recovery=!!(f->incompat&4U) || !(u16(s+58)&1U);
     if(u16(s+58)&2U)return LK_BLOCK_IO;
     f->metadata_csum=!!(ro&0x400U);
@@ -83,7 +87,7 @@ static int inode(struct lk_ext4 *f,unsigned ino,struct inode *out)
     struct inode i={.mode=u16(s),.flags=lk_read_le32(s+32),.seed=seed,
         .size=lk_read_le32(s+4)|(lk_u64)lk_read_le32(s+108)<<32};
     if((i.mode&0xf000)!=0x4000 && (i.mode&0xf000)!=0x8000)return LK_BLOCK_UNSUPPORTED;
-    if(i.flags&(4U|0x800U|0x10000000U))return LK_BLOCK_UNSUPPORTED;
+    if(i.flags&(4U|EXT4_INODE_ENCRYPT|0x10000000U))return LK_BLOCK_UNSUPPORTED;
     for(unsigned n=0;n<60;++n)i.map[n]=s[40+n];
     *out=i;return 0;
 }
@@ -165,6 +169,34 @@ static int lookup(struct lk_ext4 *f,const struct inode *dir,const char *name,uns
     if(!result)return LK_BLOCK_NOT_FOUND;
     *found=result;return 0;
 }
+static int resolve_inode(struct lk_ext4 *f,const char *path,struct inode *out)
+{
+    if(!f || !f->io.read || !f->groups || !f->block_size || !path || *path++!='/')
+        return LK_BLOCK_INVALID;
+    struct inode in;
+    int e=inode(f,2,&in);
+    if(e)return e;
+    while(*path=='/')++path;
+    for(unsigned depth=0;*path;++depth){
+        unsigned length=0;
+        while(path[length] && path[length]!='/'){
+            if(length==255)return LK_BLOCK_INVALID;
+            ++length;
+        }
+        if(depth==8 || !length || (length==1 && path[0]=='.') ||
+           (length==2 && path[0]=='.' && path[1]=='.'))
+            return LK_BLOCK_INVALID;
+        unsigned ino;
+        e=lookup(f,&in,path,length,&ino);
+        if(e)return e;
+        e=inode(f,ino,&in);
+        if(e)return e;
+        path+=length;
+        while(*path=='/')++path;
+    }
+    *out=in;
+    return 0;
+}
 int lk_ext4_file(struct lk_ext4 *f,const char *path,void *output,unsigned capacity,unsigned *used)
 {
     if(used)*used=0;
@@ -187,4 +219,79 @@ int lk_ext4_file(struct lk_ext4 *f,const char *path,void *output,unsigned capaci
         e=read_at(f,p*f->block_size,n,out+at);if(e)return e;at+=n;
     }
     *used=(unsigned)in.size;return 0;
+}
+int lk_ext4_stat(struct lk_ext4 *f,const char *path,unsigned *is_dir,unsigned *size)
+{
+    if(is_dir)*is_dir=0;
+    if(size)*size=0;
+    struct inode in;
+    int e=resolve_inode(f,path,&in);
+    if(e)return e;
+    if(is_dir)*is_dir=((in.mode&0xf000)==0x4000)?1U:0U;
+    if(size)*size=(in.size>0xffffffffULL)?0xffffffffU:(unsigned)in.size;
+    return 0;
+}
+int lk_ext4_file_sized(struct lk_ext4 *f,const char *path,void *output,unsigned capacity,unsigned *used)
+{
+    if(used)*used=0;
+    if(!output || !used || capacity>LK_EXT4_FILE_SIZED_MAX)return LK_BLOCK_INVALID;
+    struct inode in;
+    int e=resolve_inode(f,path,&in);
+    if(e)return e;
+    if((in.mode&0xf000)!=0x8000 || in.size>capacity)return LK_BLOCK_UNSUPPORTED;
+    unsigned char *out=output;
+    for(unsigned at=0;at<in.size;){
+        lk_u64 p;e=mapping(f,&in,at/f->block_size,&p);if(e)return e;
+        unsigned n=(unsigned)in.size-at;if(n>f->block_size)n=f->block_size;
+        if(!p){
+            for(unsigned i=0;i<n;++i)out[at+i]=0;
+        }else{
+            e=read_at(f,p*f->block_size,n,out+at);
+            if(e)return e;
+        }
+        at+=n;
+    }
+    *used=(unsigned)in.size;
+    return 0;
+}
+int lk_ext4_list_dir(struct lk_ext4 *f,const char *path,char names[][64],unsigned max_entries,unsigned *count)
+{
+    if(count)*count=0;
+    if(!names || !count || !max_entries)return LK_BLOCK_INVALID;
+    struct inode dir;
+    int e=resolve_inode(f,path,&dir);
+    if(e)return e;
+    if((dir.mode&0xf000)!=0x4000 || !dir.size || dir.size>1024*1024 || dir.size%f->block_size)
+        return LK_BLOCK_UNSUPPORTED;
+    unsigned found=0;
+    for(unsigned n=0;n<dir.size/f->block_size && found<max_entries;++n){
+        lk_u64 physical;e=mapping(f,&dir,n,&physical);if(e)return e;
+        if(!physical)return LK_BLOCK_INVALID;
+        e=block(f,physical);if(e)return e;
+        unsigned char *s=f->scratch;unsigned limit=f->block_size;
+        int index=!!(dir.flags&0x1000U) && ((n==0) || (!lk_read_le32(s) && u16(s+4)==f->block_size));
+        if(index)continue;
+        if(f->metadata_csum){
+            unsigned tail=limit-12;
+            if(lk_read_le32(s+tail) || u16(s+tail+4)!=12 || s[tail+6] || s[tail+7]!=0xde ||
+               crc(dir.seed,s,tail)!=lk_read_le32(s+tail+8))return LK_BLOCK_IO;
+            limit=tail;
+        }
+        for(unsigned at=0;at<limit && found<max_entries;){
+            if(limit-at<8)return LK_BLOCK_INVALID;
+            unsigned ino=lk_read_le32(s+at),rec=u16(s+at+4);
+            unsigned size=f->incompat&2U ? s[at+6]:u16(s+at+6);
+            if(rec<8 || rec%4 || rec>limit-at || size>255 || size>rec-8)return LK_BLOCK_INVALID;
+            if(ino && size>0 && size<64 &&
+               !(size==1 && s[at+8]=='.') &&
+               !(size==2 && s[at+8]=='.' && s[at+9]=='.')){
+                for(unsigned i=0;i<size;++i)names[found][i]=(char)s[at+8+i];
+                names[found][size]=0;
+                ++found;
+            }
+            at+=rec;
+        }
+    }
+    *count=found;
+    return 0;
 }

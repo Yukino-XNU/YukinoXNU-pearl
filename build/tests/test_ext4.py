@@ -55,6 +55,18 @@ class ReadOnlyExt4(unittest.TestCase):
         run("debugfs", "-w", "-f", commands, p)
         self.reader(p, "/APCFG/APRDEB/LAST")
 
+    def test_plaintext_on_encryption_capable_volume(self):
+        image = self.image("encrypt-feature.img", 4096, ("-O", "encrypt"))
+        self.reader(image)
+        for name in ("/APCFG", "/APCFG/APRDEB/WIFI"):
+            with self.subTest(encrypted=name):
+                flagged = OUT / ("encrypted-" + name.rsplit("/", 1)[-1] + ".img")
+                shutil.copyfile(image, flagged)
+                report = run("debugfs", "-R", f"stat {name}", image).stdout
+                flags = int(re.search(r"Flags: (0x[0-9a-f]+)", report)[1], 16)
+                run("debugfs", "-w", "-R", f"set_inode_field {name} flags {flags | 0x800:#x}", flagged)
+                self.reader(flagged, expected="reject")
+
     def test_checksums_features_and_truncation(self):
         p = self.image("original.img", 4096)
         image = p.read_bytes()
