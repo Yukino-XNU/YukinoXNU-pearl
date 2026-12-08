@@ -33,6 +33,9 @@ int main(void) {
     strcpy(args.command_line,"-v debug=0x9 yukino-usb=2");
     assert(!lk_xnu_patch_options(&boot,LK_PEARL_USB_DEBUG));
     assert(!strcmp(args.command_line,"-v debug=0x88 yukino-usb=2 -usb-both"));
+    strcpy(args.command_line,"-v debug=0x88 yukino-usb=2 -usb-both");
+    assert(!lk_xnu_patch_options(&boot,LK_PEARL_USB_DEBUG));
+    assert(!strcmp(args.command_line,"-v debug=0x88 yukino-usb=2 -usb-both"));
     const char tail[]=" -v debug=0x9 yukino-usb=2 yukino-watchdog-test=1";
     memset(args.command_line, 'x', 593 - strlen(tail));
     strcpy(args.command_line + 593 - strlen(tail),tail);

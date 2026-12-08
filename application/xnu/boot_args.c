@@ -125,7 +125,7 @@ int lk_xnu_patch_options(struct lk_xnu_boot *boot, int usb_mode)
             prefix_word(word, length, "kdp_match_name=", 15)))
             continue;
         if ((length == 2 && prefix_word(word, length, "-v", 2)) ||
-            (length == 9 && prefix_word(word, length, "debug=0x9", 9)) ||
+            (length >= 6 && prefix_word(word, length, "debug=", 6)) ||
             (length >= 11 && prefix_word(word, length, "yukino-usb=", 11)) ||
             (length == 10 && prefix_word(word, length, "-usb-apple", 10)) ||
             (length == 9 && prefix_word(word, length, "-usb-both", 9)) ||
