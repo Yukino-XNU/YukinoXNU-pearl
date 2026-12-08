@@ -92,6 +92,19 @@ int main(){
  assert(lines[0]=="Pearl Metal phase-gap: lost=20 next=21");
  assert(lines[1].find("i=21 t=12000 ")!=std::string::npos);
 
+ // Sparse diagnostics sample the newest frames, including long sessions.
+ fill(1000);cursor=2;
+ assert(pearl_metal_phase_recent(&cursor,gTimelineCount,read_timeline,log_line,nullptr)==10);
+ assert(cursor==1000 && reads==2 && lines.size()==11);
+ assert(lines[0]=="Pearl Metal phase-sample: omitted=988 next=991");
+ assert(lines[1].find("i=991 ")!=std::string::npos);
+ assert(lines[10].find("i=1000 ")!=std::string::npos);
+ lines.clear();reads=0;
+ assert(!pearl_metal_phase_recent(&cursor,gTimelineCount,read_timeline,log_line,nullptr));
+ assert(lines.empty() && reads==1);
+ assert(!pearl_metal_phase_recent(&cursor,0,read_timeline,log_line,nullptr));
+ assert(reads==1 && cursor==1000);
+
  // Missing timestamps stay missing; zero duration is not silently relabelled.
  fill(1);gTimeline[0].gpuUs=0;gTimeline[0].scheduledUs=-1;
  gTimeline[0].cpuAtReplay=-1;gTimeline[0].cpuAtSubmit=-1;cursor=0;

@@ -20,6 +20,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 #include "NativeBridgeMetalFrontend.h"
 #include "bridge/NativeMetalBridge.h"
@@ -183,7 +184,14 @@ static const char *cacheDirectory(void){
 @interface PearlMetalDevice:_MTLDevice
 -(id)initWithAcceleratorPort:(unsigned)port;
 @end
-static void phaseLog(void *,const char *line){metalLog("%s",line);}
+static void statusLog(const char *format,...) __attribute__((format(printf,1,2)));
+static void statusLog(const char *format,...){
+ char text[PEARL_METAL_LOG_BYTES];
+ va_list args;va_start(args,format);vsnprintf(text,sizeof text,format,args);va_end(args);
+ metalLog("PM[%d] %s",getpid(),text);
+}
+static void phaseLog(void *,const char *line){statusLog("%s",line);}
+extern "C" uint64_t native_bridge_metal_timeline_head(void);
 /* Preserve each runtime reason once: the telemetry's latest-warning slot is
  * overwritten, and sandboxed clients may not leave a readable shadow.log.
  * This uses the existing message table on the status thread, never a draw. */
@@ -195,46 +203,53 @@ static void logRuntimeMessageKinds(size_t *cursor)
   if(!full)break;
   text[sizeof(text)-1]=0;
   const size_t stored=strnlen(text,sizeof(text));
-  metalLog("Pearl Metal kind: i=%u n=%llu full=%lu stored=%lu truncated=%u",
+  statusLog("Pearl Metal kind: i=%u n=%llu full=%lu stored=%lu truncated=%u",
       (unsigned)*cursor,(unsigned long long)count,(unsigned long)full,
       (unsigned long)stored,full>stored);
   for(size_t at=0;at<stored;at+=128)
-   metalLog("Pearl Metal kind: i=%u off=%u %.128s",
+   statusLog("Pearl Metal kind: i=%u off=%u %.128s",
        (unsigned)*cursor,(unsigned)at,text+at);
   ++*cursor;
  }
 }
 static void *statusThread(void *){
- metalLog("Pearl Metal counters: c=committed/failed d=completed p=pipelines x=problems R=render-passes D=draws F=fullscreen-passes M=max-pass-Kpixels C=dispatches B=blits");
- metalLog("Pearl Metal phase units=100us i=retained-record t=commit rep=commit-to-replay sub=submit sch=commit-to-scheduled st=commit-to-GPU gpu=duration ctc=commit-to-callback");
- metalLog("Pearl Metal phase: st/sch=-1 means unavailable; GPU times follow the runtime timestamp mode; each 5s logs at most 10 records plus 2 overrun notices");
+ const char *process=getprogname()?:"?";
+ const bool web=strcmp(process,"backboardd")!=0;
+ statusLog("Pearl Metal telemetry process=%.48s period=5s limit=%s",process,web?"600s":"none");
+ statusLog("Pearl Metal phase units=100us; latest 10 completed records per sample; gpu=0 may mean unavailable");
  uint64_t timelineCursor=0;size_t messageCursor=0;
- for(;;){
+ for(unsigned sample=0;!web || sample<120;++sample){
+  @autoreleasepool{
   sleep(5);
   char text[512]={};
   native_bridge_metal_status(text,sizeof text);
-  metalLog("Pearl Metal status: %.420s",text);
+  statusLog("Pearl Metal status: %.168s",text);
   // Existing frontend counters distinguish completion delay, waits, imported
   // resource lifetime and texture copies without adding work to the draw path.
   char telemetry[8192]={};
   native_bridge_metal_telemetry(telemetry,sizeof telemetry);
-  {struct rusage ru;struct mach_task_basic_info bi;mach_msg_type_number_t bn=MACH_TASK_BASIC_INFO_COUNT;
-   unsigned long long rss=0,vs=0;
-   if(getrusage(RUSAGE_SELF,&ru)==0)rss=(unsigned long long)ru.ru_maxrss;
-   if(task_info(mach_task_self(),MACH_TASK_BASIC_INFO,(task_info_t)&bi,&bn)==KERN_SUCCESS)vs=(unsigned long long)bi.virtual_size;
-   char dbg[96];snprintf(dbg,sizeof dbg,"Pearl Metal mem maxrss=%lluMiB vsize=%lluMiB",rss>>20,vs>>20);
-   metalLog("%s",dbg);}
+  {struct rusage ru={};struct mach_task_basic_info bi={};mach_msg_type_number_t bn=MACH_TASK_BASIC_INFO_COUNT;
+   unsigned long long rss=0,vs=0,resident=0,cpu=0;
+   if(getrusage(RUSAGE_SELF,&ru)==0){rss=(unsigned long long)ru.ru_maxrss;
+    cpu=(unsigned long long)ru.ru_utime.tv_sec*1000000ULL+ru.ru_utime.tv_usec+
+        (unsigned long long)ru.ru_stime.tv_sec*1000000ULL+ru.ru_stime.tv_usec;}
+   if(task_info(mach_task_self(),MACH_TASK_BASIC_INFO,(task_info_t)&bi,&bn)==KERN_SUCCESS){
+    vs=(unsigned long long)bi.virtual_size;resident=(unsigned long long)bi.resident_size;}
+   statusLog("Pearl Metal sample process=%.32s uptime_ms=%llu cpu_us=%llu rss=%lluMiB peak=%lluMiB vsize=%lluMiB",
+    process,(unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000),cpu,resident>>20,rss>>20,vs>>20);}
   unsigned lines=0;
   for(char *line=telemetry;*line && lines<16;){
    char *end=strchr(line,'\n');if(end)*end=0;
    if((line[1]==' ' && strchr("GJNVLWMF",line[0])) || !strncmp(line,"Wb ",3)){
-    metalLog("Pearl Metal detail: %.158s",line);++lines;
+    statusLog("Pearl Metal detail: %.158s",line);++lines;
    }
    if(!end)break;
    line=end+1;
   }
   logRuntimeMessageKinds(&messageCursor);
-  pearl_metal_phase_drain(&timelineCursor,native_bridge_metal_timeline,phaseLog,NULL);
+  pearl_metal_phase_recent(&timelineCursor,native_bridge_metal_timeline_head(),
+      native_bridge_metal_timeline,phaseLog,NULL);
+  }
  }
  return NULL;
 }
@@ -304,7 +319,9 @@ static int inDeviceClearTest(id<MTLDevice> device);
    int clearResult=inDeviceClearTest(device);
    metalLog("Pearl Metal in-device clear result=%d",clearResult);
   }
-  if(device&&compositor){
+  const bool webTelemetry=!strcmp(process,"com.apple.WebKit.GPU")||
+      !strcmp(process,"com.apple.WebKit.WebContent")||!strcmp(process,"MobileSafari");
+  if(device&&(compositor||webTelemetry)){
    static bool statusStarted;
    if(!statusStarted){statusStarted=true;pthread_t thread;if(!pthread_create(&thread,NULL,statusThread,NULL))pthread_detach(thread);}
   }

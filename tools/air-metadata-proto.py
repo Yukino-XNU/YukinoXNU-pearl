@@ -13,6 +13,7 @@ Two-pass structure:
   METADATA_STRINGS record).
 """
 import struct, importlib.util
+from pathlib import Path
 
 def load_bt():
     spec = importlib.util.spec_from_file_location('bt', '/tmp/bt.py')
@@ -225,7 +226,7 @@ def main():
     import sys
     mlib, ll = sys.argv[1], sys.argv[2]
     bt = load_bt()
-    spec2 = importlib.util.spec_from_file_location('mlib', '/home/mytiantian/hackios-xnu-kernel/tools/metallib.py')
+    spec2 = importlib.util.spec_from_file_location('mlib', str(Path(__file__).with_name('metallib.py')))
     m = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(m)
     b, h, fs = m.parse(mlib)
     bc, _ = m.bitcode_of(b, h, fs[0])

@@ -117,6 +117,9 @@ def main():
   wide=Path(tmp)/('wide-'+frontend_source.name)
   run(['patch','--batch','--fuzz=0','-o',wide,staged,ROOT/'build/pearl-metal/0005-telemetry-long-rows.patch'])
   staged=wide
+  recent=Path(tmp)/('recent-'+frontend_source.name)
+  run(['patch','--batch','--fuzz=0','-o',recent,staged,ROOT/'build/pearl-metal/0007-timeline-head.patch'])
+  staged=recent
   staged.replace(frontend_source)
  run(['/usr/bin/clang-23','-target','arm64-apple-ios16.0','-isysroot',sdk,'-O2','-g0','-std=c++17','-nostdinc++','-isystem',sdk/'usr/include/c++/v1','-fobjc-arc','-Wall','-Wextra','-Wno-deprecated-declarations','-Wno-unused-parameter','-Wno-unused-variable','-Wno-unused-function','-Wno-unused-but-set-variable','-I'+str(frontend),'-I'+str(ROOT/'application/include'),'-bundle','-fuse-ld=lld','-B/usr/bin','-Wl,-adhoc_codesign','-Wl,-dead_strip','-Wl,-S','-Wl,-x','-x','objective-c++',ROOT/'build/pearl-metal/Plugin.mm',ROOT/'build/pearl-metal/CoreImageCompat.mm',frontend_source,'-x','none',library,'-lobjc','-lc++','-framework','Foundation','-framework','Metal','-framework','IOKit','-framework','IOSurface','-framework','ImageIO','-framework','CoreGraphics','-o',bundle/'PearlMetal'])
  import plistlib
@@ -129,6 +132,7 @@ def main():
  record['frontend_patch_sha256']=digest(frontend_patch)
  record['frontend_cache_patch_sha256']=digest(frontend_cache_patch)
  record['frontend_source_sha256']=digest(frontend_source)
+ record['frontend_timeline_head_patch_sha256']=digest(ROOT/'build/pearl-metal/0007-timeline-head.patch')
  record['coreimage_adapter_sha256']=digest(ROOT/'build/pearl-metal/CoreImageCompat.mm')
  record['metal_options_sha256']=digest(ROOT/'build/pearl-metal/options.h')
  record['plugin_phase_header_sha256']=digest(ROOT/'build/pearl-metal/phase.h')

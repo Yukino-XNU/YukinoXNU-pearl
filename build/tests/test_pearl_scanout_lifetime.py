@@ -28,9 +28,16 @@ class ScanoutLifetimeTests(unittest.TestCase):
         functions = '\n'.join(method(source, name) for name in (
             'scanoutBusy', 'canStageSpare', 'copyToBack', 'copyToSpare', 'prepareFlip', 'complete',
             'recoverScanout', 'retireFlip', 'scanoutFired', 'vsyncFired', 'free',
-            'updateDisplayPeriod', 'scheduleScanoutPoll', 'pumpPending', 'presentFired',
+            'updateDisplayPeriod', 'scheduleScanoutPoll', 'scheduleVsync', 'pumpPending', 'presentFired', 'copyInput',
         ))
         harness = (ROOT / 'build/tests/pearl_scanout_lifetime_test.cpp').read_text()
+        start = source.index('class PearlPresentEventSource :')
+        at = source.index('{', start) + 1
+        depth = 1
+        while depth:
+            depth += (source[at] == '{') - (source[at] == '}')
+            at += 1
+        harness = harness.replace('ACTUAL_PRESENT_SOURCE', source[start:at] + ';')
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / 'lifetime.cpp').write_text(harness.replace('ACTUAL_FUNCTIONS', functions))

@@ -101,8 +101,8 @@ def screenshot_png(data,width,height,format='rgb565le'):
         return struct.pack('>I',len(payload))+body+struct.pack('>I',zlib.crc32(body))
     return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',width,height,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(rows))+chunk(b'IEND',b'')
 
-def download_screenshot(transact,read_image=None):
-    first=transact('SCREENSHOT')
+def download_screenshot(transact,read_image=None,input_layer=None):
+    first=transact('SCREENSHOT') if input_layer is None else transact('SCREENSHOT',f'input{input_layer}')
     if first.get('state')!='queued' or first.get('format') not in ('rgb565le','rgb888z'):
         raise RuntimeError('screenshot was not queued')
     data=bytearray();metadata=None;deadline=time.monotonic()+90
@@ -148,9 +148,13 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command',choices=['hello','ping','status','reboot','screenshot','diag',
         'bootargs','version','uptime','stat','readfile','flipnow','debugger','sysctl','dispregs','panicdump'],default='status',nargs='?')
-    parser.add_argument('args',nargs='*',help='arguments for STAT, READFILE, SYSCTL or PANICDUMP')
+    parser.add_argument('args',nargs='*',help='arguments for STAT, READFILE, SYSCTL, PANICDUMP or DISPREGS pace')
     parser.add_argument('--output',type=Path,help='PNG destination for screenshot; existing files are refused')
+    parser.add_argument('--input-layer',type=int,choices=range(4),
+                        help='diagnostic screenshot of native BGRA compositor input (may delay presentation)')
     args=parser.parse_args()
+    if args.input_layer is not None and args.command!='screenshot':
+        parser.error('--input-layer requires screenshot')
     device=find_device()
     fd=os.open(device,os.O_RDWR|os.O_CLOEXEC)
     try:
@@ -177,12 +181,13 @@ def main():
         if args.command=='screenshot':
             output=args.output or Path('pearl-screen-'+time.strftime('%Y%m%d-%H%M%S')+'.png')
             if output.exists():raise FileExistsError(output)
-            raw,metadata=download_screenshot(transact,lambda block:transfer(fd,0xc0,0x52,None,index=block,limit=4096))
+            raw,metadata=download_screenshot(transact,lambda block:transfer(fd,0xc0,0x52,None,index=block,limit=4096),args.input_layer)
+            if args.input_layer is not None:metadata['input_layer']=args.input_layer
             png=screenshot_png(raw,metadata['width'],metadata['height'],metadata['format'])
             output.parent.mkdir(parents=True,exist_ok=True)
             with output.open('xb') as capture:capture.write(png)
             print(json.dumps({'device':str(device),'image':str(output.resolve()),**metadata},indent=2))
-        elif args.command in ('stat','readfile','sysctl','panicdump'):
+        elif args.command in ('stat','readfile','sysctl','panicdump','dispregs'):
             if args.command=='readfile' or (args.command=='panicdump' and args.args[:1]==['log']):
                 if len(args.args)!=3:
                     parser.error('expected PATH OFFSET LENGTH or panicdump log OFFSET LENGTH (length 1..128)')
@@ -199,6 +204,8 @@ def main():
                     parser.error('SYSCTL supports hw.memsize')
                 if args.command=='panicdump' and args.args not in ([],['info']):
                     parser.error('PANICDUMP supports info or log OFFSET LENGTH')
+                if args.command=='dispregs' and args.args not in ([],['pace']):
+                    parser.error('DISPREGS supports pace or no arguments')
                 arg=' '.join(args.args)
             reply=transact(args.command.upper(),arg)
             if args.command in ('readfile','panicdump') and 'data' in reply:

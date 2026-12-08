@@ -42,6 +42,7 @@ static unsigned char *shot_pixels,*shot_raw;
 static unsigned shot_ready;
 static volatile unsigned shot_state,shot_worker,shot_generation;
 static unsigned shot_width,shot_height,shot_off,shot_bytes,shot_crc,shot_raw_bytes,shot_raw_crc,shot_tries;
+static unsigned shot_input_layer;
 
 static int watchdog_take(void)
 {
@@ -345,13 +346,19 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
     enum sxnu_control_verb verb=sxnu_control_accept(&control,&frame);
     if(verb==SXNU_CONTROL_VERB_INVALID)return -1;
     const char *status="OK",*detail=" state=ready platform=pearl default=android";
-    unsigned queue=0,queue_shot=0,queue_debugger=0;
+    unsigned queue=0,queue_shot=0,queue_debugger=0,input_layer=0;
     char hello[448];
     if(verb==SXNU_CONTROL_VERB_HELLO){
         snprintf(hello,sizeof(hello)," state=ready last_seq=%u platform=pearl default=android",control.last_seq);
         detail=hello;
     }else if(verb==SXNU_CONTROL_VERB_SCREENSHOT){
-        if(!shot_ready){status="ERR";detail=" state=nohook";}
+        int valid_args = !frame.arg_bytes;
+        if (frame.arg_bytes == 6 && !memcmp(frame.args,"input",5) &&
+            frame.args[5] >= '0' && frame.args[5] <= '3') {
+            valid_args=1;input_layer=(unsigned)(frame.args[5]-'0')+1;
+        }
+        if(!valid_args){status="ERR";detail=" state=args";}
+        else if(!shot_ready){status="ERR";detail=" state=nohook";}
         else if(__atomic_load_n(&reboot_armed,__ATOMIC_ACQUIRE)||
            __atomic_load_n(&shot_state,__ATOMIC_ACQUIRE)==1 ||
            __atomic_load_n(&shot_worker,__ATOMIC_ACQUIRE)){
@@ -447,11 +454,25 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
         }
     }else if(verb==SXNU_CONTROL_VERB_FLIPNOW||verb==SXNU_CONTROL_VERB_DISPREGS){
         struct pearl_display_stats stats;
-        if(pearl_display_stats(&stats)){status="ERR";detail=" state=nodisplay";}
+        char argument[16]={0};
+        if(frame.arg_bytes && (frame.arg_bytes>=sizeof(argument) ||
+           !control_arg_text(&frame,argument,sizeof(argument)) ||
+           verb!=SXNU_CONTROL_VERB_DISPREGS || strcmp(argument,"pace"))){
+            status="ERR";detail=" state=args";
+        }else if(pearl_display_stats(&stats)){status="ERR";detail=" state=nodisplay";}
+        else if(argument[0]){
+            snprintf(hello,sizeof(hello),
+                " state=ready swaps=%llu gpu_waits=%llu cpu_frames=%llu flips=%llu refused=%llu recoveries=%llu vsync=%llu vskip=%llu",
+                (unsigned long long)stats.swaps,(unsigned long long)stats.gpu_waits,
+                (unsigned long long)stats.cpu_frames,(unsigned long long)stats.flips,
+                (unsigned long long)stats.fails,(unsigned long long)stats.recoveries,
+                (unsigned long long)stats.vsync_count,(unsigned long long)stats.vsync_skipped);
+            detail=hello;
+        }
         else{
             uint64_t flips=stats.flips?stats.flips:1;
             snprintf(hello,sizeof(hello),
-                " state=ready flips=%llu refused=%llu recoveries=%llu pending_us=%llu confirm_us=%llu wait_max_us=%llu gen=%llu frames=%llu vblank_copies=%llu fallbacks=%llu drops=%llu overruns=%llu",
+                " state=ready flips=%llu refused=%llu recoveries=%llu pending_us=%llu confirm_us=%llu wait_max_us=%llu gen=%llu frames=%llu vblank_copies=%llu fallbacks=%llu drops=%llu overruns=%llu vsync=%llu vskip=%llu vgap_us=%llu vlate_us=%llu",
                 (unsigned long long)stats.flips,(unsigned long long)stats.fails,
                 (unsigned long long)stats.recoveries,
                 (unsigned long long)(stats.pending_ns/flips/1000),
@@ -462,7 +483,11 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
                 (unsigned long long)stats.vblank_copies,
                 (unsigned long long)stats.vblank_fallbacks,
                 (unsigned long long)stats.vblank_drops,
-                (unsigned long long)stats.vblank_overruns);
+                (unsigned long long)stats.vblank_overruns,
+                (unsigned long long)stats.vsync_count,
+                (unsigned long long)stats.vsync_skipped,
+                (unsigned long long)(stats.vsync_max_gap_ns/1000),
+                (unsigned long long)(stats.vsync_max_late_ns/1000));
             detail=hello;
         }
     }else if(verb!=SXNU_CONTROL_VERB_PING&&verb!=SXNU_CONTROL_VERB_STATUS){
@@ -474,6 +499,7 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
     debugger_pending=queue_debugger;
     if(queue_debugger)debugger_seq=frame.seq;
     if(queue_shot){
+        shot_input_layer=input_layer;
         shot_tries=0;
         __atomic_add_fetch(&shot_generation,1,__ATOMIC_RELEASE);
         __atomic_store_n(&shot_state,1,__ATOMIC_RELEASE);
@@ -539,7 +565,13 @@ static void screenshot_poll(void)
         if(!shot_pixels)shot_pixels=kalloc_data(PEARL_SCREEN_WIRE_BYTES,Z_WAITOK);
         if(!shot_raw)shot_raw=kalloc_data(PEARL_SCREEN_BYTES,Z_WAITOK);
         unsigned width=0,height=0,off=0;
-        int error=shot_pixels&&shot_raw?pearl_screen_capture(shot_raw,PEARL_SCREEN_BYTES,&width,&height,&off):-1;
+        unsigned input_layer=shot_input_layer;
+        int error=-1;
+        if (shot_pixels && shot_raw) {
+            error=input_layer ? pearl_screen_capture_input(shot_raw,PEARL_SCREEN_BYTES,
+                &width,&height,&off,input_layer-1) :
+                pearl_screen_capture(shot_raw,PEARL_SCREEN_BYTES,&width,&height,&off);
+        }
         if(generation==__atomic_load_n(&shot_generation,__ATOMIC_ACQUIRE) &&
            __atomic_load_n(&shot_state,__ATOMIC_ACQUIRE)==1){
             if(!error && width && height && (uint64_t)width*height*3<=PEARL_SCREEN_BYTES){

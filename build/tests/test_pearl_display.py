@@ -29,13 +29,15 @@ class DisplayTests(unittest.TestCase):
         model=r'''
 #include <cassert>
 #include <cstdint>
+#include <lk/fb_vsync.h>
 static uint64_t now;
 static uint64_t mach_absolute_time(){return now;}
 struct Timer {uint64_t deadline;void wakeAtTime(uint64_t value){deadline=value;}};
-struct AppleCLCD {uint64_t fNextVsync,fVsyncInterval;Timer *fVsync;void scheduleVsync(void);};
+struct AppleCLCD {uint64_t fNextVsync,fVsyncInterval;Timer *fVsync;
+ uint64_t fMeasuredPeriodTicks,fVsyncSkipped;void scheduleVsync(void);};
 ACTUAL
 int main(){
- Timer t{};AppleCLCD fb{0,100,&t};fb.scheduleVsync();assert(t.deadline==100);
+ Timer t{};AppleCLCD fb{0,100,&t,0,0};fb.scheduleVsync();assert(t.deadline==100);
  now=120;fb.scheduleVsync();assert(t.deadline==200);
  now=450;fb.scheduleVsync();assert(t.deadline==500);
  now=600;fb.scheduleVsync();assert(t.deadline==700);
@@ -44,7 +46,8 @@ int main(){
 '''
         with tempfile.TemporaryDirectory() as directory:
             p=Path(directory);(p/'timer.cpp').write_text(model.replace('ACTUAL',body))
-            subprocess.run([os.environ.get('HOST_CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror',str(p/'timer.cpp'),'-o',str(p/'timer')],check=True)
+            subprocess.run([os.environ.get('HOST_CXX','c++'),'-std=c++17','-Wall','-Wextra','-Werror',
+                            '-I'+str(ROOT/'application/include'),str(p/'timer.cpp'),'-o',str(p/'timer')],check=True)
             subprocess.run([str(p/'timer')],check=True)
 
     def test_production_hid_frame_uses_selected_viewport(self):

@@ -170,11 +170,12 @@ struct IOExternalMethodDispatch {};struct OSObject {};
 struct mali_gop_in { int x; };union mali_gop_out { int x; };
 struct mali_fence_wait_in { int x; };struct mali_fence_wait_out { int x; };
 static int gLock,scenario;static bool locked,gPoisoned;
-static unsigned calls,sleeps,stats;
+static unsigned calls,sleeps,stats,polls;
 class MaliClient {
  public:
  bool closed=false;
  IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
+ void armTilerPoll(){assert(locked);++polls;}
  IOReturn gopCall(const mali_gop_in &,mali_gop_out *,uint32_t *){return kIOReturnSuccess;}
  IOReturn fenceWait(const mali_fence_wait_in &,mali_fence_wait_out *out){out->x=0;return kIOReturnSuccess;}
  IOReturn dispatch(uint32_t,const uint8_t *,uint32_t,uint8_t *,uint32_t,uint32_t *){
@@ -206,7 +207,7 @@ int main(int argc,char **argv){
  else if(scenario==6)assert(r==kIOReturnNotReady&&calls==10001&&sleeps==10000);
  else if(scenario==7)assert(r==kIOReturnNotAttached&&calls==1&&sleeps==1);
  else assert(r==kIOReturnNotReady&&calls==1&&!sleeps);
- assert(!locked&&stats==1);
+ assert(!locked&&stats==1&&polls==(scenario==0?1U:0U));
  puts("PASS: only a live GROUP_SUBMIT retries slot pressure; poison/discovery/cleanup fail promptly, closure/bound remain safe");
 }
 '''

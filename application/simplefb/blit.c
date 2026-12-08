@@ -259,64 +259,29 @@ static void composite2_run(lk_u32 *target, const lk_u32 *s0, const lk_u32 *s1, u
                 scan += 4;
                 rem -= 4;
             }
-            unsigned pairs = blocks >> 1;
-            if (pairs) {
-                __asm__ volatile(
-                    "movi v2.4s, #255, lsl #24\n"
-                    "1:\n"
-                    "ldp q0, q1, [%[s0]], #32\n"
-                    "orr v0.16b, v0.16b, v2.16b\n"
-                    "orr v1.16b, v1.16b, v2.16b\n"
-                    "stp q0, q1, [%[dst]], #32\n"
-                    "subs %w[n], %w[n], #1\n"
-                    "b.ne 1b\n"
-                    : [s0] "+&r"(s0), [dst] "+&r"(target), [n] "+&r"(pairs)
-                    : : "v0", "v1", "v2", "cc", "memory");
-            }
-            if (blocks & 1U) {
-                __asm__ volatile(
-                    "movi v1.4s, #255, lsl #24\n"
-                    "ldr q0, [%[s0]], #16\n"
-                    "orr v0.16b, v0.16b, v1.16b\n"
-                    "str q0, [%[dst]], #16\n"
-                    : [s0] "+&r"(s0), [dst] "+&r"(target)
-                    : : "v0", "v1", "memory");
-            }
+            unsigned count = blocks;
+            __asm__ volatile(
+                "movi v1.4s, #255, lsl #24\n"
+                "1:\n"
+                "ldr q0, [%[s0]], #16\n"
+                "orr v0.16b, v0.16b, v1.16b\n"
+                "str q0, [%[dst]], #16\n"
+                "subs %w[n], %w[n], #1\n"
+                "b.ne 1b\n"
+                : [s0] "+&r"(s0), [dst] "+&r"(target), [n] "+&r"(count)
+                : : "v0", "v1", "cc", "memory");
             s1 += blocks * 4;
             length -= blocks * 4;
             continue;
         }
         if ((a0 & a1 & a2 & a3) >= 0xff000000U) {
-            unsigned blocks = 1;
-            const lk_u32 *scan = s1 + 4;
-            unsigned rem = length - 4;
-            while (rem >= 4) {
-                if ((scan[0] & scan[1] & scan[2] & scan[3]) < 0xff000000U)
-                    break;
-                ++blocks;
-                scan += 4;
-                rem -= 4;
-            }
-            unsigned pairs = blocks >> 1;
-            if (pairs) {
-                __asm__ volatile(
-                    "1:\n"
-                    "ldp q0, q1, [%[s1]], #32\n"
-                    "stp q0, q1, [%[dst]], #32\n"
-                    "subs %w[n], %w[n], #1\n"
-                    "b.ne 1b\n"
-                    : [s1] "+&r"(s1), [dst] "+&r"(target), [n] "+&r"(pairs)
-                    : : "v0", "v1", "cc", "memory");
-            }
-            if (blocks & 1U) {
-                __asm__ volatile(
-                    "ldr q0, [%[s1]], #16\n"
-                    "str q0, [%[dst]], #16\n"
-                    : [s1] "+&r"(s1), [dst] "+&r"(target)
-                    : : "v0", "memory");
-            }
-            s0 += blocks * 4;
-            length -= blocks * 4;
+            __asm__ volatile(
+                "ldr q0, [%[s1]], #16\n"
+                "str q0, [%[dst]], #16\n"
+                : [s1] "+&r"(s1), [dst] "+&r"(target)
+                : : "v0", "memory");
+            s0 += 4;
+            length -= 4;
             continue;
         }
         lk_u32 tmp[4];

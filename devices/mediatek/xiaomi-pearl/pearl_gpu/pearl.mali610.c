@@ -3127,6 +3127,17 @@ struct cs_output {
 #define kCsConfigDoorbell(x) (((uint32_t)(x) << 8) & 0xff00u)
 #define kCsFatalBit         (1u << 30)
 
+/* CS_FATAL is payload, not an event flag. Firmware publishes a fatal by
+ * toggling CS_ACK.FATAL relative to CS_REQ.FATAL; payload outside that
+ * handshake may be stale, including after a CSG slot has been reused.
+ * Match kbase's handle_queue_exception_event() before latching a permanent
+ * group failure. Real published fatals need no nonzero payload to count. */
+static bool
+mali_cs_fatal_pending(uint32_t request, uint32_t acknowledge)
+{
+	return ((request ^ acknowledge) & kCsFatalBit) != 0u;
+}
+
 /*
  * The two pages the firmware and the driver share for a stream's ring positions.
  * Layout from mali_gpu_csf_registers.h:138-145 (CS_INSERT_LO at 0, CS_EXTRACT at 8) and
@@ -7498,8 +7509,7 @@ mali_uapi_group_unbind_hw_locked(struct mali_uapi_group *grp, bool for_evict)
 		if (qu->active && qu->cs_out != NULL && qu->cs_in != NULL) {
 			FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
 			__asm__ volatile ("dsb sy" ::: "memory");
-			if (qu->cs_out->fatal != 0u ||
-			    ((qu->cs_out->ack ^ qu->cs_in->req) & kCsFatalBit) != 0u) {
+			if (mali_cs_fatal_pending(qu->cs_in->req, qu->cs_out->ack)) {
 				grp->fatal_queues |= (1u << q);
 			}
 		}
@@ -8668,8 +8678,7 @@ pearl_mali610_group_get_state(uint32_t hw_group, uint32_t *out_state,
 		if (grp->hw_bound && qu->active && qu->cs_out != NULL && qu->cs_in != NULL) {
 			FlushPoC_DcacheRegion((vm_offset_t)qu->cs_out, sizeof(*qu->cs_out));
 			__asm__ volatile ("dsb sy" ::: "memory");
-			if (qu->cs_out->fatal != 0u ||
-			    ((qu->cs_out->ack ^ qu->cs_in->req) & kCsFatalBit) != 0u) {
+			if (mali_cs_fatal_pending(qu->cs_in->req, qu->cs_out->ack)) {
 				grp->fatal_queues |= (1u << q);
 				if (diag_q < 0) {
 					diag_q = (int)q;
@@ -9075,8 +9084,7 @@ pearl_mali610_queue_poll(uint32_t hw_group, uint32_t queue_idx,
 
 	struct mali_uvm *vm = mali_uvm_by_id_locked(grp->vm_id);
 	uint32_t as_fs = vm ? mrd(asReg(vm->as_slot, kAsFaultStatus)) : 0u;
-	if (qu->cs_out->fatal != 0u ||
-	    ((qu->cs_out->ack ^ qu->cs_in->req) & kCsFatalBit) != 0u ||
+	if (mali_cs_fatal_pending(qu->cs_in->req, qu->cs_out->ack) ||
 	    (as_fs & 0xffu) != 0u || (mrd(kIntRaw) & 1u) != 0u) {
 		grp->fatal_queues |= qbit;
 		if (vm && (as_fs & 0xffu) != 0u) {

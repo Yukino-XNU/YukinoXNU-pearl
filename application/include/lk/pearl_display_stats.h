@@ -20,6 +20,12 @@ struct pearl_display_stats {
     uint64_t vblank_drops;
     uint64_t vblank_overruns;
     uint64_t max_vblank_wait_ns;
+    uint64_t vsync_count;
+    uint64_t vsync_skipped;
+    uint64_t vsync_max_gap_ns;
+    uint64_t vsync_max_late_ns;
+    uint64_t swaps;
+    uint64_t gpu_waits;
 };
 
 #ifdef __cplusplus

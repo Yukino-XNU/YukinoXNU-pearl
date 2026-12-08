@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 int pearl_screen_capture(unsigned char *,unsigned,unsigned *,unsigned *,unsigned *);
+/* Diagnostic copy of one retained BGRA compositor input at its native size.
+ * Serialized with presentation; unsupported or unfinished inputs return busy.
+ * This capture can delay presentation and is not a frame-pacing measurement. */
+int pearl_screen_capture_input(unsigned char *,unsigned,unsigned *,unsigned *,unsigned *,unsigned);
 #ifdef __cplusplus
 }
 #endif

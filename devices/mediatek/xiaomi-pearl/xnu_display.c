@@ -932,21 +932,6 @@ int pearl_display_gce_init(void *buf_va, lk_u64 buf_pa, lk_u32 buf_bytes,
     (void)read32(&scanout_mappings, 0x14404000ULL, 0x00c, &ovl6_en);
     printf("YukinoXNU: OVL4 sh=%08x en=%08x OVL6 sh=%08x en=%08x\n",
         ovl4_sh, ovl4_en, ovl6_sh, ovl6_en);
-    lk_u32 r0_ints = 0, r0_gmc0 = 0, r0_gmc1 = 0, r0_gmc2 = 0, r0_fifo = 0, r0_flog = 0;
-    lk_u32 o4_g1 = 0, o4_fc = 0, o4_g2 = 0, o4_sta = 0, dsi_sta = 0;
-    (void)read32(&scanout_mappings, 0x14006000ULL, 0x004, &r0_ints);
-    (void)read32(&scanout_mappings, 0x14006000ULL, 0x030, &r0_gmc0);
-    (void)read32(&scanout_mappings, 0x14006000ULL, 0x034, &r0_gmc1);
-    (void)read32(&scanout_mappings, 0x14006000ULL, 0x03c, &r0_gmc2);
-    (void)read32(&scanout_mappings, 0x14006000ULL, 0x040, &r0_fifo);
-    (void)read32(&scanout_mappings, 0x14006000ULL, 0x044, &r0_flog);
-    (void)read32(&scanout_mappings, 0x14004000ULL, 0x0c8, &o4_g1);
-    (void)read32(&scanout_mappings, 0x14004000ULL, 0x0d0, &o4_fc);
-    (void)read32(&scanout_mappings, 0x14004000ULL, 0x1e0, &o4_g2);
-    (void)read32(&scanout_mappings, 0x14004000ULL, 0x008, &o4_sta);
-    (void)read32(&scanout_mappings, PEARL_SCANOUT_DSI_BASE, 0x00c, &dsi_sta);
-    printf("YukinoXNU: RDMA0 ints=%08x gmc=%08x/%08x/%08x fifo=%08x/%08x OVL4 g=%08x/%08x/%08x sta=%08x DSI0 sta=%08x\n",
-        r0_ints, r0_gmc0, r0_gmc1, r0_gmc2, r0_fifo, r0_flog, o4_g1, o4_fc, o4_g2, o4_sta, dsi_sta);
 
     static const lk_u16 probe_events[2] = {
         PEARL_GCE_EVENT_MUTEX0_EOF, PEARL_GCE_EVENT_DSI0_EOF

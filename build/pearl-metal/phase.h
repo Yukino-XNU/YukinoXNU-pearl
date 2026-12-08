@@ -113,3 +113,20 @@ static inline unsigned pearl_metal_phase_drain(uint64_t *cursor,
  }
  return emitted;
 }
+
+// A ten-record heartbeat cannot consume every frame from a busy renderer.
+// Sample the newest records explicitly so a long session never reports old
+// startup timings as the cause of a current slowdown.
+static inline unsigned pearl_metal_phase_recent(uint64_t *cursor,uint64_t head,
+ pearl_metal_timeline_read read_timeline,pearl_metal_phase_log log,void *context){
+ if(!cursor || !read_timeline || !log || head<*cursor)return 0;
+ const uint64_t budget=PEARL_METAL_PHASE_BATCH*PEARL_METAL_PHASE_READS;
+ if(head-*cursor>budget){
+  char line[PEARL_METAL_LOG_BYTES];
+  snprintf(line,sizeof line,"Pearl Metal phase-sample: omitted=%llu next=%llu",
+   (unsigned long long)(head-*cursor-budget),
+   (unsigned long long)(head-budget+1));
+  log(context,line);*cursor=head-budget;
+ }
+ return pearl_metal_phase_drain(cursor,read_timeline,log,context);
+}

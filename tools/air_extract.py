@@ -2,6 +2,7 @@
 """Final AIR reflection extractor: metallib shared module -> name -> (ret, args).
 Linear parse for module records + metadata; direct-jump VST read."""
 import struct, sys, importlib.util
+from pathlib import Path
 spec = importlib.util.spec_from_file_location('bt', '/tmp/bt.py')
 bt = importlib.util.module_from_spec(spec); spec.loader.exec_module(bt)
 
@@ -329,7 +330,7 @@ def truth_from_ll(text):
 
 def main():
     mlib, ll = sys.argv[1], sys.argv[2]
-    spec2 = importlib.util.spec_from_file_location('mlib', '/home/mytiantian/hackios-xnu-kernel/tools/metallib.py')
+    spec2 = importlib.util.spec_from_file_location('mlib', str(Path(__file__).with_name('metallib.py')))
     m = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(m)
     b, h, fs = m.parse(mlib)
     bc, _ = m.bitcode_of(b, h, fs[0])

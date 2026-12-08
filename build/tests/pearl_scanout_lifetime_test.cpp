@@ -2,16 +2,31 @@
 /* Host IOKit boundary model with methods extracted from AppleCLCD. */
 #include <lk/pearl_display_probe.h>
 #include <lk/xnu_frame_refs.h>
+#include <lk/fb_vsync.h>
+#include <lk/pearl_screen.h>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <vector>
 
-enum {YUKINO_FB_SWAP_REC_SIZE=0x46c,YUKINO_FB_LAYERS=4,YUKINO_FB_NOTIFY_VSYNC=5,NSEC_PER_USEC=1000};
+enum {YUKINO_FB_SWAP_REC_SIZE=0x46c,YUKINO_FB_LAYERS=4,YUKINO_FB_NOTIFY_VSYNC=5,NSEC_PER_USEC=1000,YUKINO_FB_FORMAT_BGRA=0x42475241};
+using vm_offset_t=uintptr_t;
+static void FlushPoC_DcacheRegion(vm_offset_t,size_t){}
 #define __unused __attribute__((unused))
 struct OSObject {unsigned releases=0;void release(){++releases;}};
 struct IOService:OSObject {void free(){}};
+#define OSDeclareDefaultStructors(name)
+struct IOEventSource:OSObject {
+    using Action=void (*)(OSObject *,...);
+    OSObject *owner=nullptr;Action action=nullptr;bool enabled=true;
+    unsigned wakeups=0;
+    bool init(OSObject *o,Action a){owner=o;action=a;return true;}
+    void signalWorkAvailable(){++wakeups;}
+    virtual bool checkForWork(){return false;}
+    void disable(){enabled=false;}
+};
+ACTUAL_PRESENT_SOURCE
 struct IOLock {unsigned depth=0;};
 static void IOLockLock(IOLock *l){assert(l && !l->depth);++l->depth;}
 static void IOLockUnlock(IOLock *l){assert(l && l->depth==1);--l->depth;}
@@ -23,14 +38,18 @@ struct IOTimerEventSource:OSObject {
     void setTimeoutUS(uint32_t value){wakeAtTime(value);}
     void cancelTimeout(){++cancelled;}
 };
-struct WorkLoop:OSObject {void removeEventSource(IOTimerEventSource *){}};
+struct WorkLoop:OSObject {void removeEventSource(OSObject *){}};
 using IOWorkLoop = WorkLoop;
 struct Clients:OSObject {unsigned getCount(){return 0;}OSObject *getObject(unsigned){return nullptr;}};
 struct IOMobileFramebufferUserClient {void notify(unsigned,const uint64_t *,unsigned){}};
 struct YukinoSurface:OSObject {
     uintptr_t pixels;unsigned refs=1,displayUse=0,id=0;bool heap=false;
+    uint32_t width=0,height=0,bytesPerRow=0,offset=0,pixelFormat=YUKINO_FB_FORMAT_BGRA,allocSize=0;
+    unsigned planeCount=0,bytesPerElement=4,elementWidth=1,elementHeight=1;
+    uint64_t maliSeq=0;bool ready=true;
     explicit YukinoSurface(uintptr_t p=0):pixels(p){}
     uintptr_t kernelAddress(){return pixels;}
+    bool gpuReady(){return ready;}
     void retain(){assert(refs);++refs;}
     void beginDisplayUse(){++displayUse;}
     void endDisplayUse(){assert(displayUse);--displayUse;}
@@ -88,9 +107,11 @@ struct AppleCLCD:IOService {
     YukinoSurface *fScanout=nullptr,*fBack=nullptr,*fSpare=nullptr,*fCool=nullptr,*fSurface=nullptr;
     Buffer *fScaled=nullptr,*fComposition=nullptr;
     IOLock *fLock=nullptr;Clients *fClients=nullptr;WorkLoop *fWorkLoop=nullptr,*fVsyncWorkLoop=nullptr;
-    IOTimerEventSource *fVsync=nullptr,*fScanoutTimer=nullptr,*fPresentTimer=nullptr;
+    IOTimerEventSource *fVsync=nullptr,*fScanoutTimer=nullptr;
+    PearlPresentEventSource *fPresentEvent=nullptr;
     uint32_t fPanelPeriodUs=0,fRequestedHz=0;
     uint64_t fVsyncInterval=0,fNextVsync=0;
+    uint64_t fLastVsync=0,fVsyncSkipped=0,fVsyncMaxGap=0,fVsyncMaxLate=0;
     bool fPageFlip=true,fPageFlipCandidate=true,fPageFlipProbed=true,fFlipPending=false,fSpareReady=false;
     bool fScanoutRecovering=false,fScanoutQuarantined=false,fPowerOff=false,fConsolePaused=false;
     bool fDirty=false,fContentDirty=false,fTouchDebug=false;
@@ -121,10 +142,11 @@ struct AppleCLCD:IOService {
     void free(void);
     static void scanoutFired(OSObject *,IOTimerEventSource *);
     static void vsyncFired(OSObject *,IOTimerEventSource *);
-    static void presentFired(OSObject *,IOTimerEventSource *);
+    static void presentFired(OSObject *,PearlPresentEventSource *);
     void pumpPending(void);
     void updateDisplayPeriod(uint32_t);
-    void scheduleVsync(){fVsync->wakeAtTime(clock_now+16667);}
+    bool copyInput(unsigned char *,unsigned,unsigned *,unsigned *,unsigned *,unsigned);
+    void scheduleVsync();
     bool touchOverlay(){return false;}
     void copyToScanout(const ScanoutFrame &,bool){assert(!scanoutBusy());assert(false && "unexpected fallback copy");}
     void present(const uint8_t *rec,const YukinoFrameRefs<YukinoSurface,YUKINO_FB_LAYERS> &frame){
@@ -140,7 +162,8 @@ ACTUAL_FUNCTIONS
 struct Fixture {
     std::vector<unsigned char> front,back,source;
     YukinoSurface frontSurface,backSurface;
-    IOLock lock;Clients clients;WorkLoop workloop;IOTimerEventSource vsync,timer,presenter;
+    IOLock lock;Clients clients;WorkLoop workloop;IOTimerEventSource vsync,timer;
+    PearlPresentEventSource presenter{};
     AppleCLCD fb;
     Fixture():front(4352U*2460U,0x11),back(front.size(),0xa5),source(front.size(),0x42),
         frontSurface((uintptr_t)front.data()),backSurface((uintptr_t)back.data()) {
@@ -149,7 +172,7 @@ struct Fixture {
         fb.fPixels=(uintptr_t)front.data();fb.fBackPixels=(uintptr_t)back.data();
         fb.fActiveBytes=fb.fBackBytes=fb.fBackStoreSize=front.size();fb.fBackStore=back.data();
         fb.fScanout=&frontSurface;fb.fBack=&backSurface;fb.fLock=&lock;fb.fClients=&clients;
-        fb.fWorkLoop=&workloop;fb.fVsync=&vsync;fb.fScanoutTimer=&timer;fb.fPresentTimer=&presenter;
+        fb.fWorkLoop=&workloop;fb.fVsync=&vsync;fb.fScanoutTimer=&timer;fb.fPresentEvent=&presenter;
         screenCapturePixels=fb.fPixels;
     }
     AppleCLCD::ScanoutFrame frame(unsigned id=10){return {(uintptr_t)source.data(),4352,id,1,2,3};}
@@ -170,6 +193,61 @@ struct Fixture {
 
 int main()
 {
+    {
+        /* Capture native producer pixels before scaling, respecting source
+         * offsets/row padding, bounded output and incomplete GPU producers. */
+        Fixture f;f.queued(88);auto *source=f.fb.fPendingSurface[0];
+        unsigned char native[24]={0xee,0xee,0xee,0xee,3,2,1,255,6,5,4,255,
+            0xaa,0xaa,0xaa,0xaa,9,8,7,255,12,11,10,255};
+        source->pixels=(uintptr_t)native;source->width=2;source->height=2;
+        source->bytesPerRow=12;source->offset=4;source->allocSize=sizeof(native);
+        unsigned char out[15];memset(out,0xdd,sizeof(out));unsigned w=0,h=0,off=0;
+        assert(f.fb.copyInput(out,12,&w,&h,&off,0) && w==2 && h==2 && !off);
+        for(unsigned i=0;i<12;++i)assert(out[i]==i+1);
+        assert(out[12]==0xdd && source->displayUse==1 && source->refs==1);
+        assert(!f.fb.copyInput(out,11,&w,&h,&off,0));
+        assert(!f.fb.copyInput(out,sizeof(out),&w,&h,&off,4));
+        source->ready=false;assert(!f.fb.copyInput(out,sizeof(out),&w,&h,&off,0));
+        source->ready=true;source->allocSize=23;
+        assert(!f.fb.copyInput(out,sizeof(out),&w,&h,&off,0));
+        f.fb.free();
+    }
+    {
+        /* An EOF poll can be delayed by composition. It must not move the
+         * independent notification clock or discard a deadline 0.1 ms away. */
+        Fixture f;auto &fb=f.fb;
+        fb.fVsyncInterval=8334;fb.fNextVsync=10000;clock_now=18234;
+        fb.fLastEofMach=18000;
+        fb.scheduleVsync();
+        assert(f.vsync.deadline==18334 && !fb.fVsyncSkipped);
+        clock_now=43000;fb.scheduleVsync();
+        assert(f.vsync.deadline==43336 && fb.fVsyncSkipped==2);
+        fb.free();
+    }
+    {
+        /* Notifications must continue while presentation is queued on its
+         * own workloop, including non-page-flip startup and display-off. */
+        Fixture f;auto &fb=f.fb;
+        WorkLoop notificationLoop;
+        fb.fVsyncWorkLoop=&notificationLoop;fb.fPageFlip=false;
+        fb.fVsyncInterval=8334;fb.fNextVsync=10000;f.queued(90);
+        clock_now=10000;AppleCLCD::vsyncFired(&fb,&f.vsync);
+        assert(!present_calls && fb.fDirty && f.presenter.wakeups==1);
+        AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(present_calls==1 && last_present==90 && !fb.fDirty);
+        fb.fPowerOff=true;f.queued(91);clock_now=18334;
+        AppleCLCD::vsyncFired(&fb,&f.vsync);
+        assert(fb.fFadeStep==0 && fb.fDirty && fb.fVsyncCount==2);
+        AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(fb.fFadeStep==1 && fb.fCompleted==91);
+        AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(fb.fFadeStep==1); /* only one fade step per VSync */
+        fb.fPowerOff=false;clock_now=26668;
+        AppleCLCD::vsyncFired(&fb,&f.vsync);
+        AppleCLCD::presentFired(&fb,&f.presenter);
+        assert(present_calls==2 && last_present==91);
+        fb.free();assert(notificationLoop.releases==1 && f.vsync.cancelled==1);
+    }
     {
         Fixture f;auto &fb=f.fb;
         assert(fb.prepareFlip(f.frame()) && fb.scanoutBusy());
@@ -192,7 +270,7 @@ int main()
         f.observed();AppleCLCD::scanoutFired(&fb,&f.timer);
         assert(!fb.scanoutBusy() && fb.fActivePhys==fb.fBackStorePhys && fb.fBackPhys==fb.fPhys);
         assert(fb.fCompleted==10 && fb.fFlips==1 && screenCapturePixels==(uintptr_t)f.back.data());
-        assert(f.presenter.armed==1);
+        assert(f.presenter.wakeups==1);
         AppleCLCD::presentFired(&fb,&f.presenter);
         assert(present_calls==1 && last_present==13 && !fb.fDirty);
         assert(latest->displayUse==1 && latest->refs==1);

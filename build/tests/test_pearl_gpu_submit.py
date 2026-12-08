@@ -14,7 +14,9 @@ def wrapper_model(source):
     start = source.index('int\npearl_mali610_queue_submit(')
     end = source.index('\nint\npearl_mali610_queue_poll(', start)
     body = source[start:end]
-    registers = body[body.index('\tuint64_t addr_reg ='):body.index('\n\t/* Ensure space')]
+    # Slot binding precedes ring allocation; it is outside the CS encoding
+    # fixture, which supplies its own queue and VM-independent instruction map.
+    registers = body[body.index('\tuint64_t addr_reg ='):body.index('\n\t/* Ensure this group')]
     commands = body[body.index('\tuint64_t sync_va ='):body.index('\n\tuint32_t ring_off =')]
     flags = re.findall(r'^static unsigned gMali(?:SelfSync|NoWait|CallImm)[^;]*;', source, re.M)
     model = (ROOT / 'build/tests/pearl_gpu_submit_test.cpp').read_text()

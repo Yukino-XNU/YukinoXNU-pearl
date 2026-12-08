@@ -96,11 +96,20 @@ int pearl_wifi_log(const char *fmt,...){(void)fmt;return 0;}
 void pearl_usb_console_write(const char *p,int n){(void)p;(void)n;assert(0);}
 unsigned long long pearl_wifi_progress_get(void){return 0x0000000718000120ULL;}
 void pearl_ui_inventory_start(void){}
-int pearl_display_stats(struct pearl_display_stats *out){(void)out;return -1;}
+static int display_available;
+int pearl_display_stats(struct pearl_display_stats *out){
+    if(!display_available)return -1;
+    memset(out,0xff,sizeof(*out));return 0;
+}
 int pearl_screen_capture(unsigned char *out,unsigned capacity,unsigned *w,unsigned *h,unsigned *off){
     ++captures;if(captures==1)return -1;
     assert(capacity>=252);for(unsigned i=0;i<252;++i)out[i]=(unsigned char)i;
     *w=84;*h=1;*off=0;return 0;
+}
+static unsigned input_captures;
+int pearl_screen_capture_input(unsigned char *out,unsigned capacity,unsigned *w,unsigned *h,unsigned *off,unsigned layer){
+    assert(layer==2);++input_captures;
+    return pearl_screen_capture(out,capacity,w,h,off);
 }
 ACTUAL_SOURCE
 static unsigned request(uint64_t session,uint32_t sequence,const char *verb,char *out){
@@ -167,6 +176,10 @@ int main(void){
     unsigned char decoded[252];uLongf decoded_bytes=sizeof(decoded);
     assert(!uncompress(decoded,&decoded_bytes,block,count)&&decoded_bytes==252);
     for(unsigned i=0;i<252;++i)assert(decoded[i]==(unsigned char)i);
+    n=request(session,5,"SCREENSHOT input4",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"state=args")&&!input_captures&&shot_state==2);
+    n=request(session,6,"SCREENSHOT input2",frame);assert(!pearl_cdc_control_request(frame,n)&&shot_state==1);
+    screenshot_poll();assert(input_captures==1&&shot_state==2);
     pearl_cdc_control_reset();session=control.session;
     n=request(session,1,"DEBUGGER",frame);assert(!pearl_cdc_control_request(frame,n));
     assert(strstr((char *)reply,"state=disabled")&&!pearl_cdc_control_take_debugger());
@@ -189,6 +202,12 @@ int main(void){
     assert(strstr((char *)reply,"bytes=4 off=2 len=2 data=0304"));
     n=request(session,9,"PANICDUMP log ffffffffffffffff 1",frame);assert(!pearl_cdc_control_request(frame,n));
     assert(strstr((char *)reply,"state=eof"));
+    display_available=1;
+    n=request(session,10,"DISPREGS pace",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"swaps=18446744073709551615 gpu_waits=18446744073709551615"));
+    assert(strstr((char *)reply,"vskip=18446744073709551615")&&reply_bytes<512);
+    n=request(session,11,"DISPREGS unknown",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"state=args"));
     pearl_cdc_control_reset();session=control.session;
     n=request(session,1,"STATUS",frame);assert(!pearl_cdc_control_request(frame,n));
     n=request(session,2,"PING",frame);assert(!pearl_cdc_control_request(frame,n));

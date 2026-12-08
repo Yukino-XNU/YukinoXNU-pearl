@@ -62,6 +62,7 @@ XNU_COMMON_SOURCES := \
     application/include/lk/xnu_frame_refs.h \
     application/include/lk/xnu_viewport.h \
     application/include/lk/fb_blit.h \
+    application/include/lk/fb_vsync.h \
     application/include/lk/xnu_surface_use.h \
     application/include/lk/xnu_swap.h \
     application/include/lk/xnu_user_memory.h \

@@ -247,6 +247,7 @@ void pearl_usb_probe(void) { calls[at++] = 'U'; }
 void pearl_cpufreq_probe(void) { calls[at++] = 'C'; }
 void pearl_cpufreq_lock_max(void) { calls[at++] = 'L'; }
 void pearl_gpu_probe_start(void) { calls[at++] = 'G'; }
+void pearl_mali610_init(void) { calls[at++] = 'M'; }
 void pearl_scp_probe_start(void) { calls[at++] = 'S'; }
 #define OSSafeReleaseNULL(p) ((p) = NULL)
 #define panic(...) longjmp(panic_target, 1)
@@ -283,7 +284,7 @@ int main(void)
     memset(calls, 0, sizeof(calls));
     storage_failure = 0;
     assert(native_root("yukino0") == 0);
-    assert(at == 6 && !strcmp(calls, "RUCLGS"));
+    assert(at == 7 && !strcmp(calls, "RUCLGMS"));
     return 0;
 }
 '''

@@ -1,0 +1,9 @@
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4867,1 +4867,6 @@
++extern "C" uint64_t native_bridge_metal_timeline_head(void) {
++ std::lock_guard<std::mutex> lock(gCommitLock);
++ return gTimelineCount;
++}
++
+ extern "C" size_t native_bridge_metal_timeline(uint64_t *cursor,char *out,size_t size) {
