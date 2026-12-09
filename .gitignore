@@ -12,11 +12,10 @@ __pycache__/
 .DS_Store
 
 
-# Public documentation site and guides are tracked.
+# Public site and userland guides are tracked; docs stays local.
 !site/**/*.md
 !site/*.md
-!docs/**/*.md
-!docs/*.md
+/docs/
 !ios-userland-hfs/*.md
 !ios-userland-hfs/**/*.md
 

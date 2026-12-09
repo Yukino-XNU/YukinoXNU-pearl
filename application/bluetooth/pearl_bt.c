@@ -2,7 +2,7 @@
  * Bounded MT6637 bring-up using the stock MT6895 BGF/BTIF register contract.
  * Transaction order and CMDBT image cross-checked with hakios-xaga 23cee09c.
  * Copyright (c) 2026 the HakiOS authors (CMDBT reference); see accompanying
- * docs/third-party/hakios-xaga-LICENSE. No Apple controller is fabricated.
+ * LICENSES/hakios-xaga-LICENSE. No Apple controller is fabricated.
  */
 #include <lk/pearl_bluetooth.h>
 #include <string.h>

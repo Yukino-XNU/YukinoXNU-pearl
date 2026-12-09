@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * Copyright (c) 2026 the HakiOS authors. MT6895 CMDBT restore image from
- * hakios-xaga 23cee09c7fd6, connsys.c. License: docs/third-party/hakios-xaga-LICENSE.
+ * hakios-xaga 23cee09c7fd6, connsys.c. License: LICENSES/hakios-xaga-LICENSE.
  * 509 initializers plus the source array's implicit zero tail, 1024 words total. */
 static const lk_u32 pearl_bt_cmdbt[1024]={
 	0x16001040u, 0x16011801u, 0x16100001u, 0x16110000u, 0x31000100u, 0x16000400u, 0x16011805u, 0x16100A00u,
