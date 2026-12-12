@@ -129,3 +129,66 @@ int lk_mt6375_poll(const struct lk_power_bus *b,unsigned a,struct lk_battery_sam
     const struct lk_charge_limits conservative={500,500,500,100,400};
     return lk_mt6375_poll_limits(b,a,s,pumps_off,&conservative);
 }
+
+int lk_mt6375_poll_pearl(const struct lk_power_bus *b,unsigned a,struct lk_battery_sample *s,
+    int pumps_off,const struct lk_charge_limits *limits,unsigned cv_mv,unsigned pd_ma)
+{
+    unsigned ready,state,port,top,input;
+    if(!b || !b->transfer || !s || !limits || limits->input_ma<100 || limits->input_ma>3225 ||
+       limits->input_ma%25 || limits->charge_ma<300 || limits->charge_ma>3150 || limits->charge_ma%50 ||
+       limits->derated_ma<300 || limits->derated_ma>limits->charge_ma || limits->derated_ma%50 ||
+       limits->cool_decic<0 || limits->warm_decic>450 || limits->cool_decic>=limits->warm_decic ||
+       cv_mv<3900 || cv_mv>4450 ||
+       get(b,a,0xe0,&ready) || get(b,a,0x34,&state) ||
+       get(b,a,0x51,&port) || get(b,a,0x20,&top) || get(b,a,0x22,&input))return -1;
+    s->external=(ready&1)!=0;s->charger_state=state&15;s->bc12_port=port&15;
+    s->charger_top=top;s->charger_aicr=input;s->charger_enabled=(top&1)!=0;s->charging=0;
+    s->charge_inhibit=(!s->external ? LK_CHARGE_NO_INPUT:0) |
+        (!pumps_off ? LK_CHARGE_PUMPS:0) |
+        (s->temperature_decic<0 || s->temperature_decic>450 ? LK_CHARGE_TEMPERATURE:0) |
+        (s->voltage_mv<2500 || s->voltage_mv>4480 ? LK_CHARGE_VOLTAGE:0) |
+        (s->charger_state==8 ? LK_CHARGE_FAULT:0) |
+        (s->charger_state==15 || (top&4) ? LK_CHARGE_OTG:0) | (top&64 ? LK_CHARGE_BATFET:0);
+    /* BC1.2: 14=CDP, 15=DCP -> 1500mA; SDP/other USB -> 500mA; Type-C Rp or PD Fixed can raise to 3000mA. */
+    unsigned source=(s->bc12_port==14 || s->bc12_port==15) ? 1500U:500U;
+    if((s->typec_current_ma==1500U || s->typec_current_ma==3000U) && s->typec_current_ma>source)
+        source=s->typec_current_ma;
+    if(pd_ma>=1500U && pd_ma>source)
+        source=pd_ma;
+    if(source>limits->input_ma)source=limits->input_ma;
+    source=(source/25U)*25U;
+    if(source<100U)source=100U;
+    s->input_limit_ma=source;
+    s->charge_limit_ma=limits->charge_ma;
+    if(s->temperature_decic<=limits->cool_decic || s->temperature_decic>=limits->warm_decic ||
+       s->voltage_mv<3400)s->charge_limit_ma=limits->derated_ma;
+    if(s->input_limit_ma<=500U && s->charge_limit_ma>600U)s->charge_limit_ma=600U;
+    if(s->charge_inhibit){
+        int error=lk_mt6375_stop(b,a);
+        if(!error){s->charger_enabled=0;s->charger_top&=~1U;}
+        return error;
+    }
+    unsigned cv,cc,mivr;
+    unsigned desired=2U+(s->input_limit_ma-100U)/25U;
+    unsigned desired_cc=s->charge_limit_ma/50U;
+    unsigned desired_cv=(cv_mv-3900U)/10U;
+    if(get(b,a,0x25,&cv) || get(b,a,0x26,&cc) || get(b,a,0x23,&mivr))return -1;
+    if((input!=desired || (cv&127)!=desired_cv || (cc&63)!=desired_cc || (mivr&127)!=5) &&
+       lk_mt6375_stop(b,a))return -1;
+    if(update(b,a,0x22,0x7f,desired) ||
+       update(b,a,0x22,0x80,0) ||
+       update(b,a,0x23,0x7f,5) ||
+       update(b,a,0x25,0x7f,desired_cv) || update(b,a,0x26,0x3f,desired_cc) ||
+       update(b,a,0x27,0xb0,0x80) || update(b,a,0x28,0xf2,0x22) ||
+       update(b,a,0x2a,0xb,8) || update(b,a,0x20,0xb,3)){
+        (void)lk_mt6375_stop(b,a);return -1;
+    }
+    unsigned wdt;if(get(b,a,0x2a,&wdt))return -1;
+    unsigned char kick[2]={0x2a,(unsigned char)(wdt|4)};
+    if(b->transfer(b->context,a,kick,2,0,0) || get(b,a,0x34,&state) ||
+       get(b,a,0x20,&top) || get(b,a,0x22,&input))return -1;
+    s->charger_state=state&15;
+    s->charger_enabled=(top&1)!=0;s->charger_top=top;s->charger_aicr=input;
+    s->charging=s->charger_enabled && s->charger_state>=2 && s->charger_state<=6;
+    return 0;
+}

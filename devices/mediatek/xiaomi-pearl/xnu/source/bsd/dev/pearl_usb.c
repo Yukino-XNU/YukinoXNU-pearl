@@ -4247,6 +4247,15 @@ shell_execute(char *line)
         shell_puts("ERR nogpufreq\n");
         return ENODEV;
     }
+    if (!strcmp(line, "power") || !strncmp(line, "power ", 6)) {
+        extern void pearl_power_shell(const char *, void (*)(const char *)) __attribute__((weak));
+        if (pearl_power_shell) {
+            pearl_power_shell(line[5] ? line + 6 : "", shell_puts);
+            return 0;
+        }
+        shell_puts("ERR nopower\n");
+        return ENODEV;
+    }
     shell_puts("ERR unknown\n");
     return EINVAL;
 }
