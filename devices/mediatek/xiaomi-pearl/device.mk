@@ -3,6 +3,7 @@ SOC := MT6895
 DEVICE_ALIASES := pearl
 # Shown in bring-up log lines; generic code must not hardcode a model name.
 DEVICE_CODENAME := pearl
+DEVICE_MODEL_NUMBER := 23054RA19C
 # 1080x2460 ~6.6-inch panel: the iOS display node needs a non-zero DPI.
 DISPLAY_DPI := 407
 # Retain the iPhone X's 375-point width/status-bar profile. The 854-point
@@ -65,6 +66,7 @@ XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi.cpp
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_live.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_wifi_power.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_bluetooth.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_bluetooth_bridge.c
 XNU_DEVICE_SOURCES += application/bluetooth/pearl_bt.c
 XNU_DEVICE_SOURCES += application/bluetooth/pearl_bt_cmdbt.h
 XNU_DEVICE_SOURCES += application/include/lk/pearl_bluetooth.h

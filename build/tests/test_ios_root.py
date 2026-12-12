@@ -86,14 +86,22 @@ class FirmwareTests(unittest.TestCase):
         data = node([('name', b'device-tree\0', 0)], [node([
             ('name', b'product\0', 0), ('product-name', b'iPhone X\0', 0),
             ('artwork-scale-factor', b'syscfg/fake\0', 0x80000000),
-            ('wifi-chipset', b'4357\0', 0)])])
+            ('wifi-chipset', b'4357\0', 0),
+            ('product-id', bytes(range(20)), 0)])])
         def der(tag, value):
             length = bytes([len(value)]) if len(value) < 128 else b'\x82'+len(value).to_bytes(2, 'big')
             return bytes([tag])+length+value
         image = self.work/'DeviceTree.im4p'
         image.write_bytes(der(0x30, der(0x16, b'IM4P')+der(0x16, b'dtre')+
                               der(0x16, b'fixture')+der(4, data)))
-        self.assertEqual(identity.product_metadata(image), {'product-name': b'iPhone X\0'})
+        self.assertEqual(identity.product_metadata(image), {'product-name': b'iPhone X\0',
+                                                          'product-id': bytes(range(20))})
+        invalid=node([('name', b'device-tree\0', 0)], [node([
+            ('name', b'product\0', 0), ('product-id', bytes(range(19)), 0)])])
+        image.write_bytes(der(0x30, der(0x16, b'IM4P')+der(0x16, b'dtre')+
+                              der(0x16, b'fixture')+der(4, invalid)))
+        with self.assertRaisesRegex(ValueError, '20 bytes'):
+            identity.product_metadata(image)
         image.write_bytes(image.read_bytes()[:-1])
         with self.assertRaises(ValueError):
             identity.product_metadata(image)

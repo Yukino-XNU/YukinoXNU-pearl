@@ -111,6 +111,10 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         lk_adt_begin(&w, "device-tree") || lk_adt_string(&w, "model", ios_mode(command) ? lk_ios_product:profile->model) ||
         platform_compatible(&w, ios_mode(command) ? lk_ios_board:profile->compatible) ||
         (ios_mode(command) && lk_adt_string(&w,"target-type",lk_ios_target)) ||
+#ifdef LK_DEVICE_MODEL_NUMBER
+        (ios_mode(command) && lk_adt_string(&w,"model-number",LK_DEVICE_MODEL_NUMBER)) ||
+        (ios_mode(command) && lk_adt_string(&w,"regulatory-model-number",LK_DEVICE_MODEL_NUMBER)) ||
+#endif
         (development && lk_adt_string(&w,"serial-number",lk_ios_development_serial)) ||
         lk_adt_begin(&w, "chosen") || lk_adt_string(&w, "boot-args", command) ||
         lk_adt_string(&w, "firmware-version", "YukinoXNU") ||
@@ -195,6 +199,9 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         if(lk_adt_begin(&w,"buttons") || lk_adt_property(&w,"home-button-type",&home,4) ||
            lk_adt_property(&w,"opposed-power-vol-buttons",&opposed,4) || lk_adt_end(&w))return -1;
         if(lk_adt_begin(&w,"product"))return -1;
+        /* MobileGestalt compares this firmware model token before selecting
+         * platform classes. Names/model strings do not replace this input. */
+        if(lk_adt_property(&w,"product-id",lk_ios_product_type,sizeof(lk_ios_product_type)))return -1;
         /* iOS 16 mobileactivationd has a built-in Hactivation short circuit:
          * with these product properties it reports Activated instead of
          * loading/verifying an activation record. This is a development-only

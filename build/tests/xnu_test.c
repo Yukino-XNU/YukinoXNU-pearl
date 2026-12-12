@@ -203,6 +203,14 @@ static void loading(void)
             "/","serial-number",&value,&size);
         if(i)assert(serial);
         else assert(!serial && size==13 && !memcmp(value,"YKN",3));
+        int product=lk_adt_lookup((const void *)(lk_uptr)boot.adt,boot.adt_size,
+            "/product","product-id",&value,&size);
+        if(i==3)assert(product);
+        else {
+            const unsigned char token[]={0xfd,0x07,0x9b,0x29,0x81,0x44,0xa7,0xde,0xb4,0xd7,
+                                         0xc8,0x7f,0xef,0x3e,0xb4,0x74,0xd8,0xf0,0xe7,0xeb};
+            assert(!product && size==sizeof(token) && !memcmp(value,token,sizeof(token)));
+        }
     }
     free(arena);
 }

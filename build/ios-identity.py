@@ -12,7 +12,7 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 HEADER = ROOT/'application/include/lk/ios_identity.h'
 
-# UI compatibility facts only. Do not import Apple MMIO, chipset capabilities,
+# UI facts and the opaque firmware model token only. Do not import Apple MMIO, chipset capabilities,
 # syscfg placeholders, security assertions or activation state into our tree.
 PRODUCT_UI = ('product-name', 'product-description', 'compatible-device-fallback',
               'compatible-app-variant', 'artwork-scale-factor', 'artwork-device-idiom',
@@ -75,13 +75,15 @@ def product_metadata(image):
             values[name] = (size >> 24, data[at:at+length])
             at += padded
         if depth == 1 and values.get('name') == (0, b'product\0'):
-            found.append({k: values[k][1] for k in PRODUCT_UI
+            found.append({k: values[k][1] for k in PRODUCT_UI+('product-id',)
                           if k in values and not values[k][0] and len(values[k][1]) <= 128})
         for _ in range(children):
             at = node(at, depth+1)
         return at
     if node(0, 0) != len(data) or len(found) != 1 or not found[0]:
         raise ValueError('DeviceTree product UI metadata missing')
+    if 'product-id' in found[0] and len(found[0]['product-id']) != 20:
+        raise ValueError('DeviceTree firmware model token must be 20 bytes')
     return found[0]
 
 
@@ -146,10 +148,18 @@ def identity(manifest, pin, product=None):
         lines.append('static const unsigned char lk_ios_development_'+role+'[6] = {'+
                      ', '.join('0x%02x' % b for b in value)+'};')
     if product:
+        if 'product-id' in product:
+            token=product['product-id']
+            if len(token)!=20:raise ValueError('firmware model token must be 20 bytes')
+            lines += ['/* Opaque firmware model compatibility token for MobileGestalt type selection.',
+                      ' * Copied from the pinned DeviceTree; not a chip ID or hardware capability. */',
+                      'static const unsigned char lk_ios_product_type[20] = {'+
+                      ', '.join('0x%02x' % b for b in token)+'};']
         lines += ['/* UI facts from the matching DeviceTree; no Apple hardware resources. */',
                   'static const struct { char name[32]; unsigned char data[128]; unsigned size; }',
                   'lk_ios_product_ui[] = {']
         for name, value in product.items():
+            if name not in PRODUCT_UI:continue
             encoded = ''.join('\\x%02x' % x for x in value)
             lines.append('    {"%s", "%s", %d},' % (name, encoded, len(value)))
         lines += ['};']

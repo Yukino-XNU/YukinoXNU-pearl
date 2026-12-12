@@ -214,6 +214,7 @@ CFLAGS := $(TARGET_FLAGS) $(DIAGNOSTIC_FLAGS) $(PLATFORM_FLAGS) $(DEBUG_FLAGS) \
           -DLK_BUILD_PROFILE='"$(TOOLCHAIN)/$(DIAGNOSTIC)/$(BUILD_MODE)"' -march=armv8-a -ffreestanding -fno-builtin \
           -DLK_SOC_VENDOR='"$(SOC_VENDOR)"' -DLK_SOC_NAME='"$(SOC)"' \
           -DLK_DEVICE_CODENAME='"$(or $(DEVICE_CODENAME),$(DEVICE))"' \
+          $(if $(strip $(DEVICE_MODEL_NUMBER)),-DLK_DEVICE_MODEL_NUMBER='"$(DEVICE_MODEL_NUMBER)"') \
           -fno-stack-protector -fpie -fvisibility=hidden -ffunction-sections -fdata-sections -mgeneral-regs-only -mstrict-align \
           -Wall -Wextra -Werror $(APP_INCLUDE_FLAGS) $(PLATFORM_INCLUDE_FLAGS) -MMD -MP
 

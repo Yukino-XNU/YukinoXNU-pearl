@@ -18,6 +18,9 @@ static const unsigned long long lk_ios_development_id = 0x963ecc0762b044bULL;
 static const char lk_ios_development_serial[] = "YKN0762B044B";
 static const unsigned char lk_ios_development_wifi[6] = {0x2e, 0x6e, 0x10, 0x7b, 0xfa, 0x10};
 static const unsigned char lk_ios_development_bluetooth[6] = {0xe6, 0xac, 0xb7, 0xa9, 0xa9, 0x30};
+/* Opaque firmware model compatibility token for MobileGestalt type selection.
+ * Copied from the pinned DeviceTree; not a chip ID or hardware capability. */
+static const unsigned char lk_ios_product_type[20] = {0xfd, 0x07, 0x9b, 0x29, 0x81, 0x44, 0xa7, 0xde, 0xb4, 0xd7, 0xc8, 0x7f, 0xef, 0x3e, 0xb4, 0x74, 0xd8, 0xf0, 0xe7, 0xeb};
 /* UI facts from the matching DeviceTree; no Apple hardware resources. */
 static const struct { char name[32]; unsigned char data[128]; unsigned size; }
 lk_ios_product_ui[] = {
