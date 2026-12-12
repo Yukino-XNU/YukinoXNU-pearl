@@ -26,6 +26,14 @@ struct pearl_display_stats {
     uint64_t vsync_max_late_ns;
     uint64_t swaps;
     uint64_t gpu_waits;
+    uint64_t blit_jobs;
+    uint64_t blit_ns;
+    uint64_t blit_max_ns;
+    uint64_t blit_tail_ns;
+    uint64_t blit_tail_max_ns;
+    uint64_t flush_ns;
+    uint64_t flush_max_ns;
+    uint64_t blit_slice_max_ns;
 };
 
 #ifdef __cplusplus

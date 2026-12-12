@@ -51,6 +51,7 @@ SOFTWARE.
  */
 #include "lk/xnu_surface.h"
 #include <lk/xnu_surface_use.h>
+#include <lk/xnu_surface_layout.h>
 
 #if defined(YUKINO_EXPERIMENTAL_CLANG)
 #include <IOKit/IOService.h>
@@ -360,7 +361,10 @@ YukinoSurface *yukino_surface_create_buffer(uint32_t width,uint32_t height,
     if(!s)return NULL;
     s->width=width;s->height=height;s->bytesPerRow=bytesPerRow;s->pixelFormat=pixelFormat;
     s->bytesPerElement=4;s->elementWidth=s->elementHeight=1;
-    s->allocSize=(uint32_t)round_page((uint64_t)bytesPerRow*height);
+    uint64_t bytes=(uint64_t)bytesPerRow*height;
+    if(pixelFormat==0x42475241U)
+        bytes=lk_surface_bgra_tile_allocation(width,height,bytesPerRow,0,bytes,YUKINO_SURFACE_MAX_ALLOC);
+    s->allocSize=(uint32_t)round_page(bytes);
     if(yukino_surface_storage(s)!=kIOReturnSuccess){s->release();return NULL;}
     return s;
 }
@@ -472,6 +476,13 @@ yukino_surface_layout(YukinoSurface *s, OSDictionary *props)
 	if (alloc < end) {
 		alloc = end;
 	}
+    /* Only plain, dedicated BGRA surfaces own these spare bytes. Planar and
+     * packed layouts retain their exact allocations. The extra rows are
+     * reported in allocSize so the GPU import can validate its real bound. */
+    if (!s->planeCount && s->pixelFormat==0x42475241U &&
+        s->bytesPerElement==4 && s->elementWidth==1 && s->elementHeight==1)
+        alloc=lk_surface_bgra_tile_allocation(s->width,s->height,s->bytesPerRow,
+            s->offset,alloc,YUKINO_SURFACE_MAX_ALLOC);
 	alloc = round_page(alloc);
 	if (alloc == 0 || alloc > YUKINO_SURFACE_MAX_ALLOC) {
 		return kIOReturnNoMemory;

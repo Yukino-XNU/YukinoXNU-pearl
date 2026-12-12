@@ -12,6 +12,45 @@ import time
 import tty
 
 
+def capture_uptime_window(samples):
+    anchors = [sample for sample in samples
+               if sample['response'].get('verb') == 'UPTIME' and
+               'ns' in sample['response']]
+    if not anchors or not samples:
+        return None
+    anchor = anchors[0]
+    start = int(anchor['response']['ns'])
+    end = start + round((samples[-1]['elapsed'] - anchor['elapsed']) * 1e9)
+    return start, end
+
+
+def phase_in_window(phase, window):
+    if window is None or 't' not in phase or phase.get('ctc', -1) < 0:
+        return False
+    completed_ns = (phase['t'] + phase['ctc']) * 100000
+    return window[0] <= completed_ns <= window[1]
+
+
+def summarize_blit(samples):
+    rows = [sample['response'] for sample in samples if sample.get('arg') == 'blit']
+    if len(rows) < 2:
+        return None
+    first, last = rows[0], rows[-1]
+    delta_jobs = int(last['jobs']) - int(first['jobs'])
+    if delta_jobs <= 0:
+        return {'jobs': 0}
+    return {
+        'jobs': delta_jobs,
+        'avg_blit_ms': (int(last['blit_ns']) - int(first['blit_ns'])) / delta_jobs / 1e6,
+        'avg_tail_ms': (int(last['tail_ns']) - int(first['tail_ns'])) / delta_jobs / 1e6,
+        'avg_flush_work_ms': (int(last['flush_ns']) - int(first['flush_ns'])) / delta_jobs / 1e6,
+        'blit_max_ms': int(last['blit_max_us']) / 1e3,
+        'tail_max_ms': int(last['tail_max_us']) / 1e3,
+        'flush_max_ms': int(last['flush_max_us']) / 1e3,
+        'slice_max_ms': int(last['slice_max_us']) / 1e3,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output-prefix', type=Path, required=True)
@@ -57,7 +96,8 @@ def main():
                     continue
                 index = len(samples)
                 verb = 'UPTIME' if index % 20 == 0 else 'DISPREGS'
-                argument = 'pace' if verb == 'DISPREGS' and index % 2 else ''
+                argument = 'pace' if verb == 'DISPREGS' and index % 3 == 1 else (
+                    'blit' if verb == 'DISPREGS' and index % 3 == 2 else '')
                 seq += 1
                 requested = time.monotonic()
                 control.transfer(control_fd, 0x40, 0x51, control.encode(session, seq, verb, argument))
@@ -90,6 +130,9 @@ def main():
         seconds = last['elapsed'] - first['elapsed']
         summary['average_rates'] = {key: (int(last['response'][key]) - int(first['response'][key])) / seconds
             for key in ('swaps', 'cpu_frames', 'flips', 'vsync', 'gpu_waits', 'refused', 'recoveries', 'vskip')}
+    blit_summary = summarize_blit(samples)
+    if blit_summary is not None:
+        summary['blit'] = blit_summary
     text = paths['serial'].read_text(errors='replace') if paths['serial'].exists() else ''
     # Unread console output may predate this capture by minutes. Only the
     # ordered shell marker establishes which Metal records are current.
@@ -99,6 +142,15 @@ def main():
     # A zero GPU duration is not a measured indication of zero GPU work.
     phases = [{key: int(value) for key, value in re.findall(r'([a-z]+)=(-?[0-9]+)', line)}
         for line in text.splitlines() if 'Pearl Metal phase: i=' in line]
+    # The console marker only orders delivery. Older frontend builds replay
+    # their timeline long after the commit, even in freshly emitted logs.
+    # Compare the completion's CLOCK_UPTIME_RAW with the EP0 uptime clock.
+    window = capture_uptime_window(samples)
+    current = [phase for phase in phases if phase_in_window(phase, window)]
+    summary['phase_uptime_window_ns'] = window
+    summary['phase_records_outside_window'] = len(phases) - len(current)
+    phases = current
+    summary['phase_records'] = len(phases)
     if phases:
         callbacks = sorted(phase['ctc'] / 10 for phase in phases if phase.get('ctc', -1) >= 0)
         summary['phase_records'] = len(phases)
@@ -119,8 +171,10 @@ def main():
             process['name'] = fields.get('process', '?')
             process['samples'].append(fields)
         if 'Pearl Metal phase: i=' in message:
-            process['phase_records'].append(dict((key, int(value))
-                for key, value in re.findall(r'([a-z]+)=(-?[0-9]+)', message)))
+            phase = dict((key, int(value))
+                for key, value in re.findall(r'([a-z]+)=(-?[0-9]+)', message))
+            if phase_in_window(phase, window):
+                process['phase_records'].append(phase)
     for process in processes.values():
         rows = process['samples']
         if len(rows) > 1:

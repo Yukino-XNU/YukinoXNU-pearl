@@ -119,6 +119,10 @@ extern "C" __attribute__((weak)) void yukino_touch_display_power(int on)
 #include <kern/thread.h>
 #include <sys/proc.h>
 
+extern "C" kern_return_t kernel_thread_start_priority(
+    thread_continue_t continuation, void *parameter,
+    integer_t priority, thread_t *new_thread);
+
 /* Last UI-session failure remains visible after a respring in diagnostic
  * builds. Formatting is outside the short shared lock; no device/file I/O
  * runs on the crashing thread. Background daemon loops cannot overwrite it. */
@@ -283,6 +287,8 @@ class AppleCLCD : public IOMobileFramebuffer {
 	uint64_t            fVsyncCount, fLastPumpVsync, fNextVsync, fVsyncInterval;
     uint64_t fLastVsync, fVsyncSkipped, fVsyncMaxGap, fVsyncMaxLate;
     uint64_t fSwaps, fGpuWaits;
+    uint64_t fBlitJobs, fBlitTicks, fBlitMaxTicks, fBlitTailTicks, fBlitTailMaxTicks;
+    uint64_t fFlushWorkTicks, fFlushWorkMaxTicks, fBlitSliceMaxTicks;
     IOTimerEventSource *fScanoutTimer;
     PearlPresentEventSource *fPresentEvent;
     uint32_t fPanelPeriodUs, fRequestedHz;
@@ -304,7 +310,8 @@ class AppleCLCD : public IOMobileFramebuffer {
     bool fScanoutRecovering, fScanoutQuarantined, fPanelRefreshApplied;
     uint32_t fFlipId;
 
-    static constexpr unsigned kBlitWorkersMax = 4;
+    static constexpr unsigned kBlitWorkersMax = 6;
+    static constexpr uint32_t kBlitStripRows = 64;
     struct BlitJob {
         bool isXr10;
         unsigned layerCount;
@@ -318,7 +325,9 @@ class AppleCLCD : public IOMobileFramebuffer {
         uint64_t flushBytes[YUKINO_FB_LAYERS];
         uint32_t flushStride[YUKINO_FB_LAYERS], flushHeight[YUKINO_FB_LAYERS];
         int vx, vy, vw, vh;
+        uint32_t nextRow;
         int32_t changed;
+        uint64_t sliceMaxTicks, flushTicks, flushMaxTicks;
     };
     IOLock   *fBlitLock;
     BlitJob  *fBlitJob;
@@ -328,7 +337,8 @@ class AppleCLCD : public IOMobileFramebuffer {
     static void blitHelperMain(void *param, wait_result_t);
     void startBlitHelpers(void);
     void stopBlitHelpers(void);
-    void runBlitSlice(BlitJob *job, unsigned rank, unsigned total);
+    void runBlitRange(BlitJob *job, int y0, int y1);
+    void runBlitWorker(BlitJob *job);
     bool runParallelBlit(BlitJob *job);
     bool isScanoutPhys(uintptr_t phys) const;
 
@@ -900,6 +910,14 @@ void AppleCLCD::displayStats(struct pearl_display_stats *out)
     absolutetime_to_nanoseconds(fVsyncMaxLate,&out->vsync_max_late_ns);
     out->swaps=fSwaps;
     out->gpu_waits=fGpuWaits;
+    out->blit_jobs=fBlitJobs;
+    absolutetime_to_nanoseconds(fBlitTicks,&out->blit_ns);
+    absolutetime_to_nanoseconds(fBlitMaxTicks,&out->blit_max_ns);
+    absolutetime_to_nanoseconds(fBlitTailTicks,&out->blit_tail_ns);
+    absolutetime_to_nanoseconds(fBlitTailMaxTicks,&out->blit_tail_max_ns);
+    absolutetime_to_nanoseconds(fFlushWorkTicks,&out->flush_ns);
+    absolutetime_to_nanoseconds(fFlushWorkMaxTicks,&out->flush_max_ns);
+    absolutetime_to_nanoseconds(fBlitSliceMaxTicks,&out->blit_slice_max_ns);
     IOLockUnlock(fLock);
 }
 
@@ -968,6 +986,23 @@ void AppleCLCD::publishModes(uint32_t hz)
     OSSafeReleaseNULL(horizontal);
     OSSafeReleaseNULL(vertical);
     OSSafeReleaseNULL(color);
+    if (hz == 120) {
+        /* 20H392 AppleCLCDDisplay::heartbeat_rate reads this dictionary.
+         * Without a published period the heartbeat defaults to 1/60 s.
+         * The fixed-rate path uses Q32 seconds, and the step uses host ticks. */
+        OSDictionary *refresh = OSDictionary::withCapacity(2);
+        if (refresh) {
+            const uint32_t periodQ32 = static_cast<uint32_t>(
+                ((uint64_t)fPanelPeriodUs * (1ULL << 32) + 500000) / 1000000);
+            const uint64_t step = __atomic_load_n(&fVsyncInterval, __ATOMIC_ACQUIRE);
+            fbSetNumber(refresh, "displayMinRefreshInterval", periodQ32);
+            fbSetNumber(refresh, "displayRefreshStepMachTime", step);
+            if (refresh->getCount() == 2 && setProperty("IOMFBDisplayRefresh", refresh))
+                IOLog("YUKINO FB: published IOMFBDisplayRefresh period-q32=%u step=%llu\n",
+                    periodQ32, (unsigned long long)step);
+            refresh->release();
+        }
+    }
 }
 
 void AppleCLCD::updateDisplayPeriod(uint32_t period)
@@ -1273,12 +1308,20 @@ bool AppleCLCD::isScanoutPhys(uintptr_t phys) const
          (fCoolStorePhys && phys == fCoolStorePhys));
 }
 
-void AppleCLCD::runBlitSlice(BlitJob *job, unsigned rank, unsigned total)
+static void fbAtomicMaxU64(uint64_t *slot, uint64_t value)
 {
-    int y0 = (int)((uint64_t)job->dst.height * rank / total);
-    int y1 = (int)((uint64_t)job->dst.height * (rank + 1) / total);
+    uint64_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (value > cur &&
+           !__atomic_compare_exchange_n(slot, &cur, value, true,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        ;
+}
+
+void AppleCLCD::runBlitRange(BlitJob *job, int y0, int y1)
+{
     if (y1 <= y0) return;
     if (job->vh > 0) {
+        uint64_t flushBegin = mach_absolute_time();
         unsigned nflush = job->flushCount;
         if (nflush > YUKINO_FB_LAYERS) nflush = YUKINO_FB_LAYERS;
         for (unsigned li = 0; li < nflush; ++li) {
@@ -1297,6 +1340,9 @@ void AppleCLCD::runBlitSlice(BlitJob *job, unsigned rank, unsigned total)
                     FlushPoC_DcacheRegion((vm_offset_t)(job->flushBase[li] + off0), (size_t)(off1 - off0));
             }
         }
+        uint64_t flushTicks = mach_absolute_time() - flushBegin;
+        __atomic_fetch_add(&job->flushTicks, flushTicks, __ATOMIC_RELAXED);
+        fbAtomicMaxU64(&job->flushMaxTicks, flushTicks);
     }
     int rc;
     if (job->isXr10) {
@@ -1313,22 +1359,41 @@ void AppleCLCD::runBlitSlice(BlitJob *job, unsigned rank, unsigned total)
     if (rc > 0) __atomic_store_n(&job->changed, 1, __ATOMIC_RELEASE);
 }
 
+void AppleCLCD::runBlitWorker(BlitJob *job)
+{
+    uint64_t workerBegin = mach_absolute_time();
+    const uint32_t height = job->dst.height;
+    bool didWork = false;
+    for (;;) {
+        uint32_t y0 = __atomic_fetch_add(&job->nextRow, kBlitStripRows, __ATOMIC_RELAXED);
+        if (y0 >= height) break;
+        uint32_t y1 = y0 + kBlitStripRows;
+        if (y1 > height) y1 = height;
+        runBlitRange(job, (int)y0, (int)y1);
+        didWork = true;
+    }
+    if (didWork) {
+        uint64_t workerTicks = mach_absolute_time() - workerBegin;
+        fbAtomicMaxU64(&job->sliceMaxTicks, workerTicks);
+    }
+}
+
 void AppleCLCD::blitHelperMain(void *param, __unused wait_result_t wres)
 {
     AppleCLCD *fb = static_cast<AppleCLCD *>(param);
     IOLockLock(fb->fBlitLock);
-    unsigned rank = ++fb->fBlitNextRank;
+    ++fb->fBlitNextRank;
     uint32_t seen = fb->fBlitGen;
     IOLockWakeup(fb->fBlitLock, &fb->fBlitNextRank, false);
     for (;;) {
-        while (!fb->fBlitStop && fb->fBlitGen == seen)
+        while (!fb->fBlitStop && (fb->fBlitGen == seen || !fb->fBlitJob))
             IOLockSleep(fb->fBlitLock, &fb->fBlitGen, THREAD_UNINT);
         if (fb->fBlitStop) break;
         seen = fb->fBlitGen;
         BlitJob *job = fb->fBlitJob;
-        unsigned total = fb->fBlitHelpers + 1;
+        ++fb->fBlitBusy;
         IOLockUnlock(fb->fBlitLock);
-        if (job) fb->runBlitSlice(job, rank, total);
+        fb->runBlitWorker(job);
         IOLockLock(fb->fBlitLock);
         if (--fb->fBlitBusy == 0)
             IOLockWakeup(fb->fBlitLock, &fb->fBlitBusy, true);
@@ -1346,7 +1411,7 @@ void AppleCLCD::startBlitHelpers(void)
     IOLockLock(fBlitLock);
     for (unsigned i = 0; i < wanted; ++i) {
         thread_t t = THREAD_NULL;
-        if (kernel_thread_start(&AppleCLCD::blitHelperMain, this, &t) != KERN_SUCCESS) break;
+        if (kernel_thread_start_priority(&AppleCLCD::blitHelperMain, this, 85, &t) != KERN_SUCCESS) break;
         thread_deallocate(t);
         ++fBlitHelpers;
         ++fBlitAlive;
@@ -1357,7 +1422,7 @@ void AppleCLCD::startBlitHelpers(void)
     while (fBlitNextRank != fBlitHelpers)
         IOLockSleep(fBlitLock, &fBlitNextRank, THREAD_UNINT);
     IOLockUnlock(fBlitLock);
-    IOLog("YUKINO FB: parallel blit threads=%u\n", fBlitHelpers + 1);
+    IOLog("YUKINO FB: parallel blit threads=%u strip=%u\n", fBlitHelpers + 1, kBlitStripRows);
 }
 
 void AppleCLCD::stopBlitHelpers(void)
@@ -1365,6 +1430,7 @@ void AppleCLCD::stopBlitHelpers(void)
     if (!fBlitLock) return;
     IOLockLock(fBlitLock);
     fBlitStop = true;
+    fBlitJob = NULL;
     ++fBlitGen;
     IOLockWakeup(fBlitLock, &fBlitGen, false);
     while (fBlitAlive != 0)
@@ -1377,26 +1443,45 @@ void AppleCLCD::stopBlitHelpers(void)
 
 bool AppleCLCD::runParallelBlit(BlitJob *job)
 {
+    uint64_t blitBegin = mach_absolute_time();
+    uint64_t tailTicks = 0;
+    job->nextRow = 0;
     if (job->isXr10)
         lk_fb_xr10_prepare_maps(job->xrW, job->xrH, job->vx, job->vy, job->vw, job->vh,
             job->dst.width, job->dst.height);
     if (!fBlitLock || !fBlitHelpers) {
-        runBlitSlice(job, 0, 1);
-        return __atomic_load_n(&job->changed, __ATOMIC_ACQUIRE) > 0;
+        runBlitWorker(job);
+    } else {
+        IOLockLock(fBlitLock);
+        fBlitJob = job;
+        ++fBlitGen;
+        IOLockWakeup(fBlitLock, &fBlitGen, false);
+        IOLockUnlock(fBlitLock);
+        runBlitWorker(job);
+        uint64_t tailBegin = mach_absolute_time();
+        IOLockLock(fBlitLock);
+        fBlitJob = NULL;
+        while (fBlitBusy != 0)
+            IOLockSleep(fBlitLock, &fBlitBusy, THREAD_UNINT);
+        IOLockUnlock(fBlitLock);
+        tailTicks = mach_absolute_time() - tailBegin;
     }
-    unsigned total = fBlitHelpers + 1;
-    IOLockLock(fBlitLock);
-    fBlitJob = job;
-    fBlitBusy = fBlitHelpers;
-    ++fBlitGen;
-    IOLockWakeup(fBlitLock, &fBlitGen, false);
-    IOLockUnlock(fBlitLock);
-    runBlitSlice(job, 0, total);
-    IOLockLock(fBlitLock);
-    while (fBlitBusy != 0)
-        IOLockSleep(fBlitLock, &fBlitBusy, THREAD_UNINT);
-    fBlitJob = NULL;
-    IOLockUnlock(fBlitLock);
+    uint64_t blitTicks = mach_absolute_time() - blitBegin;
+    uint64_t flushTicks = __atomic_load_n(&job->flushTicks, __ATOMIC_ACQUIRE);
+    uint64_t flushMaxTicks = __atomic_load_n(&job->flushMaxTicks, __ATOMIC_ACQUIRE);
+    uint64_t sliceMaxTicks = __atomic_load_n(&job->sliceMaxTicks, __ATOMIC_ACQUIRE);
+    if (fLock) {
+        IOLockLock(fLock);
+        ++fBlitJobs;
+        fBlitTicks += blitTicks;
+        if (blitTicks > fBlitMaxTicks) fBlitMaxTicks = blitTicks;
+        fBlitTailTicks += tailTicks;
+        if (tailTicks > fBlitTailMaxTicks) fBlitTailMaxTicks = tailTicks;
+        fFlushWorkTicks += flushTicks;
+        if (flushMaxTicks > fFlushWorkMaxTicks) fFlushWorkMaxTicks = flushMaxTicks;
+        if (sliceMaxTicks > fBlitSliceMaxTicks) fBlitSliceMaxTicks = sliceMaxTicks;
+        IOLockUnlock(fLock);
+    }
     return __atomic_load_n(&job->changed, __ATOMIC_ACQUIRE) > 0;
 }
 
@@ -2290,10 +2375,21 @@ static void drawConsolePanel(volatile uint32_t *pixels, uint32_t rowBytes,
     }
 }
 
+static bool crashHudEnabled(void)
+{
+    static int enabled=-1;
+    if(enabled<0){
+        int value=0;
+        PE_parse_boot_argn("yukino-crash-hud",&value,sizeof(value));
+        enabled=value;
+    }
+    return enabled==1;
+}
+
 bool AppleCLCD::touchOverlay(void)
 {
     bool overlay=false;
-    if(uiCrashLock && fWidth>=64 && fHeight>=160){
+    if(crashHudEnabled() && uiCrashLock && fWidth>=64 && fHeight>=160){
         char lines[4][112];unsigned count;
         IOLockLock(uiCrashLock);count=uiCrashCount;
         if(count)memcpy(lines,uiCrashText,sizeof(lines));IOLockUnlock(uiCrashLock);

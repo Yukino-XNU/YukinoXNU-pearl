@@ -6,8 +6,78 @@
 #import <simd/simd.h>
 #include <math.h>
 #include <stdint.h>
+#include <mach/mach.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <vector>
 #include <algorithm>
+#include "padding-probe.h"
+
+enum TimingPhase {
+    CallbackGap, LinkDuration, LinkInterval, LinkAge, TargetBudget,
+    DrawableWait, EncodeWork, PresentCall, CommitCall, CallbackWork,
+    CommitScheduled, CommitCompleted, GPUExecution,
+    PresentBlock, DrawableReuse, TimingPhaseCount
+};
+static NSString *const kTimingNames[] = {
+    @"callback_gap", @"link_duration", @"link_interval", @"link_age", @"target_budget",
+    @"drawable_wait", @"encode", @"present_call", @"commit_call", @"callback_work",
+    @"commit_scheduled", @"commit_completed", @"gpu_execution",
+    @"present_block", @"drawable_reuse"
+};
+struct TimingBin {
+    double values[256];
+    unsigned count;
+    double sum;
+    double maximum;
+    void add(double ms) {
+        if (!isfinite(ms)) return;
+        values[count % 256] = ms;
+        ++count;
+        sum += ms;
+        maximum = count == 1 ? ms : std::max(maximum, ms);
+    }
+    NSDictionary *summary() const {
+        if (!count) return @{@"n": @0};
+        std::vector<double> sorted(values, values + std::min(count, 256u));
+        std::sort(sorted.begin(), sorted.end());
+        return @{@"n": @(count), @"mean_ms": @(sum / count),
+                 @"p50_ms": @(sorted[sorted.size() / 2]),
+                 @"p99_ms": @(sorted[std::min(sorted.size() - 1, sorted.size() * 99 / 100)]),
+                 @"max_ms": @(maximum)};
+    }
+};
+
+static double mainThreadCPUSeconds() {
+    thread_basic_info_data_t info = {};
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    thread_t thread = mach_thread_self();
+    kern_return_t kr = thread_info(thread, THREAD_BASIC_INFO, (thread_info_t)&info, &count);
+    mach_port_deallocate(mach_task_self(), thread);
+    if (kr != KERN_SUCCESS) return -1;
+    return info.user_time.seconds + info.system_time.seconds +
+           (info.user_time.microseconds + info.system_time.microseconds) * 1e-6;
+}
+
+typedef size_t (*NativeTelemetry)(char *, size_t);
+static NativeTelemetry resolveNativeTelemetry() {
+    auto fn = (NativeTelemetry)dlsym(RTLD_DEFAULT, "native_bridge_metal_telemetry");
+    if (fn) return fn;
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path || !strstr(path, "PearlMetal")) continue;
+        void *handle = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+        if (handle) {
+            fn = (NativeTelemetry)dlsym(handle, "native_bridge_metal_telemetry");
+            dlclose(handle);
+            if (fn) return fn;
+        }
+    }
+    return nullptr;
+}
 
 struct Vertex3D {
     simd_float3 pos;
@@ -294,6 +364,26 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
     uint64_t _gpuMsSamples;
     double _encMsAccum;
     std::vector<double> _frameDtMs;
+    // Completion handlers run off the main thread. All timing bins and
+    // completion totals share the same lock with the once-per-second snapshot.
+    TimingBin _timing[TimingPhaseCount];
+    CFTimeInterval _lastTimingTime;
+    double _lastMainCPU;
+    dispatch_queue_t _timingWriter;
+    NativeTelemetry _nativeTelemetry;
+    NSString *_timingMode;
+    double _renderScale;
+    BOOL _clearOnly;
+    BOOL _runDiagnosticPhases;
+    // Present-timing comparison. A: this runtime presents the drawable from the
+    // command buffer's completion handler. B: the commit thread presents it at
+    // once, which is Metal's documented scheduled-time semantic; the kernel
+    // compositor then holds the swap until the GPU sequence has drawn it.
+    BOOL _presentComparison;
+    BOOL _presentAtCommit;
+    const void *_presentedDrawable[8];
+    const void *_presentedTexture[8];
+    CFTimeInterval _presentedAt[8];
 
     float _rotX, _rotY;
     float _velX, _velY;
@@ -305,6 +395,7 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:1.0];
 
     _targetHz = 120;
@@ -312,6 +403,13 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
     _velY = 0.9f;
     _velX = 0.45f;
     _frameDtMs.reserve(256);
+    _renderScale = 1.0;
+    _timingMode = @"standard";
+    _runDiagnosticPhases = access("/private/var/tmp/pearl-bench3d-phases", F_OK) == 0;
+    // One launch only: a marker left on the device must not keep changing the
+    // present path of every later run.
+    _presentComparison = access("/private/var/tmp/pearl-bench3d-present-ab", F_OK) == 0;
+    if (_presentComparison) unlink("/private/var/tmp/pearl-bench3d-present-ab");
 
     _canvas = [[MetalCanvasView alloc] initWithFrame:self.view.bounds];
     _canvas.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -382,6 +480,14 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
     _startTime = CACurrentMediaTime();
     _lastFrameTime = _startTime;
     _lastHudTime = _startTime;
+    _lastTimingTime = _startTime;
+    _lastMainCPU = mainThreadCPUSeconds();
+    _timingWriter = dispatch_queue_create("org.pearl.bench3d.timing", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(_timingWriter, ^{
+        int fd = open("/private/var/tmp/pearl-bench3d-timing.jsonl",
+                      O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) close(fd);
+    });
 
     _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(renderFrame:)];
     [self applyFrameRate];
@@ -395,6 +501,8 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
         return NO;
     }
     _queue = [_device newCommandQueue];
+    _nativeTelemetry = resolveNativeTelemetry();
+    PearlRunSurfacePaddingProbe(_device, _nativeTelemetry);
 
     CAMetalLayer *layer = _canvas.metalLayer;
     layer.device = _device;
@@ -543,6 +651,17 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
 
 - (void)renderFrame:(CADisplayLink *)link {
     CFTimeInterval now = CACurrentMediaTime();
+    // An explicitly enabled controlled pass, then the original workload.
+    // Output dimensions and the clear-only phase are always recorded.
+    double age = now - _startTime;
+    _clearOnly = _runDiagnosticPhases && age >= 20 && age < 40;
+    _renderScale = _runDiagnosticPhases && age >= 40 && age < 60 ? 0.5 : 1.0;
+    _timingMode = _clearOnly ? @"clear" : (_renderScale < 1 ? @"half" : @"standard");
+    // A 0-25 s, B 25-50 s, A 50-70 s, B 70-95 s, then A.
+    double presentAge = age - 25.0;
+    _presentAtCommit = _presentComparison && presentAge >= 0 &&
+        (presentAge < 25.0 || (presentAge >= 45.0 && presentAge < 70.0));
+    double linkInterval = link.targetTimestamp - link.timestamp;
     double dt = now - _lastFrameTime;
     _lastFrameTime = now;
     if (dt <= 0.0 || dt > 1.0) dt = 1.0 / 120.0;
@@ -565,7 +684,7 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
 
     CAMetalLayer *layer = _canvas.metalLayer;
     CGSize ptSize = _canvas.bounds.size;
-    CGFloat scale = UIScreen.mainScreen.scale;
+    CGFloat scale = UIScreen.mainScreen.scale * _renderScale;
     CGSize pxSize = CGSizeMake(round(ptSize.width * scale), round(ptSize.height * scale));
     if (pxSize.width <= 0 || pxSize.height <= 0) return;
     if (!CGSizeEqualToSize(layer.drawableSize, pxSize)) {
@@ -573,8 +692,27 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
     }
     [self ensureDepthSize:pxSize];
 
+    CFTimeInterval drawableStart = CACurrentMediaTime();
     id<CAMetalDrawable> drawable = [layer nextDrawable];
+    CFTimeInterval drawableEnd = CACurrentMediaTime();
     if (!drawable) return;
+    // The pool recycles a few drawables. When one comes back, the time since
+    // this process committed it is the compositor's buffer-reuse latency.
+    const void *presentedDrawable = (__bridge const void *)drawable;
+    const void *presentedTexture = (__bridge const void *)drawable.texture;
+    unsigned presentedSlot = 8;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!_presentedDrawable[i]) continue;
+        if (_presentedDrawable[i] == presentedDrawable || _presentedTexture[i] == presentedTexture) {
+            presentedSlot = i;
+            break;
+        }
+    }
+    double reuseMs = -1.0;
+    if (presentedSlot < 8) {
+        reuseMs = (drawableEnd - _presentedAt[presentedSlot]) * 1000.0;
+        _presentedDrawable[presentedSlot] = NULL;
+    }
 
     CFTimeInterval encStart = CACurrentMediaTime();
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
@@ -602,6 +740,7 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
     u.pad = 0.0f;
 
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+    if (!_clearOnly) {
     [enc setRenderPipelineState:_pipe3D];
     [enc setDepthStencilState:_depthState];
     [enc setCullMode:MTLCullModeBack];
@@ -623,25 +762,76 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
     [enc setCullMode:MTLCullModeNone];
     [enc setFragmentBytes:&mu length:sizeof(mu) atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+    }
 
     [enc endEncoding];
-    [cb presentDrawable:drawable];
+    CFTimeInterval encodeEnd = CACurrentMediaTime();
+    __block CFTimeInterval presentBegin = 0;
+    if (!_presentAtCommit) {
+        // Handlers run in registration order, so this one brackets the
+        // runtime's own handler, which is where it calls -present.
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
+            presentBegin = CACurrentMediaTime();
+        }];
+        [cb presentDrawable:drawable];
+    }
+    CFTimeInterval presentEnd = CACurrentMediaTime();
 
     __weak BenchViewController *weakSelf = self;
     CFTimeInterval commitTs = CACurrentMediaTime();
+    [cb addScheduledHandler:^(id<MTLCommandBuffer> buf) {
+        CFTimeInterval scheduled = CACurrentMediaTime();
+        BenchViewController *s = weakSelf;
+        if (s) @synchronized(s) {
+            s->_timing[CommitScheduled].add((scheduled - commitTs) * 1000.0);
+        }
+    }];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> buf) {
         CFTimeInterval doneTs = CACurrentMediaTime();
         double ms = (buf.GPUEndTime > buf.GPUStartTime)
             ? (buf.GPUEndTime - buf.GPUStartTime) * 1000.0
             : (doneTs - commitTs) * 1000.0;
         BenchViewController *s = weakSelf;
-        if (s) {
+        if (s) @synchronized(s) {
             s->_gpuMsAccum += ms;
             s->_gpuMsSamples++;
+            s->_timing[CommitCompleted].add((doneTs - commitTs) * 1000.0);
+            if (presentBegin > 0)
+                s->_timing[PresentBlock].add((doneTs - presentBegin) * 1000.0);
+            if (buf.GPUStartTime > 0 && buf.GPUEndTime > buf.GPUStartTime)
+                s->_timing[GPUExecution].add((buf.GPUEndTime - buf.GPUStartTime) * 1000.0);
         }
     }];
     [cb commit];
-    _encMsAccum += (CACurrentMediaTime() - encStart) * 1000.0;
+    CFTimeInterval commitEnd = CACurrentMediaTime();
+    double presentBlockMs = 0;
+    if (_presentAtCommit) {
+        [drawable present];
+        presentBlockMs = (CACurrentMediaTime() - commitEnd) * 1000.0;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!_presentedDrawable[i]) {
+            _presentedDrawable[i] = presentedDrawable;
+            _presentedTexture[i] = presentedTexture;
+            _presentedAt[i] = commitEnd;
+            break;
+        }
+    }
+    _encMsAccum += (commitEnd - encStart) * 1000.0;
+    @synchronized(self) {
+        _timing[CallbackGap].add(dtMs);
+        _timing[LinkDuration].add(link.duration * 1000.0);
+        _timing[LinkInterval].add(linkInterval * 1000.0);
+        _timing[LinkAge].add((now - link.timestamp) * 1000.0);
+        _timing[TargetBudget].add((link.targetTimestamp - now) * 1000.0);
+        _timing[DrawableWait].add((drawableEnd - drawableStart) * 1000.0);
+        _timing[EncodeWork].add((encodeEnd - encStart) * 1000.0);
+        _timing[PresentCall].add((presentEnd - encodeEnd) * 1000.0 + presentBlockMs);
+        _timing[CommitCall].add((commitEnd - commitTs) * 1000.0);
+        _timing[CallbackWork].add((commitEnd - now) * 1000.0 + presentBlockMs);
+        if (presentBlockMs > 0) _timing[PresentBlock].add(presentBlockMs);
+        if (reuseMs >= 0) _timing[DrawableReuse].add(reuseMs);
+    }
 
     _frameCounter++;
     _windowFrames++;
@@ -657,25 +847,82 @@ static void buildTorusKnot(int segU, int segV, std::vector<Vertex3D> &verts, std
             if (idx >= _frameDtMs.size()) idx = _frameDtMs.size() - 1;
             p99 = _frameDtMs[idx];
         }
-        double gpuMs = _gpuMsSamples ? (_gpuMsAccum / (double)_gpuMsSamples) : 0.0;
+        double gpuMs;
+        @synchronized(self) {
+            gpuMs = _gpuMsSamples ? (_gpuMsAccum / (double)_gpuMsSamples) : 0.0;
+            _gpuMsAccum = 0.0;
+            _gpuMsSamples = 0;
+        }
         double encMs = _windowFrames ? (_encMsAccum / (double)_windowFrames) : 0.0;
         NSInteger maxScreenHz = UIScreen.mainScreen.maximumFramesPerSecond;
+        NSString *diagnostic = _clearOnly ? @"只清屏" : (_renderScale < 1 ? @"半分辨率" : @"标准");
+        if (_presentComparison)
+            diagnostic = [diagnostic stringByAppendingString:_presentAtCommit ? @" 呈现B" : @" 呈现A"];
 
         _hudLabel.text = [NSString stringWithFormat:
             @" 实测 FPS: %5.1f  | 帧间隔: %4.1f ms (P99: %4.1f ms)\n"
             @" GPU/回调: %4.1f ms | 编码: %3.1f ms | 掉帧: %llu\n"
             @" UIScreen Max: %ld Hz | 目标: %d Hz | 三角形: %lu\n"
-            @" GPU: %@",
+            @" GPU: %@ | 诊断: %@",
             fps, avgMs, p99, gpuMs, encMs, (unsigned long long)_droppedFrames,
             (long)maxScreenHz, _targetHz, (unsigned long)_triCount,
-            _device.name ?: @"Metal"];
+            _device.name ?: @"Metal",
+            diagnostic];
 
         _windowFrames = 0;
-        _gpuMsAccum = 0.0;
-        _gpuMsSamples = 0;
         _encMsAccum = 0.0;
         _frameDtMs.clear();
         _lastHudTime = now;
+    }
+    if (now - _lastTimingTime >= 1.0) {
+        double cpu = mainThreadCPUSeconds();
+        NSMutableDictionary *record = [@{
+            @"schema": @1, @"pid": @(getpid()),
+            @"uptime_ns": @(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)),
+            @"window_s": @(now - _lastTimingTime),
+            @"target_hz": @(_targetHz), @"triangles": @(_triCount),
+            @"mode": _timingMode, @"render_scale": @(_renderScale),
+            @"clear_only": @(_clearOnly), @"drawable_width": @(pxSize.width),
+            @"drawable_height": @(pxSize.height),
+            @"maximum_drawable_count": @(layer.maximumDrawableCount),
+            @"max_hz": @(UIScreen.mainScreen.maximumFramesPerSecond),
+            @"present_mode": _presentAtCommit ? @"B" : @"A", @"age_s": @(age),
+            @"main_cpu_cores": @(cpu >= 0 && _lastMainCPU >= 0 ?
+                (cpu - _lastMainCPU) / (now - _lastTimingTime) : -1)
+        } mutableCopy];
+        @synchronized(self) {
+            for (int i = 0; i < TimingPhaseCount; ++i) {
+                record[kTimingNames[i]] = _timing[i].summary();
+                _timing[i] = {};
+            }
+        }
+        _lastMainCPU = cpu;
+        _lastTimingTime = now;
+        NativeTelemetry telemetry = _nativeTelemetry;
+        BOOL includeTelemetry = ((int)age % 5) == 0;
+        dispatch_async(_timingWriter, ^{
+            if (telemetry && includeTelemetry) {
+                char text[8192] = {};
+                telemetry(text, sizeof(text));
+                record[@"native_telemetry"] = [NSString stringWithUTF8String:text] ?: @"";
+            }
+            NSData *json = [NSJSONSerialization dataWithJSONObject:record options:0 error:nil];
+            if (!json) return;
+            int fd = open("/private/var/tmp/pearl-bench3d-timing.jsonl",
+                          O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0) return;
+            NSMutableData *line = [json mutableCopy];
+            const char newline = 10;
+            [line appendBytes:&newline length:1];
+            const uint8_t *bytes = (const uint8_t *)line.bytes;
+            size_t left = line.length;
+            while (left) {
+                ssize_t n = write(fd, bytes, left);
+                if (n <= 0) break;
+                bytes += n; left -= (size_t)n;
+            }
+            close(fd);
+        });
     }
 }
 

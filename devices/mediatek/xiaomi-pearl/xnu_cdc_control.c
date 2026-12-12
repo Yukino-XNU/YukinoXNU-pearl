@@ -457,16 +457,30 @@ int pearl_cdc_control_request(const void *data,unsigned bytes)
         char argument[16]={0};
         if(frame.arg_bytes && (frame.arg_bytes>=sizeof(argument) ||
            !control_arg_text(&frame,argument,sizeof(argument)) ||
-           verb!=SXNU_CONTROL_VERB_DISPREGS || strcmp(argument,"pace"))){
+           verb!=SXNU_CONTROL_VERB_DISPREGS ||
+           (strcmp(argument,"pace") && strcmp(argument,"blit")))){
             status="ERR";detail=" state=args";
         }else if(pearl_display_stats(&stats)){status="ERR";detail=" state=nodisplay";}
-        else if(argument[0]){
+        else if(!strcmp(argument,"pace")){
             snprintf(hello,sizeof(hello),
                 " state=ready swaps=%llu gpu_waits=%llu cpu_frames=%llu flips=%llu refused=%llu recoveries=%llu vsync=%llu vskip=%llu",
                 (unsigned long long)stats.swaps,(unsigned long long)stats.gpu_waits,
                 (unsigned long long)stats.cpu_frames,(unsigned long long)stats.flips,
                 (unsigned long long)stats.fails,(unsigned long long)stats.recoveries,
                 (unsigned long long)stats.vsync_count,(unsigned long long)stats.vsync_skipped);
+            detail=hello;
+        }
+        else if(!strcmp(argument,"blit")){
+            snprintf(hello,sizeof(hello),
+                " state=ready jobs=%llu blit_ns=%llu blit_max_us=%llu tail_ns=%llu tail_max_us=%llu flush_ns=%llu flush_max_us=%llu slice_max_us=%llu",
+                (unsigned long long)stats.blit_jobs,
+                (unsigned long long)stats.blit_ns,
+                (unsigned long long)(stats.blit_max_ns/1000),
+                (unsigned long long)stats.blit_tail_ns,
+                (unsigned long long)(stats.blit_tail_max_ns/1000),
+                (unsigned long long)stats.flush_ns,
+                (unsigned long long)(stats.flush_max_ns/1000),
+                (unsigned long long)(stats.blit_slice_max_ns/1000));
             detail=hello;
         }
         else{

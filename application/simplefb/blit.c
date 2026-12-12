@@ -113,20 +113,45 @@ static void copy_opaque_run(lk_u32 *target, const lk_u32 *source, unsigned lengt
 {
 #if defined(__aarch64__) && defined(LK_XR10_NEON)
     /* The native framebuffer workloop can use caller-saved SIMD registers.
-     * Bitwise operations leave FP status untouched. */
-    unsigned blocks = length / 4;
-    if (blocks) {
+     * Bitwise operations leave FP status untouched. Use 64B/32B paired
+     * load/stores to fill Write-Combine scanout lines cleanly. */
+    if (length >= 4) {
+        unsigned rem = length;
         __asm__ volatile(
-            "movi v1.4s, #255, lsl #24\n"
+            "movi v4.4s, #255, lsl #24\n"
+            "cmp %w[rem], #16\n"
+            "b.lo 2f\n"
             "1:\n"
+            "ldp q0, q1, [%[source]], #32\n"
+            "ldp q2, q3, [%[source]], #32\n"
+            "orr v0.16b, v0.16b, v4.16b\n"
+            "orr v1.16b, v1.16b, v4.16b\n"
+            "orr v2.16b, v2.16b, v4.16b\n"
+            "orr v3.16b, v3.16b, v4.16b\n"
+            "stp q0, q1, [%[target]], #32\n"
+            "stp q2, q3, [%[target]], #32\n"
+            "sub %w[rem], %w[rem], #16\n"
+            "cmp %w[rem], #16\n"
+            "b.hs 1b\n"
+            "2:\n"
+            "cmp %w[rem], #8\n"
+            "b.lo 3f\n"
+            "ldp q0, q1, [%[source]], #32\n"
+            "orr v0.16b, v0.16b, v4.16b\n"
+            "orr v1.16b, v1.16b, v4.16b\n"
+            "stp q0, q1, [%[target]], #32\n"
+            "sub %w[rem], %w[rem], #8\n"
+            "3:\n"
+            "cmp %w[rem], #4\n"
+            "b.lo 4f\n"
             "ldr q0, [%[source]], #16\n"
-            "orr v0.16b, v0.16b, v1.16b\n"
+            "orr v0.16b, v0.16b, v4.16b\n"
             "str q0, [%[target]], #16\n"
-            "subs %w[blocks], %w[blocks], #1\n"
-            "b.ne 1b\n"
-            : [source] "+&r"(source), [target] "+&r"(target), [blocks] "+&r"(blocks)
-            : : "v0", "v1", "cc", "memory");
-        length &= 3;
+            "sub %w[rem], %w[rem], #4\n"
+            "4:\n"
+            : [source] "+&r"(source), [target] "+&r"(target), [rem] "+&r"(rem)
+            : : "v0", "v1", "v2", "v3", "v4", "cc", "memory");
+        length = rem;
     }
 #else
     /* Independent adjacent words let the integer-only kernel use paired
@@ -247,33 +272,32 @@ static void composite2_run(lk_u32 *target, const lk_u32 *s0, const lk_u32 *s1, u
 {
 #if defined(__aarch64__) && defined(LK_XR10_NEON)
     while (length >= 4) {
-        lk_u32 a0 = s1[0], a1 = s1[1], a2 = s1[2], a3 = s1[3];
-        if ((a0 | a1 | a2 | a3) == 0U) {
-            unsigned blocks = 1;
+        lk_u64 w0, w1;
+        memcpy(&w0, s1, 8);
+        memcpy(&w1, s1 + 2, 8);
+        if ((w0 | w1) == 0ULL) {
+            unsigned pixels = 4;
             const lk_u32 *scan = s1 + 4;
             unsigned rem = length - 4;
             while (rem >= 4) {
-                if ((scan[0] | scan[1] | scan[2] | scan[3]) != 0U)
+                lk_u64 q0, q1;
+                memcpy(&q0, scan, 8);
+                memcpy(&q1, scan + 2, 8);
+                if ((q0 | q1) != 0ULL)
                     break;
-                ++blocks;
+                pixels += 4;
                 scan += 4;
                 rem -= 4;
             }
-            unsigned count = blocks;
-            __asm__ volatile(
-                "movi v1.4s, #255, lsl #24\n"
-                "1:\n"
-                "ldr q0, [%[s0]], #16\n"
-                "orr v0.16b, v0.16b, v1.16b\n"
-                "str q0, [%[dst]], #16\n"
-                "subs %w[n], %w[n], #1\n"
-                "b.ne 1b\n"
-                : [s0] "+&r"(s0), [dst] "+&r"(target), [n] "+&r"(count)
-                : : "v0", "v1", "cc", "memory");
-            s1 += blocks * 4;
-            length -= blocks * 4;
+            copy_opaque_run(target, s0, pixels);
+            target += pixels;
+            s0 += pixels;
+            s1 += pixels;
+            length -= pixels;
             continue;
         }
+        lk_u32 a0 = (lk_u32)w0, a1 = (lk_u32)(w0 >> 32);
+        lk_u32 a2 = (lk_u32)w1, a3 = (lk_u32)(w1 >> 32);
         if ((a0 & a1 & a2 & a3) >= 0xff000000U) {
             __asm__ volatile(
                 "ldr q0, [%[s1]], #16\n"
@@ -456,14 +480,67 @@ int lk_fb_xr10_vector_supported(void)
 #if defined(__aarch64__) && defined(LK_XR10_NEON)
 static void xr10_vector_span(lk_u32 *out,const lk_u32 *in,lk_u32 blocks)
 {
-    lk_u64 saved,bias=384,mask=1023;
+    lk_u64 bias=384,mask=1023;
     __asm__ volatile(
-        "mrs %[saved], fpsr\n"
         "dup v4.4s, %w[bias]\n"
         "dup v5.4s, %w[mask]\n"
         "movi v6.4s, #0\n"
         "movi v7.4s, #255\n"
+        "movi v16.4s, #255, lsl #24\n"
+        "cmp %w[blocks], #2\n"
+        "b.lo 2f\n"
         "1:\n"
+        "ldp q0, q17, [%[in]], #32\n"
+        "ushr v1.4s, v0.4s, #20\n"
+        "ushr v18.4s, v17.4s, #20\n"
+        "ushr v2.4s, v0.4s, #10\n"
+        "ushr v19.4s, v17.4s, #10\n"
+        "and v1.16b, v1.16b, v5.16b\n"
+        "and v18.16b, v18.16b, v5.16b\n"
+        "and v2.16b, v2.16b, v5.16b\n"
+        "and v19.16b, v19.16b, v5.16b\n"
+        "and v3.16b, v0.16b, v5.16b\n"
+        "and v20.16b, v17.16b, v5.16b\n"
+        "sub v1.4s, v1.4s, v4.4s\n"
+        "sub v18.4s, v18.4s, v4.4s\n"
+        "sub v2.4s, v2.4s, v4.4s\n"
+        "sub v19.4s, v19.4s, v4.4s\n"
+        "sub v3.4s, v3.4s, v4.4s\n"
+        "sub v20.4s, v20.4s, v4.4s\n"
+        "smax v1.4s, v1.4s, v6.4s\n"
+        "smax v18.4s, v18.4s, v6.4s\n"
+        "smax v2.4s, v2.4s, v6.4s\n"
+        "smax v19.4s, v19.4s, v6.4s\n"
+        "smax v3.4s, v3.4s, v6.4s\n"
+        "smax v20.4s, v20.4s, v6.4s\n"
+        "urshr v1.4s, v1.4s, #1\n"
+        "urshr v18.4s, v18.4s, #1\n"
+        "urshr v2.4s, v2.4s, #1\n"
+        "urshr v19.4s, v19.4s, #1\n"
+        "urshr v3.4s, v3.4s, #1\n"
+        "urshr v20.4s, v20.4s, #1\n"
+        "umin v1.4s, v1.4s, v7.4s\n"
+        "umin v18.4s, v18.4s, v7.4s\n"
+        "umin v2.4s, v2.4s, v7.4s\n"
+        "umin v19.4s, v19.4s, v7.4s\n"
+        "umin v3.4s, v3.4s, v7.4s\n"
+        "umin v20.4s, v20.4s, v7.4s\n"
+        "shl v1.4s, v1.4s, #16\n"
+        "shl v18.4s, v18.4s, #16\n"
+        "shl v2.4s, v2.4s, #8\n"
+        "shl v19.4s, v19.4s, #8\n"
+        "orr v1.16b, v1.16b, v2.16b\n"
+        "orr v18.16b, v18.16b, v19.16b\n"
+        "orr v1.16b, v1.16b, v3.16b\n"
+        "orr v18.16b, v18.16b, v20.16b\n"
+        "orr v1.16b, v1.16b, v16.16b\n"
+        "orr v18.16b, v18.16b, v16.16b\n"
+        "stp q1, q18, [%[out]], #32\n"
+        "sub %w[blocks], %w[blocks], #2\n"
+        "cmp %w[blocks], #2\n"
+        "b.hs 1b\n"
+        "2:\n"
+        "cbz %w[blocks], 3f\n"
         "ldr q0, [%[in]], #16\n"
         "ushr v1.4s, v0.4s, #20\n"
         "ushr v2.4s, v0.4s, #10\n"
@@ -486,16 +563,13 @@ static void xr10_vector_span(lk_u32 *out,const lk_u32 *in,lk_u32 blocks)
         "shl v2.4s, v2.4s, #8\n"
         "orr v1.16b, v1.16b, v2.16b\n"
         "orr v1.16b, v1.16b, v3.16b\n"
-        "movi v0.4s, #255, lsl #24\n"
-        "orr v1.16b, v1.16b, v0.16b\n"
+        "orr v1.16b, v1.16b, v16.16b\n"
         "str q1, [%[out]], #16\n"
-        "subs %w[blocks], %w[blocks], #1\n"
-        "b.ne 1b\n"
-        "msr fpsr, %[saved]\n"
-        : [saved] "=&r"(saved), [in] "+r"(in), [out] "+r"(out),
-          [blocks] "+r"(blocks)
+        "3:\n"
+        : [in] "+r"(in), [out] "+r"(out), [blocks] "+r"(blocks)
         : [bias] "r"(bias), [mask] "r"(mask)
-        : "v0","v1","v2","v3","v4","v5","v6","v7","cc","memory");
+        : "v0","v1","v2","v3","v4","v5","v6","v7",
+          "v16","v17","v18","v19","v20","cc","memory");
 }
 #endif
 
@@ -609,13 +683,18 @@ int lk_fb_convert_xr10_scaled_rows(const struct lk_framebuffer *d,lk_u64 src,lk_
     if(full_frame && xr10_map_valid && xr10_map_dx==dx && xr10_map_dy==dy &&
        xr10_map_dw==dw && xr10_map_dh==dh && xr10_map_sw==sw && xr10_map_sh==sh &&
        xr10_map_width==d->width && xr10_map_height==d->height){
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+        lk_u64 saved_fpsr=0;
+        int use_vector=(xr10_run_count<=d->width/4);
+        if(use_vector)__asm__ volatile("mrs %0, fpsr":"=r"(saved_fpsr));
+#endif
         for(lk_u32 y=(lk_u32)top;y<(lk_u32)bottom;++y){
             const lk_u32 *in=(const void *)(lk_uptr)(src+(lk_u64)xr10_ymap[y]*src_stride);
             lk_u32 *out=(void *)(lk_uptr)(d->base+(lk_u64)y*d->stride);
 #if defined(__aarch64__) && defined(LK_XR10_NEON)
             /* Upscale/crop consists mostly of long contiguous spans. Small
              * spans and irregular downscales keep the original scalar path. */
-            if(xr10_run_count<=d->width/4){
+            if(use_vector){
                 for(lk_u32 run=0;run<xr10_run_count;++run){
                     lk_u32 first=xr10_runs[run].first;
                     lk_u32 source=xr10_runs[run].source;
@@ -637,6 +716,9 @@ int lk_fb_convert_xr10_scaled_rows(const struct lk_framebuffer *d,lk_u64 src,lk_
                        ((lk_u32)lut[(w>>10)&1023U]<<8)|(lk_u32)lut[w&1023U];
             }
         }
+#if defined(__aarch64__) && defined(LK_XR10_NEON)
+        if(use_vector)__asm__ volatile("msr fpsr, %0"::"r"(saved_fpsr));
+#endif
         return 1;
     }
     long long step=sw/dw,fraction=sw%dw,changed=0;

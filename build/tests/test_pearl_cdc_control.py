@@ -206,7 +206,10 @@ int main(void){
     n=request(session,10,"DISPREGS pace",frame);assert(!pearl_cdc_control_request(frame,n));
     assert(strstr((char *)reply,"swaps=18446744073709551615 gpu_waits=18446744073709551615"));
     assert(strstr((char *)reply,"vskip=18446744073709551615")&&reply_bytes<512);
-    n=request(session,11,"DISPREGS unknown",frame);assert(!pearl_cdc_control_request(frame,n));
+    n=request(session,11,"DISPREGS blit",frame);assert(!pearl_cdc_control_request(frame,n));
+    assert(strstr((char *)reply,"jobs=18446744073709551615 blit_ns=18446744073709551615"));
+    assert(strstr((char *)reply,"slice_max_us=18446744073709551")&&reply_bytes<512);
+    n=request(session,12,"DISPREGS unknown",frame);assert(!pearl_cdc_control_request(frame,n));
     assert(strstr((char *)reply,"state=args"));
     pearl_cdc_control_reset();session=control.session;
     n=request(session,1,"STATUS",frame);assert(!pearl_cdc_control_request(frame,n));
