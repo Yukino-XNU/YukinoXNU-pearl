@@ -3,7 +3,7 @@
 
 The image is copied to out/pearl/apfs-work/kernel-smoke. This never opens a
 physical device. Generate the fixture with build/pearl-apfs/demo.py first, or
-provide --image with any compatible PearlSystem + HakiosStore regular file.
+provide --image with any compatible PearlSystem + YukinoStore regular file.
 """
 from pathlib import Path
 import argparse

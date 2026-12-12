@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT
  * Pearl APFS archive persistence. The namespace remains read-only; only the
- * unshared extents of preallocated HakiosStore slot files can be written.
+ * unshared extents of preallocated YukinoStore slot files can be written.
  */
 #include <kern/kalloc.h>
 #include <kern/locks.h>

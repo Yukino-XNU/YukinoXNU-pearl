@@ -96,7 +96,7 @@ def check(image, manifest, *, slot_bytes=256 << 20):
         volumes = c.volumes()
         if c.nx['max_file_systems'] < len(volumes):
             raise ValueError('APFS NX maximum filesystem count omits an emitted volume')
-        if [v.volname for v in volumes] != ['PearlSystem', 'HakiosStore']:
+        if [v.volname for v in volumes] != ['PearlSystem', 'YukinoStore']:
             raise ValueError('root/store APFS volume order differs from kernel boot arguments')
         if any(v.fs_flags & 1 == 0 for v in volumes):
             raise ValueError('APFS volumes are not explicitly unencrypted')

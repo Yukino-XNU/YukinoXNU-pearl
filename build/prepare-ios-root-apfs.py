@@ -3,7 +3,7 @@
 
 This host tool never writes a phone or a block device. PearlSystem is immutable
 APFS content. /private/var is seeded into ramfs, with persistence provided only by
-the fixed, preallocated files in the second HakiosStore APFS volume. This is not a
+the fixed, preallocated files in the second YukinoStore APFS volume. This is not a
 general APFS metadata writer and does not claim transaction-complete APFS RW.
 """
 import argparse
@@ -560,6 +560,27 @@ def assemble(work, assets, registrar_bundle=None, varstore_bundle=None, statusba
         add_file(nodes, dest, gpu/src, expected_sha256=gpu_manifest['files'][src]['sha256'])
     copy_local_tree(nodes, gpu/'PearlGPUTest.app', 'Applications/PearlGPUTest.app')
     copy_local_tree(nodes, assets/'PearlMetal.bundle', 'System/Library/Extensions/PearlMetal.bundle')
+    # Wallpaper Collections.plist alias + PortraitFilters disabled + poster checks.
+    wallpaper_base = 'Library/Wallpaper/Collections/Collections'
+    if wallpaper_base+'~iphone.plist' in nodes:
+        add(nodes, wallpaper_base+'.plist', nodes[wallpaper_base+'~iphone.plist'], replace=True)
+    portrait_filter = 'System/Library/CoreImage/PortraitFilters.cifilter'
+    if portrait_filter in nodes and stat.S_ISDIR(nodes[portrait_filter]['mode']):
+        for p in sorted(k for k in nodes if k == portrait_filter or k.startswith(portrait_filter+'/')):
+            add(nodes, portrait_filter+'.disabled'+p[len(portrait_filter):], nodes.pop(p), replace=True)
+    for parent, identifier in (
+            ('System/Library/PrivateFrameworks/WallpaperKit.framework/PlugIns/CollectionsPoster.appex',
+             'com.apple.WallpaperKit.CollectionsPoster'),
+            ('System/Library/PrivateFrameworks/GradientPoster.framework/PlugIns/GradientPosterExtension.appex',
+             'com.apple.GradientPoster.GradientPosterExtension'),
+            ('Applications/PaperBoard.app/PlugIns/LegacyPoster.appex',
+             'com.apple.PaperBoard.LegacyPoster')):
+        info = plistlib.loads(Path(nodes[parent+'/Info.plist']['source_file']).read_bytes())
+        if info.get('CFBundleIdentifier') != identifier:
+            raise ValueError('unexpected wallpaper extension identity: '+parent)
+        exe = parent+'/'+info['CFBundleExecutable']
+        if not nodes[exe].get('plain') or not (nodes[exe]['mode'] & 0o111):
+            raise ValueError('wallpaper extension not executable: '+exe)
     # Retain the previously approved installer bytes and history as inert audit material. Its mutable
     # RootVFS deploy path must never be a startup job against this immutable APFS root.
     for name in ('gpu-test', 'manifest.json', 'app-registration.plist', 'app-entitlements.plist'):
@@ -628,7 +649,7 @@ def assemble(work, assets, registrar_bundle=None, varstore_bundle=None, statusba
     add_file(nodes, 'usr/share/pearl/var_seed.tar', tar)
     marker = {'format_version': FORMAT_VERSION, 'reconstructed_from': verified['firmware'],
         'source_hfs_root_used': False, 'clean_rebuild': True, 'old_personal_data_imported': False,
-        'filesystem': 'APFS', 'system_volume': 'PearlSystem', 'store_volume': 'HakiosStore',
+        'filesystem': 'APFS', 'system_volume': 'PearlSystem', 'store_volume': 'YukinoStore',
         'system_mount': 'read-only', 'writable_var': 'ramfs seeded from USTAR',
         'persistence': 'two fixed preallocated APFS archive files, 256MiB each',
         'general_apfs_metadata_transactions': False, 'snapshot_transactions': False,
@@ -670,7 +691,7 @@ def assemble(work, assets, registrar_bundle=None, varstore_bundle=None, statusba
     write_lines(work/'store-manifest.jsonl', rows)
     config = {'timestamp': STAMP, 'plain': ['usr/standalone/firmware'], 'volumes': [
         {'name': 'PearlSystem', 'root': str(work/'system'), 'manifest': str(work/'system-manifest.jsonl'), 'compress': True},
-        {'name': 'HakiosStore', 'root': str(store), 'manifest': str(work/'store-manifest.jsonl'), 'compress': False}]}
+        {'name': 'YukinoStore', 'root': str(store), 'manifest': str(work/'store-manifest.jsonl'), 'compress': False}]}
     write_json(work/'format-config.json', config)
     print('APFS assembly: %d entries; %d complete staged apps; %d original launchd jobs' % (
         len(nodes), len(apps), original_job_count), flush=True)

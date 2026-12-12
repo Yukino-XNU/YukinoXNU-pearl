@@ -79,7 +79,7 @@ def main():
     formatter = module('pearl_demo_formatter', HERE/'format.py')
     checker = module('pearl_demo_checker', HERE/'check.py')
     configs = [{'name': 'PearlSystem', 'root': str(system), 'manifest': str(sm), 'compress': True},
-               {'name': 'HakiosStore', 'root': str(store), 'manifest': str(tm), 'compress': False}]
+               {'name': 'YukinoStore', 'root': str(store), 'manifest': str(tm), 'compress': False}]
     first, second = a.work/'first.apfs', a.work/'second.apfs'
     formatter.create(first, configs, jobs=2)
     report = checker.check(first, sm, slot_bytes=2 << 20)
