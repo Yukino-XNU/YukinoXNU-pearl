@@ -660,7 +660,15 @@ static unsigned gMaliM2 = 1;
 static unsigned gMaliM2c;                       /* 1: AS1 high-PA; 2: + RUN_COMPUTE shader */
 static lck_mtx_t m2c_lock; /* Initialized only for the AS1 boot probe. */
 static unsigned gMaliGpu;                       /* mali_gpu=1: start PearlGPU Panthor service */
-static int gMaliOpp = -1;                       /* mali_opp=0..39: GPUEB TARGET_STACK OPP commit (-1=default) */
+static int gMaliOpp = -1;                       /* mali_opp=0..41: initial/static GPUEB OPP (-1=default) */
+static unsigned gMaliDvfs = 1u;                 /* mali_dvfs=1: dynamic GPUEB TOP+STACK DVFS (0=static) */
+static unsigned gMaliDvfsLog = 0u;              /* mali_dvfs_log=1: log each GPU DVFS transition */
+static uint64_t gMaliDvfsSubmits;               /* atomic submit counter for GPU DVFS governor */
+static volatile int gMaliDvfsMode = 1;          /* 0=off, 1=auto, 2=max, 3=manual */
+static volatile int gMaliDvfsCurTop = -1;
+static volatile int gMaliDvfsCurStack = -1;
+static volatile unsigned gMaliDvfsLastRate;     /* submits per 50ms window */
+static unsigned gMaliDvfsStarted;
 static volatile unsigned gMaliStopping;         /* set first in stop() to reject new UAPI calls */
 static lck_mtx_t gMaliApiLock;                  /* serialises UAPI MMIO, AS1..7 PTs, CSGs & stop */
 static bool gMaliApiLockInit;
@@ -8766,6 +8774,9 @@ pearl_mali610_queue_submit(uint32_t hw_group, uint32_t queue_idx,
 	{
 		static uint64_t submit_n;
 		uint64_t n = __atomic_add_fetch(&submit_n, 1ull, __ATOMIC_RELAXED);
+		if (stream_size > 0u) {
+			__atomic_add_fetch(&gMaliDvfsSubmits, 1ull, __ATOMIC_RELAXED);
+		}
 		if (n == 1ull || n == 200ull || n == 1000ull || n == 5000ull) {
 			gpueb_log_clocks("live");
 		}
@@ -9428,7 +9439,7 @@ gpueb_publish(const char *what, bool sent, bool replied, uint32_t rx_status, int
 }
 
 static int
-gpueb_xfer(const union gpufreq_ipi_msg *msg, int *ack, const char *what)
+gpueb_xfer_opts(const union gpufreq_ipi_msg *msg, int *ack, const char *what, bool quiet)
 {
 	union gpufreq_ipi_msg reply;
 	uint32_t rx_before = 0;
@@ -9511,10 +9522,12 @@ gpueb_xfer(const union gpufreq_ipi_msg *msg, int *ack, const char *what)
 	/* Only here is there a reply that belongs to this send. */
 	rx_before = reg_rd(gpueb_ctl, MALI_GPUEB_CTL_RX_STS);
 	gpueb_msg_read(gpueb_sram, &reply);
-	printf("gpueb: %s: reply %08x %08x %08x %08x\n", what,
-	    reply.w[0], reply.w[1], reply.w[2], reply.w[3]);
-	printf("gpueb: %s: reply (cont) %08x %08x %08x %08x; ret %d\n", what,
-	    reply.w[4], reply.w[5], reply.w[6], reply.w[7], (int)reply.w[2]);
+	if (!quiet) {
+		printf("gpueb: %s: reply %08x %08x %08x %08x\n", what,
+		    reply.w[0], reply.w[1], reply.w[2], reply.w[3]);
+		printf("gpueb: %s: reply (cont) %08x %08x %08x %08x; ret %d\n", what,
+		    reply.w[4], reply.w[5], reply.w[6], reply.w[7], (int)reply.w[2]);
+	}
 	if (ack != NULL) {
 		*ack = (int)reply.w[2];
 	}
@@ -9525,6 +9538,207 @@ out:
 	gpueb_irq_clear(gpueb_ctl);
 	lck_mtx_unlock(gpueb_lock);
 	return rc;
+}
+
+static int
+gpueb_xfer(const union gpufreq_ipi_msg *msg, int *ack, const char *what)
+{
+	return gpueb_xfer_opts(msg, ack, what, false);
+}
+
+static bool
+gpueb_commit_opp_pair(int top_opp, int stack_opp, bool quiet)
+{
+	union gpufreq_ipi_msg msg;
+	int ack = 0;
+	int rc;
+
+	if (!gpueb_bringup_held || __atomic_load_n(&gMaliStopped, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (top_opp < 0) top_opp = 0;
+	if (top_opp > 4) top_opp = 4;
+	if (stack_opp < 0) stack_opp = 0;
+	if (stack_opp > 41) stack_opp = 41;
+
+	/* Update APIBOOST floor while keeping thermal ceilings (OPP_KEEP) intact, then commit. */
+	memset(&msg, 0, sizeof(msg));
+	msg.w[0] = MALI_GPUEB_CMD_SET_LIMIT;
+	msg.w[1] = MALI_GPUEB_TARGET_GPU;
+	msg.w[2] = MALI_GPUEB_LIMIT_APIBOOST;
+	msg.w[3] = MALI_GPUEB_OPP_KEEP;
+	msg.w[4] = (uint32_t)top_opp;
+	rc = gpueb_xfer_opts(&msg, &ack, "dvfs gpu floor", quiet);
+	if (rc != 0) return false;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.w[0] = MALI_GPUEB_CMD_SET_LIMIT;
+	msg.w[1] = MALI_GPUEB_TARGET_STACK;
+	msg.w[2] = MALI_GPUEB_LIMIT_APIBOOST;
+	msg.w[3] = MALI_GPUEB_OPP_KEEP;
+	msg.w[4] = (uint32_t)stack_opp;
+	rc = gpueb_xfer_opts(&msg, &ack, "dvfs stack floor", quiet);
+	if (rc != 0) return false;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.w[0] = MALI_GPUEB_CMD_COMMIT;
+	msg.w[1] = MALI_GPUEB_TARGET_GPU;
+	msg.w[2] = (uint32_t)top_opp;
+	rc = gpueb_xfer_opts(&msg, &ack, "dvfs gpu commit", quiet);
+	if (rc != 0) return false;
+
+	memset(&msg, 0, sizeof(msg));
+	msg.w[0] = MALI_GPUEB_CMD_COMMIT;
+	msg.w[1] = MALI_GPUEB_TARGET_STACK;
+	msg.w[2] = (uint32_t)stack_opp;
+	rc = gpueb_xfer_opts(&msg, &ack, "dvfs stack commit", quiet);
+	if (rc != 0) return false;
+
+	__atomic_store_n(&gMaliDvfsCurTop, top_opp, __ATOMIC_RELAXED);
+	__atomic_store_n(&gMaliDvfsCurStack, stack_opp, __ATOMIC_RELAXED);
+	if (gMaliDvfsLog) {
+		printf("mali: dvfs commit top_opp=%d stack_opp=%d\n", top_opp, stack_opp);
+	}
+	return true;
+}
+
+/* 6-level MT6896 GPU TOP (880..350 MHz) + STACK (950..219 MHz) DVFS ladder. */
+static const struct {
+	int top_opp;
+	int stack_opp;
+	unsigned top_mhz;
+	unsigned stack_mhz;
+} gMaliDvfsLevels[] = {
+	{ 4, 41, 350u, 219u }, /* L0: idle */
+	{ 3, 31, 430u, 368u }, /* L1: low */
+	{ 2, 23, 610u, 504u }, /* L2: light */
+	{ 2, 15, 610u, 642u }, /* L3: medium UI */
+	{ 1,  9, 800u, 800u }, /* L4: high UI */
+	{ 0,  0, 880u, 950u }, /* L5: turbo */
+};
+
+static void
+pearl_gpu_dvfs_thread(void *param __unused, wait_result_t wr __unused)
+{
+	const int max_lvl = (int)(sizeof(gMaliDvfsLevels) / sizeof(gMaliDvfsLevels[0])) - 1;
+	int cur_lvl = max_lvl;
+	unsigned hold_ticks = 6u;
+	unsigned failures = 0u;
+	uint64_t prev_submits = __atomic_load_n(&gMaliDvfsSubmits, __ATOMIC_RELAXED);
+
+	for (;;) {
+		extern wait_result_t assert_wait_deadline(event_t, wait_interrupt_t, uint64_t);
+		extern wait_result_t thread_block(thread_continue_t);
+		uint64_t deadline;
+		clock_interval_to_deadline(50u, NSEC_PER_MSEC, &deadline);
+		(void)assert_wait_deadline((event_t)&gMaliDvfsStarted, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+
+		if (!gpueb_bringup_held || __atomic_load_n(&gMaliStopped, __ATOMIC_ACQUIRE)) {
+			continue;
+		}
+		int mode = __atomic_load_n(&gMaliDvfsMode, __ATOMIC_RELAXED);
+		uint64_t now_submits = __atomic_load_n(&gMaliDvfsSubmits, __ATOMIC_RELAXED);
+		unsigned delta = (unsigned)(now_submits - prev_submits);
+		prev_submits = now_submits;
+		__atomic_store_n(&gMaliDvfsLastRate, delta, __ATOMIC_RELAXED);
+
+		if (mode == 0 || mode == 3) {
+			continue;
+		}
+		int want_lvl = cur_lvl;
+		if (mode == 2) {
+			want_lvl = max_lvl;
+		} else {
+			if (delta >= 4u) {
+				want_lvl = max_lvl;
+				hold_ticks = 6u;
+			} else if (delta >= 2u) {
+				want_lvl = (max_lvl - 1 > cur_lvl) ? max_lvl - 1 : cur_lvl;
+				if (want_lvl < max_lvl - 1) want_lvl = max_lvl - 1;
+				hold_ticks = 5u;
+			} else if (delta >= 1u) {
+				want_lvl = (cur_lvl > 3) ? cur_lvl : 3;
+				hold_ticks = 4u;
+			} else {
+				if (hold_ticks > 0u) {
+					hold_ticks--;
+				} else if (cur_lvl > 0) {
+					want_lvl = cur_lvl - 1;
+				}
+			}
+		}
+		if (want_lvl != cur_lvl) {
+			if (gpueb_commit_opp_pair(gMaliDvfsLevels[want_lvl].top_opp,
+			    gMaliDvfsLevels[want_lvl].stack_opp, true)) {
+				cur_lvl = want_lvl;
+				failures = 0u;
+			} else if (++failures >= 3u) {
+				printf("mali: dvfs: 3 consecutive GPUEB failures; pausing auto DVFS\n");
+				__atomic_store_n(&gMaliDvfsMode, 0, __ATOMIC_RELAXED);
+			}
+		}
+	}
+}
+
+void
+pearl_gpufreq_shell(const char *args, void (*out)(const char *))
+{
+	if (!out) return;
+	while (args && *args == ' ') args++;
+	if (args && !strcmp(args, "auto")) {
+		__atomic_store_n(&gMaliDvfsMode, 1, __ATOMIC_RELAXED);
+		out("OK gpufreq mode=auto\n");
+		return;
+	}
+	if (args && !strcmp(args, "max")) {
+		__atomic_store_n(&gMaliDvfsMode, 2, __ATOMIC_RELAXED);
+		(void)gpueb_commit_opp_pair(0, 0, true);
+		out("OK gpufreq mode=max (top=0/880MHz stack=0/950MHz)\n");
+		return;
+	}
+	if (args && !strcmp(args, "off")) {
+		__atomic_store_n(&gMaliDvfsMode, 0, __ATOMIC_RELAXED);
+		out("OK gpufreq mode=off\n");
+		return;
+	}
+	if (args && !strncmp(args, "opp ", 4)) {
+		const char *p = args + 4;
+		while (*p == ' ') p++;
+		int opp = 0;
+		while (*p >= '0' && *p <= '9') { opp = opp * 10 + (*p++ - '0'); }
+		if (opp < 0 || opp > 41) {
+			out("ERR opp must be 0..41\n");
+			return;
+		}
+		int top = (opp <= 4) ? 0 : (opp <= 12) ? 1 : (opp <= 24) ? 2 : (opp <= 34) ? 3 : 4;
+		__atomic_store_n(&gMaliDvfsMode, 3, __ATOMIC_RELAXED);
+		if (!gpueb_commit_opp_pair(top, opp, true)) {
+			out("ERR gpueb commit failed\n");
+			return;
+		}
+		char buf[96];
+		snprintf(buf, sizeof(buf), "OK top_opp=%d stack_opp=%d\n", top, opp);
+		out(buf);
+		return;
+	}
+	char buf[256];
+	int mode = __atomic_load_n(&gMaliDvfsMode, __ATOMIC_RELAXED);
+	uint32_t g_khz = 0u, s_khz = 0u;
+	if (gpueb_pll != 0 && gpueb_bringup_held && !__atomic_load_n(&gMaliStopped, __ATOMIC_ACQUIRE)) {
+		g_khz = gpueb_pll_khz(reg_rd(gpueb_pll, MALI_MFGPLL_CON1));
+		s_khz = gpueb_pll_khz(reg_rd(gpueb_pll, MALI_MFGSCPLL_CON1));
+	}
+	snprintf(buf, sizeof(buf),
+	    "gpufreq mode=%s (%d) held=%u top_opp=%d stack_opp=%d pll_khz=%u/%u submits=%llu rate_50ms=%u\n",
+	    mode == 1 ? "auto" : mode == 2 ? "max" : mode == 3 ? "manual" : "off",
+	    mode, gpueb_bringup_held ? 1u : 0u,
+	    __atomic_load_n(&gMaliDvfsCurTop, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gMaliDvfsCurStack, __ATOMIC_RELAXED),
+	    g_khz, s_khz,
+	    (unsigned long long)__atomic_load_n(&gMaliDvfsSubmits, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gMaliDvfsLastRate, __ATOMIC_RELAXED));
+	out(buf);
 }
 
 /*
@@ -9982,6 +10196,15 @@ pearl_gpueb_bringup_power_on(void)
 		delay(2000);
 		gpueb_log_clocks("after opp");
 		gpueb_dump_shared("after stack commit");
+		__atomic_store_n(&gMaliDvfsCurTop, gMaliOpp > 4 ? 4 : gMaliOpp, __ATOMIC_RELAXED);
+		__atomic_store_n(&gMaliDvfsCurStack, gMaliOpp, __ATOMIC_RELAXED);
+	}
+	if (gMaliDvfs && !__atomic_exchange_n(&gMaliDvfsStarted, 1u, __ATOMIC_ACQ_REL)) {
+		thread_t dvfs_thread = THREAD_NULL;
+		if (kernel_thread_start(pearl_gpu_dvfs_thread, NULL, &dvfs_thread) == KERN_SUCCESS) {
+			thread_deallocate(dvfs_thread);
+			printf("mali: dvfs: dynamic GPU TOP/STACK governor started (50ms)\n");
+		}
 	}
 	return true;
 }
@@ -10482,10 +10705,16 @@ pearl_mali610_init(void)
 	}
 	{
 		int opp = -1;
+		unsigned dvfs = 1u;
 
-		if (PE_parse_boot_argn("mali_opp", &opp, sizeof(opp)) && opp >= 0 && opp <= 39) {
+		if (PE_parse_boot_argn("mali_opp", &opp, sizeof(opp)) && opp >= 0 && opp <= 41) {
 			gMaliOpp = opp;
 		}
+		if (PE_parse_boot_argn("mali_dvfs", &dvfs, sizeof(dvfs))) {
+			gMaliDvfs = dvfs ? 1u : 0u;
+		}
+		PE_parse_boot_argn("mali_dvfs_log", &gMaliDvfsLog, sizeof(gMaliDvfsLog));
+		__atomic_store_n(&gMaliDvfsMode, gMaliDvfs ? 1 : 0, __ATOMIC_RELAXED);
 	}
 	{
 		unsigned sema = 0;

@@ -1781,3 +1781,36 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
 }
 
 #endif /* defined(__arm64__) */
+
+void
+pearl_sched_sample_cluster(unsigned first_cpu, unsigned last_cpu,
+    unsigned *busy_out, unsigned *total_out, unsigned *max_pri_out)
+{
+	unsigned busy = 0U;
+	unsigned total = 0U;
+	unsigned max_pri = 0U;
+
+	for (unsigned c = first_cpu; c <= last_cpu && c < MAX_SCHED_CPUS; ++c) {
+		processor_t p = processor_array[c];
+		if (!p) {
+			continue;
+		}
+		total++;
+		if (p->state == PROCESSOR_RUNNING || p->state == PROCESSOR_DISPATCHING) {
+			busy++;
+			if (p->current_pri > (int)max_pri) {
+				max_pri = (unsigned)p->current_pri;
+			}
+		}
+	}
+	if (busy_out) {
+		*busy_out = busy;
+	}
+	if (total_out) {
+		*total_out = total;
+	}
+	if (max_pri_out) {
+		*max_pri_out = max_pri;
+	}
+}
+

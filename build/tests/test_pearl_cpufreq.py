@@ -33,6 +33,8 @@ MODEL = r'''
 #include <string.h>
 
 extern void pearl_cpufreq_probe(void);
+extern unsigned pearl_cpufreq_target_opp(unsigned domain, unsigned opp_count,
+    unsigned cur_opp, unsigned load_pct, unsigned max_pri, unsigned *hold_ticks);
 
 static uint32_t registers[0x4000 / sizeof(uint32_t)];
 static int option = -1;
@@ -41,7 +43,7 @@ static bool fail_map;
 
 bool PE_parse_boot_argn(const char *name, void *value, int bytes)
 {
-    assert(!strcmp(name, "hw-freq-log") && bytes == sizeof(option));
+    assert((!strcmp(name, "hw-freq-log") || !strcmp(name, "freqlog")) && bytes == sizeof(option));
     if (option < 0) {
         return false;
     }
@@ -99,6 +101,19 @@ int main(int argc, char **argv)
     pearl_cpufreq_probe();
     pearl_cpufreq_probe();
     assert(maps == 1 && unmaps == (fail_map ? 0 : 1));
+    unsigned hold = 0;
+    /* Prime domain boosts immediately on foreground priority (47) and holds before ramp-down. */
+    assert(pearl_cpufreq_target_opp(2, 16, 15, 10, 47, &hold) == 0 && hold == 6);
+    assert(pearl_cpufreq_target_opp(2, 16, 0, 0, 0, &hold) == 0 && hold == 5);
+    hold = 0;
+    assert(pearl_cpufreq_target_opp(2, 16, 0, 0, 0, &hold) == 2);
+    /* Big domain boosts immediately on user-initiated priority (37). */
+    assert(pearl_cpufreq_target_opp(1, 16, 15, 20, 37, &hold) == 0 && hold == 6);
+    /* Little domain scales proportionally with load. */
+    hold = 0;
+    assert(pearl_cpufreq_target_opp(0, 16, 15, 80, 20, &hold) == 0);
+    hold = 0;
+    assert(pearl_cpufreq_target_opp(0, 16, 15, 0, 20, &hold) == 15);
     return 0;
 }
 '''

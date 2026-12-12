@@ -1,36 +1,103 @@
 --- a/osfmk/kern/sched_prim.c
 +++ b/osfmk/kern/sched_prim.c
-@@ -5083,6 +5083,16 @@
+@@ -5083,6 +5083,28 @@
  				 * idle processor. The platform layer had an opportunity to provide
  				 * the "least cost idle" processor above.
  				 */
 +#if defined(__arm64__)
-+				/* On MT6895 Pearl (cpu 0..3 = Cortex-A55, cpu 4..7 = Cortex-A78),
-+				 * do not stay sticky on an idle little core when a big core is idle. */
-+				if (processor->cpu_id < 4 &&
-+				    (pset->cpu_state_map[PROCESSOR_IDLE] &
-+				     pset->primary_map & pset->recommended_bitmask & 0xf0ULL) != 0) {
-+					processor = PROCESSOR_NULL;
-+					break;
++				{
++					/* MT6895/MT6896 Pearl 3-cluster topology:
++					 *   Cluster 0 (LITTLE): cpu 0..3 (0x0f) Cortex-A55
++					 *   Cluster 1 (BIG):    cpu 4..6 (0x70) Cortex-A78
++					 *   Cluster 2 (PRIME):  cpu 7    (0x80) Cortex-A78 Prime
++					 * Keep background/utility threads on LITTLE when available, and
++					 * move default/interactive/UI threads off LITTLE onto BIG/PRIME. */
++					bool is_bg_util = (thread->base_pri <= BASEPRI_UTILITY &&
++					    thread->sched_pri < BASEPRI_USER_INITIATED);
++					uint64_t idle_map = pset->cpu_state_map[PROCESSOR_IDLE] &
++					    pset->primary_map & pset->recommended_bitmask;
++					if (!is_bg_util && processor->cpu_id < 4 && (idle_map & 0xf0ULL) != 0) {
++						processor = PROCESSOR_NULL;
++						break;
++					}
++					if (is_bg_util && processor->cpu_id >= 4 && (idle_map & 0x0fULL) != 0) {
++						processor = PROCESSOR_NULL;
++						break;
++					}
 +				}
 +#endif
  				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
  					return processor;
  				}
-@@ -5246,7 +5256,12 @@
+@@ -5246,7 +5268,67 @@
  		/* there shouldn't be a pending AST if the processor is idle */
  		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
  
 +#if defined(__arm64__)
-+		/* Prefer higher-numbered big Cortex-A78 cores (cpu 4..7) over A55 (cpu 0..3). */
-+		int cpuid = bit_first(idle_primary_map);
++		/* MT6895/MT6896 3-cluster idle selection:
++		 *   bg/utility (< USER_INITIATED): LITTLE (0..3) -> BIG (4..6) -> PRIME (7)
++		 *   foreground/UI (>= FOREGROUND): PRIME (7) -> BIG (6..4) -> preempt BIG/PRIME -> LITTLE
++		 *   user-initiated (37..46):       BIG (6..4) -> PRIME (7) -> preempt BIG/PRIME -> LITTLE
++		 *   default (31..36):              BIG (6..4) -> PRIME (7) -> LITTLE (3..0) */
++		int cpuid = -1;
++		bool is_bg_util = (thread->base_pri <= BASEPRI_UTILITY &&
++		    thread->sched_pri < BASEPRI_USER_INITIATED);
++		if (is_bg_util) {
++			uint64_t m = idle_primary_map & 0x0fULL;
++			if (m) {
++				cpuid = lsb_first(m);
++			} else if ((m = idle_primary_map & 0x70ULL) != 0) {
++				cpuid = lsb_first(m);
++			} else {
++				cpuid = bit_first(idle_primary_map);
++			}
++		} else if (thread->sched_pri >= BASEPRI_FOREGROUND) {
++			uint64_t m = idle_primary_map & 0x80ULL;
++			if (m) {
++				cpuid = bit_first(m);
++			} else if ((m = idle_primary_map & 0x70ULL) != 0) {
++				cpuid = bit_first(m);
++			}
++		} else {
++			uint64_t m = idle_primary_map & 0x70ULL;
++			if (m) {
++				cpuid = bit_first(m);
++			} else if ((m = idle_primary_map & 0x80ULL) != 0) {
++				cpuid = bit_first(m);
++			}
++		}
++		if (cpuid >= 0) {
++			processor = processor_array[cpuid];
++			return processor;
++		}
++		/* For interactive/UI threads (>= USER_INITIATED), if all BIG/PRIME cores are busy,
++		 * prefer preempting a lower-priority BIG/PRIME core before falling back to LITTLE. */
++		if (thread->sched_pri >= BASEPRI_USER_INITIATED && (idle_primary_map & 0x0fULL) != 0) {
++			uint64_t perf_active = ((pset->cpu_state_map[PROCESSOR_RUNNING] |
++			    pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
++			    pset->recommended_bitmask & ~pset->pending_AST_URGENT_cpu_mask & 0xf0ULL);
++			integer_t perf_low_pri = thread->sched_pri;
++			processor_t perf_victim = PROCESSOR_NULL;
++			for (int pid = bit_first(perf_active); pid >= 0; pid = bit_next(perf_active, pid)) {
++				processor_t cand = processor_array[pid];
++				if (cand->current_pri < perf_low_pri) {
++					perf_low_pri = cand->current_pri;
++					perf_victim = cand;
++				}
++			}
++			if (perf_victim != PROCESSOR_NULL) {
++				pset->last_chosen = perf_victim->cpu_id;
++				return perf_victim;
++			}
++		}
++		cpuid = bit_first(idle_primary_map);
 +#else
  		int cpuid = lsb_first(idle_primary_map);
 +#endif
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;
-@@ -5391,7 +5406,11 @@
+@@ -5391,7 +5473,11 @@
  		 */
  		if (lc_processor == PROCESSOR_NULL) {
  			cpumap_t available_map = pset_available_cpumap(pset);
@@ -42,3 +109,38 @@
  			if (cpuid >= 0) {
  				lc_processor = processor_array[cpuid];
  				lowest_count = SCHED(processor_runq_count)(lc_processor);
+@@ -8308,7 +8394,12 @@
+ 		primary_map = bit_ror64(primary_map, 1);
+ 	}
+ 
++#if defined(__arm64__)
++	/* Prefer PRIME (cpu 7) -> BIG (cpu 6..4) -> LITTLE (cpu 3..0) for realtime threads. */
++	int rotid = bit_first(primary_map);
++#else
+ 	int rotid = lsb_first(primary_map);
++#endif
+ 	if (rotid >= 0) {
+ 		int cpuid = avoid_cpu0 ? ((rotid + 1) & 63) : rotid;
+ 
+--- a/osfmk/kern/sched_dualq.c
++++ b/osfmk/kern/sched_dualq.c
+@@ -556,6 +556,19 @@
+ 		return false;
+ 	}
+ 
++#if defined(__arm64__)
++	/* MT6895/MT6896 Pearl: migrate interactive/UI threads off LITTLE (cpu 0..3)
++	 * whenever a BIG/PRIME core (cpu 4..7) is idle. */
++	if (processor->cpu_id < 4 && thread->bound_processor == PROCESSOR_NULL &&
++	    thread->sched_pri >= BASEPRI_USER_INITIATED) {
++		processor_set_t pset = processor->processor_set;
++		if (pset && (pset->cpu_state_map[PROCESSOR_IDLE] &
++		    pset->primary_map & pset->recommended_bitmask & 0xf0ULL) != 0) {
++			return true;
++		}
++	}
++#endif
++
+ 	if (processor->processor_primary != processor) {
+ 		/*
+ 		 * This is a secondary SMT processor.  If the primary is running

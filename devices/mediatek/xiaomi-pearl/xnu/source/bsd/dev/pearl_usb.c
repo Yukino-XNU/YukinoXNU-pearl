@@ -2815,11 +2815,11 @@ apple_lockdown_reply(struct apple_conn *c, const uint8_t *p, uint32_t n,
         else if (apple_contains(p, n, "CPUArchitecture"))
             v = "arm64";
         else if (apple_contains(p, n, "RegulatoryModelNumber"))
-            v = "A1865";
+            v = "23054RA19C";
         else if (apple_contains(p, n, "ModelName"))
             v = "iPhone X";
         else if (apple_contains(p, n, "ModelNumber"))
-            v = "MQA52CH/A";
+            v = "23054RA19C";
         else if (apple_contains(p, n, "ProductName"))
             v = "iPhone10,3";
         else if (apple_contains(p, n, "ActivationState"))
@@ -4208,6 +4208,18 @@ shell_execute(char *line)
         shell_printf(error ? "ERR %d\n" : "OK\n", error);
         return error;
     }
+    if (!strcmp(line, "bluetooth address")) {
+        extern void pearl_bluetooth_address(void (*)(const char *)) __attribute__((weak));
+        if (!pearl_bluetooth_address) { shell_puts("ERR nobluetooth\n"); return ENODEV; }
+        pearl_bluetooth_address(shell_puts);
+        return 0;
+    }
+    if (!strcmp(line, "bluetooth status")) {
+        extern void pearl_bluetooth_status(void (*)(const char *)) __attribute__((weak));
+        if (!pearl_bluetooth_status) { shell_puts("ERR nobluetooth\n"); return ENODEV; }
+        pearl_bluetooth_status(shell_puts);
+        return 0;
+    }
     if (!strcmp(line, "modem") || !strncmp(line, "modem ", 6)) {
         extern void pearl_modem_shell(const char *, void (*)(const char *)) __attribute__((weak));
         if (pearl_modem_shell) {
@@ -4215,6 +4227,24 @@ shell_execute(char *line)
             return 0;
         }
         shell_puts("ERR nomodem\n");
+        return ENODEV;
+    }
+    if (!strcmp(line, "cpufreq") || !strncmp(line, "cpufreq ", 8)) {
+        extern void pearl_cpufreq_shell(const char *, void (*)(const char *)) __attribute__((weak));
+        if (pearl_cpufreq_shell) {
+            pearl_cpufreq_shell(line[7] ? line + 8 : "", shell_puts);
+            return 0;
+        }
+        shell_puts("ERR nocpufreq\n");
+        return ENODEV;
+    }
+    if (!strcmp(line, "gpufreq") || !strncmp(line, "gpufreq ", 8)) {
+        extern void pearl_gpufreq_shell(const char *, void (*)(const char *)) __attribute__((weak));
+        if (pearl_gpufreq_shell) {
+            pearl_gpufreq_shell(line[7] ? line + 8 : "", shell_puts);
+            return 0;
+        }
+        shell_puts("ERR nogpufreq\n");
         return ENODEV;
     }
     shell_puts("ERR unknown\n");
