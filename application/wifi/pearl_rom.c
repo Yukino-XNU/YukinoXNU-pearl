@@ -41,11 +41,17 @@ int pearl_wifi_rom_probe(const struct pearl_wifi_rom_io *io,lk_u64 emi,
        !patch(&p,0x18000054U,0xffffffffU,3)||
        !patch(&p,0x18000070U,0xffffffffU,0)||
        !patch(&p,0x18000074U,0xffffffffU,1))goto cleanup;
-    /* Exclusive CONN lifetime: Android clears the complete20KiB SYSRAM.
+    /* Exclusive CONN lifetime: Android clears the complete 20KiB SYSRAM.
+     * When BGF is already live (RGU+0x20 bit 7), preserve BT's CMDBT image
+     * and shared A-die/radio state instead of wiping SYSRAM underneath it.
      * Copy only the real D-die efuse; do not fabricate A-die calibration.
-     * Build mode3 and26MHz co-clock1 match the captured original Android. */
-    for(lk_u32 a=0x18050000U;a<0x18055000U;a+=4)
-        if(!write_reg(&p,a,0))goto cleanup;
+     * Build mode 3 and 26MHz co-clock 1 match the captured original Android. */
+    lk_u32 bgf_power=0,radio=0;
+    if(!read_reg(&p,0x18000020U,&bgf_power))goto cleanup;
+    if(!(bgf_power&128U)){
+        for(lk_u32 a=0x18050000U;a<0x18055000U;a+=4)
+            if(!write_reg(&p,a,0))goto cleanup;
+    }else if(!read_reg(&p,0x18053834U,&radio)||!write_reg(&p,0x18053834U,radio|(1U<<3)))goto cleanup;
     if(!read_reg(&p,0x18011020U,&efuse)||!write_reg(&p,0x18053820U,efuse)||
        !write_reg(&p,0x18053838U,3)||!write_reg(&p,0x1805383cU,1))goto cleanup;
     /* SOC7 WMMCU bus timeout defaults, before releasing reset. */

@@ -1162,6 +1162,10 @@ bsdinit_task(void)
 	(void)yukino_data_mount();
 	extern void pearl_audio_devfs_init(void);
 	pearl_audio_devfs_init();
+	extern void pearl_bluetooth_bridge_prepare(void);
+	pearl_bluetooth_bridge_prepare();
+	extern void pearl_bluetooth_registry_prepare(void);
+	pearl_bluetooth_registry_prepare();
 	pearl_write_bgra_pref();
 #endif
 	if (pearl_boot_progress) pearl_boot_progress(90);

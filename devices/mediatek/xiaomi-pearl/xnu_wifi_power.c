@@ -151,6 +151,8 @@ static int wifi_conn_ready(struct wifi_power *p)
         (wifi_read(p->top,0x150)&15)==1;
 }
 int pearl_bluetooth_probe(void *,int (*)(void *));
+extern int pearl_bluetooth_live_start(void *,int (*)(void *)) __attribute__((weak));
+extern int pearl_bluetooth_live_busy(void) __attribute__((weak));
 static int wifi_bt_probe_ready(void *context)
 {return wifi_conn_ready(context);}
 static int wifi_identify(struct wifi_power *p)
@@ -1006,6 +1008,9 @@ retained:
 static int wifi_power_cleanup(struct wifi_power *p)
 {
     if (!p->touched) return 1;
+    if(pearl_bluetooth_live_busy&&pearl_bluetooth_live_busy()){
+        pearl_wifi_log("YukinoXNU: CONN retained by live Bluetooth reference\n");return 0;
+    }
     /* Stock shutdown order: AP2CONN TX/RX, then CONN2AP TX/RX. Stop at
      * uncertain protection; never drop power with an unprotected bus. */
     if (!wifi_hold_protection(p) ||
@@ -1156,10 +1161,18 @@ static int wifi_power_run(int enabled,int live)
     }
     if (enabled>=4 && pass) {
         int btprobe=0;
-        if(live && PE_parse_boot_argn("btp",&btprobe,sizeof(btprobe)) && btprobe==1){
-            if(pearl_bluetooth_probe(&p,wifi_bt_probe_ready)){
-                pearl_wifi_log("YukinoXNU: BT cleanup uncertain; CONN retained, WiFi start blocked\n");
-                return 0;
+        if(live && PE_parse_boot_argn("btp",&btprobe,sizeof(btprobe))){
+            if(btprobe==1){
+                if(pearl_bluetooth_probe(&p,wifi_bt_probe_ready)){
+                    pearl_wifi_log("YukinoXNU: BT cleanup uncertain; CONN retained, WiFi start blocked\n");
+                    return 0;
+                }
+            }else if(btprobe==2 && pearl_bluetooth_live_start){
+                /* Start persistent BGF before WFSYS so shared CONN_CFG_ON
+                 * RC/OSC and CMDBT setup never runs under a live Wi-Fi MCU. */
+                live_power=p;
+                if(pearl_bluetooth_live_start(&live_power,wifi_bt_probe_ready))
+                    pearl_wifi_log("YukinoXNU: BT live start failed; retain wireless parent for inspection\n");
             }
         }
         if(!wifi_checkpoint("before-wfsys"))goto cleanup;
@@ -1211,6 +1224,7 @@ int pearl_wifi_power_begin_live(void)
 int pearl_wifi_power_end_live(void)
 {
     if(!live_active)return 0;
+    if(pearl_bluetooth_live_busy&&pearl_bluetooth_live_busy())return -1;
     int error=0;
     /* The caller has stopped WFDMA. Hold the CPU in reset and protect/stop
      * WFSYS before dropping its parent CONN domain. */

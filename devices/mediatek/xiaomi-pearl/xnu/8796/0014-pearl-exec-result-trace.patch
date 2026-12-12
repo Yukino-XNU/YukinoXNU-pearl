@@ -13,17 +13,20 @@
  
  	/*
  	 * For exec, the translock needs to be taken on old proc and not
-@@ -2157,6 +2163,31 @@
- 	if (error) {
+@@ -2158,11 +2164,53 @@
  		goto bad_notrans;
  	}
-+
+ 
 +#if defined(YUKINO_EXPERIMENTAL_CLANG)
 +	/* Observe only the path already validated and copied by exec_save_path. */
 +	if (!strcmp(excpath, "/usr/libexec/backboardd")) {
 +		pearl_exec_target = "backboardd";
 +	} else if (!strcmp(excpath, "/usr/libexec/lsd")) {
 +		pearl_exec_target = "lsd";
++	} else if (!strcmp(excpath, "/usr/sbin/bluetoothd")) {
++		pearl_exec_target = "bluetoothd";
++	} else if (!strcmp(excpath, "/usr/sbin/BlueTool")) {
++		pearl_exec_target = "BlueTool";
 +	} else if (!strcmp(excpath, "/usr/libexec/pearl-system-apps")) {
 +		pearl_exec_target = "pearl-system-apps";
 +	} else if (!strcmp(excpath, "/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/com.apple.datamigrator")) {
@@ -42,10 +45,39 @@
 +		}
 +	}
 +#endif
- 
++
  	/* Use excpath, which contains the copyin-ed exec path */
  	DTRACE_PROC1(exec, uintptr_t, excpath);
-@@ -2304,6 +2335,11 @@
+ 
+ 	ndp = kalloc_type(struct nameidata, Z_WAITOK | Z_ZERO | Z_NOFAIL);
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	if (!strcmp(excpath, "/usr/sbin/BlueTool")) {
++		static const char pearl_bt_override[] = "/private/var/pearl/BlueTool";
++		NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
++		    UIO_SYSSPACE, CAST_USER_ADDR_T(pearl_bt_override), imgp->ip_vfs_context);
++		error = namei(ndp);
++		if (error == 0) {
++			printf("PearlExec: redirect /usr/sbin/BlueTool -> %s pid=%d\n", pearl_bt_override, proc_getpid(p));
++			goto pearl_have_ndp;
++		}
++		bzero(ndp, sizeof(*ndp));
++	}
++#endif
+ 	NDINIT(ndp, LOOKUP, OP_LOOKUP, FOLLOW | LOCKLEAF | AUDITVNPATH1,
+ 	    UIO_SYSSPACE, CAST_USER_ADDR_T(excpath), imgp->ip_vfs_context);
+ 
+@@ -2174,6 +2222,9 @@
+ 		}
+ 		goto bad_notrans;
+ 	}
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++pearl_have_ndp:
++#endif
+ 	imgp->ip_ndp = ndp;     /* successful namei(); call nameidone() later */
+ 	imgp->ip_vp = ndp->ni_vp;       /* if set, need to vnode_put() at some point */
+ 
+@@ -2304,6 +2355,11 @@
  	proc_transend(p, 0);
  
  bad_notrans:
@@ -57,11 +89,10 @@
  	if (imgp->ip_strings) {
  		execargs_free(imgp);
  	}
-@@ -4593,6 +4629,17 @@
- 		psignal_with_reason(p, SIGKILL, exec_failure_reason);
+@@ -4594,6 +4650,17 @@
  		exec_failure_reason = NULL;
  	}
-+
+ 
 +#if defined(YUKINO_EXPERIMENTAL_CLANG)
 +	/* Include failures before image activation without reading the user path. */
 +	if (error != 0 && ap != PROC_NULL && proc_getpid(ap) == 1) {
@@ -72,6 +103,94 @@
 +		}
 +	}
 +#endif
- 
++
  	/* Return to both the parent and the child? */
  	if (imgp != NULL && spawn_no_exec) {
+ 		/*
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1878,6 +1878,25 @@
+ 		    (unsigned int)proc_getcsflags(p), p == current_proc(), desc ? desc : "(none)");
+ 	}
+ #endif
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	if (!strcmp(p->p_comm, "bluetoothd") || !strcmp(p->p_comm, "BlueTool")) {
++		static unsigned bt_exit_reports;
++		if (__atomic_fetch_add(&bt_exit_reports, 1, __ATOMIC_RELAXED) < 48U) {
++			char *desc = PROC_HAS_EXITREASON(p) ? exit_reason_get_string_desc(p->p_exit_reason) : NULL;
++			printf("PearlExec: exit target=%s pid=%d status=%#x exit=%d signal=%d ns=%u code=%#llx: %.200s\n",
++			    p->p_comm, proc_getpid(p), (unsigned int)rv,
++			    WIFEXITED(rv) ? WEXITSTATUS(rv) : -1,
++			    WIFSIGNALED(rv) ? WTERMSIG(rv) : 0,
++			    PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_namespace : 0,
++			    (unsigned long long)(PROC_HAS_EXITREASON(p) ? p->p_exit_reason->osr_code : 0),
++			    desc ? desc : "(none)");
++			if (p == current_proc()) {
++				extern void pearl_bt_exit_bt(int);
++				pearl_bt_exit_bt(proc_getpid(p));
++			}
++		}
++	}
++#endif
+ 	exception_type_t etype;
+ 
+ 	struct uthread *ut;
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -660,6 +660,29 @@
+ 	struct vfs_context context;
+ 	int error;
+ 
++#if defined(YUKINO_EXPERIMENTAL_CLANG)
++	if ((fd == 1 || fd == 2) && p != PROC_NULL && (!strcmp(p->p_comm, "bluetoothd") || !strcmp(p->p_comm, "BlueTool"))) {
++		static unsigned bt_stdio_reports;
++		if (__atomic_fetch_add(&bt_stdio_reports, 1, __ATOMIC_RELAXED) < 192U) {
++			char b[240]; size_t pos = 0; int cnt = uio_iovcnt(uio);
++			for (int i = 0; i < cnt && pos + 1 < sizeof(b); ++i) {
++				user_addr_t ba = 0; user_size_t bl = 0;
++				if (uio_getiov(uio, i, &ba, &bl) != 0 || bl == 0) continue;
++				size_t tk = sizeof(b) - 1 - pos;
++				if (bl < tk) tk = (size_t)bl;
++				if (copyin(ba, b + pos, tk) != 0) break;
++				pos += tk;
++			}
++			for (size_t k = 0; k < pos; ++k) {
++				unsigned char c = (unsigned char)b[k];
++				if (c == '\n' || c == '\r') b[k] = ' ';
++				else if (c < 0x20 || c >= 0x7f) b[k] = '.';
++			}
++			b[pos] = '\0';
++			if (pos > 0) printf("PearlBT[%s:%d] fd=%d: %s\n", p->p_comm, proc_getpid(p), fd, b);
++		}
++	}
++#endif
+ 	if ((error = preparefilewrite(p, &fp, fd, flags & FOF_OFFSET, puguard))) {
+ 		*retval = 0;
+ 		return error;
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -907,6 +907,24 @@
+ {
+ 	(void)yukino_user_log("USER EXIT", name, pid, 0, (uint32_t)status, 0, 0, 0);
+ }
++void pearl_bt_exit_bt(int pid);
++void pearl_bt_exit_bt(int pid) {
++	thread_t th = current_thread(); task_t tk = current_task();
++	arm_saved_state_t *ss = find_user_regs(th);
++	uint64_t sl = 0, mh = tk->mach_header_vm_address;
++	vm_shared_region_t sr = vm_shared_region_get(tk);
++	if (sr) { sl = sr->sr_slide; vm_shared_region_deallocate(sr); }
++	if (!ss || !is_saved_state64(ss)) { printf("PearlBTExit[%d]: noregs slide=0x%llx mh=0x%llx\n", pid, sl, mh); return; }
++	uint64_t pc = get_saved_state_pc(ss), lr = get_saved_state_lr(ss), fp = get_saved_state_fp(ss);
++	printf("PearlBTExit[%d]: slide=0x%llx mh=0x%llx pc=0x%llx lr=0x%llx fp=0x%llx\n", pid, sl, mh, pc, lr, fp);
++	char ln[200]; int n = snprintf(ln, sizeof(ln), "PearlBTExit[%d]: bt", pid);
++	for (int i = 0; i < 10 && fp && !(fp & 7) && n < (int)sizeof(ln) - 20; i++) {
++		uint64_t fr[2]; if (copyin((user_addr_t)fp, fr, sizeof(fr))) break;
++		n += snprintf(ln + n, sizeof(ln) - n, " 0x%llx", fr[1]);
++		if (fr[0] <= fp) break; fp = fr[0];
++	}
++	printf("%s\n", ln);
++}
+ #endif /* YUKINO_EXPERIMENTAL_CLANG */
+ 
+ kern_return_t

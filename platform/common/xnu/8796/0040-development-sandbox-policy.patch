@@ -8,7 +8,7 @@
  #include <sys/systm.h>
  #include <sys/ubc_internal.h>
  #include <sys/vnode.h>
-@@ -301,6 +302,49 @@
+@@ -301,6 +302,64 @@
  	return false;
  }
  
@@ -45,7 +45,22 @@
 +}
 +static int yukino_sandbox_privilege(kauth_cred_t cred __unused,int privilege)
 +{
-+    return privilege==PRIV_WORK_INTERVAL && csproc_get_platform_binary(current_proc()) ? 0:EPERM;
++    proc_t p = current_proc();
++    if (!p || !csproc_get_platform_binary(p)) return EPERM;
++    if (privilege == PRIV_WORK_INTERVAL) return 0;
++    const char *ent_name = NULL;
++    switch (privilege) {
++    case PRIV_SKYWALK_REGISTER_USER_PIPE: ent_name = "com.apple.private.skywalk.register-user-pipe"; break;
++    case PRIV_SKYWALK_REGISTER_KERNEL_PIPE: ent_name = "com.apple.private.skywalk.register-kernel-pipe"; break;
++    case PRIV_SKYWALK_REGISTER_NET_IF: ent_name = "com.apple.private.skywalk.register-net-if"; break;
++    case PRIV_SKYWALK_REGISTER_FLOW_SWITCH: ent_name = "com.apple.private.skywalk.register-flow-switch"; break;
++    case PRIV_SKYWALK_LOW_LATENCY_CHANNEL: ent_name = "com.apple.private.skywalk.low-latency-channel"; break;
++    case PRIV_SKYWALK_OBSERVE_ALL: ent_name = "com.apple.private.skywalk.observe-all"; break;
++    case PRIV_SKYWALK_OBSERVE_STATS: ent_name = "com.apple.private.skywalk.observe-stats"; break;
++    default: return EPERM;
++    }
++    void *ent = yukino_proc_entitlements(p);
++    return (ent && yukino_entitlements_bool(ent, ent_name)) ? 0 : EPERM;
 +}
 +static const struct mac_policy_ops yukino_sandbox_ops={
 +    .mpo_policy_syscall=yukino_sandbox_call,.mpo_priv_grant=yukino_sandbox_privilege,
@@ -58,7 +73,7 @@
  static const struct mac_policy_ops yukino_amfi_mac_ops = {
  	.mpo_vnode_check_signature = yukino_amfi_vnode_check_signature,
  };
-@@ -323,5 +369,10 @@
+@@ -323,5 +384,10 @@
  	int error = mac_policy_register(&yukino_amfi_mac_conf, &yukino_amfi_mac_handle, NULL);
  	printf("YukinoXNU iOS: platform binary policy %s (%d)\n",
  	    error ? "NOT registered" : "registered", error);

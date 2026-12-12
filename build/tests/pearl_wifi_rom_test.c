@@ -29,8 +29,13 @@ static void release_check(void){
     assert(*ptr(0x1804b070)==0x04000000&&*ptr(0x1804b074)==0x43ffffff);
     assert(*ptr(0x18000050)==0&&*ptr(0x18000054)==3&&*ptr(0x18000070)==0&&*ptr(0x18000074)==1);
     assert(*ptr(0x18053820)==0x12345678&&*ptr(0x18053838)==3&&*ptr(0x1805383c)==1);
-    for(unsigned a=0x18050000;a<0x18055000;a+=4)
-        if(a!=0x18053820&&a!=0x18053838&&a!=0x1805383c)assert(!*ptr(a));
+    if(!(*ptr(0x18000020)&128U)){
+        for(unsigned a=0x18050000;a<0x18055000;a+=4)
+            if(a!=0x18053820&&a!=0x18053838&&a!=0x1805383c)assert(!*ptr(a));
+    }else{
+        assert(*ptr(0x18050000)==0x16001040U&&*ptr(0x18050ffc)==0xdeadbeefU);
+        assert(*ptr(0x18053834)==((1U<<0)|(1U<<3)));
+    }
     assert((*ptr(0x184f0440)&0x900000ffU)==0x90000003U);
     assert(*ptr(0x18400120)==0x810f0000);
     assert((*ptr(0x18500000)&0xffff021cU)==0x04f5001c);
@@ -218,6 +223,13 @@ int main(void){
     reset_model();extension_mode=2;assert(pearl_wifi_rom_probe(&io,0x8e500000,&r)==-1&&extension_calls==1&&!r.reset_restored);
     reset_model();extension_mode=3;assert(pearl_wifi_rom_probe(&io,0x8e500000,&r)==-1&&extension_calls==1&&!r.reset_restored&&!r.config_restored);
     reset_model();timeout_mode=1;assert(!pearl_wifi_rom_probe(&io,0x8e500000,&r)&&!extension_calls&&!r.extension_called);restored();
-    printf("PASS: actual ROM probe,%u individual I/O faults,5 cb_checkpoint faults, timeout, failed reset and ownership loss\n",total);
+    /* Live BGF coexistence: preserve CMDBT/SYSRAM and BT radio bit when RGU+0x20 bit 7 is set. */
+    io.on_idle=NULL;
+    reset_model();
+    *ptr(0x18000020)=0x42540080U;
+    *ptr(0x18050000)=0x16001040U;*ptr(0x18050ffc)=0xdeadbeefU;*ptr(0x18053834)=1U;
+    assert(pearl_wifi_rom_probe(&io,0x8e500000,&r)==1&&r.released&&r.ready);restored();
+    assert(*ptr(0x18050000)==0x16001040U&&*ptr(0x18050ffc)==0xdeadbeefU&&*ptr(0x18053834)==9U);
+    printf("PASS: actual ROM probe,%u individual I/O faults,5 cb_checkpoint faults, timeout, failed reset, live-BGF SYSRAM preservation and ownership loss\n",total);
 }
 #endif
