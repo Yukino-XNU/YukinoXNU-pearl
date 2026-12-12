@@ -106,13 +106,13 @@ lk_sc8551_init_safe(const struct lk_power_bus *b, unsigned addr)
      * - BAT_OCP: disabled (bit 7 = 1) since Pearl routes IBAT sensing to BQ28Z610, not SC8551
      * - AC_OVP:  13000 mV -> (13000 - 11000) / 1000 = 2 (0x02)
      * - BUS_OVP: 12000 mV -> (12000 - 6000) / 50 = 120 (0x78)
-     * - BUS_OCP: 3500 mA -> (3500 - 1000) / 250 = 10 (0x0A), enabled
+     * - BUS_OCP: 4500 mA -> (4500 - 1000) / 250 = 14 (0x0E), enabled (matches Pearl live.dts)
      * - Watchdog: disabled (bit 2 = 1 in CTRL_REG, matching Xiaomi sc8551_init_device) */
     if (sc_update8(b, addr, SC8551_REG_BAT_OVP, 0xBFU, 42U) ||
         sc_update8(b, addr, SC8551_REG_BAT_OCP, 0xFFU, 0x80U | 60U) ||
         sc_update8(b, addr, SC8551_REG_AC_PROTECT, 0x07U, 2U) ||
         sc_update8(b, addr, SC8551_REG_BUS_OVP, 0x7FU, 120U) ||
-        sc_update8(b, addr, SC8551_REG_BUS_OCP_UCP, 0x8FU, 10U) ||
+        sc_update8(b, addr, SC8551_REG_BUS_OCP_UCP, 0x8FU, 14U) ||
         sc_update8(b, addr, SC8551_REG_CTRL, SC8551_WD_TIMEOUT_DIS_BIT,
             SC8551_WD_TIMEOUT_DIS_BIT))
         return -1;

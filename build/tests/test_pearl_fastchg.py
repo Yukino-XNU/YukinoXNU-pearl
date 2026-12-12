@@ -77,7 +77,7 @@ int main(void)
     /* Verify OVP/OCP settings match Pearl live.dts (BAT_OVP/BUS_OCP enabled, BAT_OCP disabled). */
     assert((sc_regs[0x00] & 0x80) == 0 && (sc_regs[0x00] & 0x3F) == 42);
     assert((sc_regs[0x02] & 0x80) == 0x80 && (sc_regs[0x02] & 0x7F) == 60);
-    assert((sc_regs[0x08] & 0x80) == 0 && (sc_regs[0x08] & 0x0F) == 10);
+    assert((sc_regs[0x08] & 0x80) == 0 && (sc_regs[0x08] & 0x0F) == 14);
     assert((sc_regs[0x0B] & 0x04) == 0x04);
     assert(lk_sc8551_is_off(&bus, sc_addr) == 1);
 

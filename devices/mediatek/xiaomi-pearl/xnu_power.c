@@ -169,6 +169,8 @@ pearl_fastchg_thread(void *param __unused, wait_result_t wr __unused)
         /* Always establish Fixed 5V explicit contract on initial Source_Capabilities first
          * (many PD 3.0 chargers reject direct PPS APDO requests before an explicit contract). */
         if (g_pd.state == LK_PD_HAVE_CAPS && g_pd.fixed5v_pos) {
+            if (g_cp_stage != CP_STAGE_IDLE)
+                cp_force_off_locked("re-caps", now_ms);
             (void)lk_mt6375_pd_request_fixed5v(&charger, 0x4e, &g_pd, g_pd.fixed5v_ma, now_ms);
             goto next_sleep;
         }
@@ -240,29 +242,40 @@ pearl_fastchg_thread(void *param __unused, wait_result_t wr __unused)
                 cp_force_off_locked(g_cp.chg_enabled ? "no-switch" : "wd-off", now_ms);
             } else {
                 unsigned target_ibus = g_pd.pps_max_ma;
-                if (target_ibus > 3000U)
-                    target_ibus = 3000U;
-                if (last_sample.temperature_decic >= 390 && target_ibus > 2000U)
+                if (target_ibus > 4200U)
+                    target_ibus = 4200U;
+                if (last_sample.temperature_decic >= 410 && target_ibus > 2000U)
                     target_ibus = 2000U;
+                else if (last_sample.temperature_decic >= 390 && target_ibus > 3000U)
+                    target_ibus = 3000U;
 
-                unsigned next_v = g_pps_vreq_mv;
-                if (g_cp.switching) {
-                    if (last_sample.voltage_mv >= 4300U || g_cp.ibus_ma > target_ibus + 100U) {
-                        if (next_v > g_pd.pps_min_mv + 40U)
-                            next_v -= 40U;
-                    } else if (g_cp.ibus_ma + 200U < target_ibus && last_sample.voltage_mv < 4280U) {
-                        if (next_v + 40U <= g_pd.pps_max_mv && next_v + 40U <= 9600U)
-                            next_v += 40U;
+                /* Wait for any in-flight PPS Request -> ACCEPT -> PS_RDY transaction to finish
+                 * and rate-limit closed-loop steps to >= 300ms so we never flood the charger. */
+                if (g_pd.state == LK_PD_READY && g_pd.contract_ready) {
+                    unsigned next_v = g_pps_vreq_mv;
+                    int can_step = (now_ms >= g_pd.last_req_ms + 300U);
+                    if (can_step && g_cp.switching) {
+                        if (last_sample.voltage_mv >= 4300U || g_cp.ibus_ma > target_ibus + 100U) {
+                            if (next_v > g_pd.pps_min_mv + 40U)
+                                next_v -= 40U;
+                        } else if (g_cp.ibus_ma + 150U < target_ibus && last_sample.voltage_mv < 4280U) {
+                            unsigned step_mv = (g_cp.ibus_ma + 800U < target_ibus) ? 80U : 40U;
+                            if (next_v + step_mv <= g_pd.pps_max_mv && next_v + step_mv <= 10500U)
+                                next_v += step_mv;
+                        }
                     }
-                }
-                /* Update PPS voltage or send 3s keep-alive (USB-PD PPS requires < 10s). */
-                if (next_v != g_pps_vreq_mv || now_ms >= g_pd.last_req_ms + 3000U) {
-                    g_pps_vreq_mv = next_v;
-                    g_pps_ireq_ma = target_ibus;
-                    if (lk_mt6375_pd_request_pps(&charger, 0x4e, &g_pd,
-                            g_pps_vreq_mv, g_pps_ireq_ma, now_ms)) {
-                        cp_force_off_locked("pps-keepalive-err", now_ms);
+                    int need_update = can_step && (next_v != g_pps_vreq_mv || target_ibus != g_pps_ireq_ma);
+                    int need_keepalive = (now_ms >= g_pd.last_req_ms + 3000U);
+                    if (need_update || need_keepalive) {
+                        g_pps_vreq_mv = next_v;
+                        g_pps_ireq_ma = target_ibus;
+                        if (lk_mt6375_pd_request_pps(&charger, 0x4e, &g_pd,
+                                g_pps_vreq_mv, g_pps_ireq_ma, now_ms)) {
+                            cp_force_off_locked("pps-keepalive-err", now_ms);
+                        }
                     }
+                } else if (now_ms > g_pd.last_req_ms + 2500U) {
+                    cp_force_off_locked("pps-req-timeout", now_ms);
                 }
             }
         }
