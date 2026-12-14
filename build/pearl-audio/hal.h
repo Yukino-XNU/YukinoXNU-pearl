@@ -148,6 +148,8 @@ enum {
     kAudioDevicePropertyPreferredChannelLayout = PEARL_FCC('s', 'r', 'n', 'd'),
     kAudioDevicePropertyZeroTimeStampPeriod = PEARL_FCC('r', 'i', 'n', 'g'),
     kAudioDevicePropertyClockIsStable = PEARL_FCC('c', 's', 't', 'b'),
+    kAudioDevicePropertyBufferFrameSize = PEARL_FCC('f', 's', 'i', 'z'),
+    kAudioDevicePropertyBufferFrameSizeRange = PEARL_FCC('f', 's', 'z', '#'),
 
     kAudioStreamPropertyIsActive = PEARL_FCC('s', 'a', 'c', 't'),
     kAudioStreamPropertyDirection = PEARL_FCC('s', 'd', 'i', 'r'),
@@ -161,6 +163,7 @@ enum {
 
     kAudioDeviceTransportTypeBuiltIn = PEARL_FCC('b', 'l', 't', 'n'),
     kAudioStreamTerminalTypeSpeaker = PEARL_FCC('s', 'p', 'k', 'r'),
+    kPearlChannelLabelMono = 42,
 
     kAudioServerPlugInIOOperationWriteMix = PEARL_FCC('r', 'i', 't', 'e'),
 

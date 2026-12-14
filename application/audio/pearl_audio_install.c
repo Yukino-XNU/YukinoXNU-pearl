@@ -14,6 +14,9 @@ struct nameidata;
 #include <sys/proc.h>
 #include <sys/vm.h> /* current_proc(), as in pearl_gpu_install.c */
 #include <sys/mount.h>
+#define KERNEL_MOUNT_NOAUTH 0x01
+extern int kernel_mount(const char *, vnode_t, vnode_t, const char *, void *,
+                        size_t, int, uint32_t, vfs_context_t);
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 #include <sys/uio.h>
@@ -52,6 +55,28 @@ static int check_dir(vnode_t vp)
     return error;
 }
 
+static int g_hal_install_rc = -1;
+static int g_hal_ramfs_used = 0;
+static int g_va_rc = -1;
+static int g_va_ramfs_used = 0;
+
+void pearl_audio_hal_status(char *buf, size_t len)
+{
+    if (!buf || !len)
+        return;
+    snprintf(buf, len, "hal_rc=%d hal_ramfs=%d va_rc=%d va_ramfs=%d",
+             g_hal_install_rc, g_hal_ramfs_used, g_va_rc, g_va_ramfs_used);
+}
+
+static int mount_ramfs_over(const char *path)
+{
+    int error = kernel_mount("ramfs", NULLVP, NULLVP, path,
+                             NULL, 0, 0, KERNEL_MOUNT_NOAUTH,
+                             vfs_context_kernel());
+    printf("YukinoXNU: AUD HAL mount ramfs %s error=%d\n", path, error);
+    return error;
+}
+
 static int ensure_bundle_dir(vnode_t *out)
 {
     vfs_context_t ctx = vfs_context_current();
@@ -74,6 +99,28 @@ static int ensure_bundle_dir(vnode_t *out)
             VATTR_SET(&va, va_type, VDIR);
             va.va_vaflags = VA_EXCLUSIVE;
             error = VNOP_MKDIR(parent, &dir, &cn, &va, ctx);
+            if (error == ENOTSUP || error == EROFS) {
+                /* Read-only APFS rootfs: overlay HAL dir with writable ramfs. */
+                vnode_put(parent);
+                parent = NULL;
+                error = mount_ramfs_over(PEARL_AUDIO_HAL_DIR);
+                if (!error) {
+                    g_hal_ramfs_used = 1;
+                    error = vnode_lookup(PEARL_AUDIO_HAL_DIR, 0, &parent, ctx);
+                }
+                if (!error)
+                    error = check_dir(parent);
+                if (!error) {
+                    name_component(&cn, name, CREATE);
+                    VATTR_INIT(&va);
+                    VATTR_SET(&va, va_uid, 0);
+                    VATTR_SET(&va, va_gid, 0);
+                    VATTR_SET(&va, va_mode, 0755);
+                    VATTR_SET(&va, va_type, VDIR);
+                    va.va_vaflags = VA_EXCLUSIVE;
+                    error = VNOP_MKDIR(parent, &dir, &cn, &va, ctx);
+                }
+            }
             printf("YukinoXNU: AUD HAL mkdir %s error=%d\n",
                    PEARL_AUDIO_HAL_BUNDLE, error);
             if (!error)
@@ -271,10 +318,21 @@ static void virtual_audio_select(void)
     const char *from = enable == 1 ? PEARL_AUDIO_VA_OFF_DIR : PEARL_AUDIO_VA_ON_DIR;
     const char *to = enable == 1 ? PEARL_AUDIO_VA_ON_DIR : PEARL_AUDIO_VA_OFF_DIR;
     int error = move_virtual_audio(from, to);
+    if (enable != 1 && error != 0 && error != EALREADY) {
+        /* Read-only APFS rootfs cannot rename VirtualAudio.plugin; shadow
+         * /Library/Audio/Plug-Ins/HAL with an empty ramfs so mediaserverd
+         * selects PearlAudio.driver instead of silent VirtualAudio. */
+        int merr = mount_ramfs_over(PEARL_AUDIO_VA_ON_DIR);
+        if (!merr) {
+            g_va_ramfs_used = 1;
+            error = 0;
+        }
+    }
+    g_va_rc = (error == EALREADY) ? 0 : error;
     printf("YukinoXNU: AUD VA %s %s error=%d\n", PEARL_AUDIO_VA_BUNDLE,
            error == EALREADY ? (enable == 1 ? "already enabled" : "already disabled")
            : error ? "move failed" : (enable == 1 ? "enabled" : "disabled"),
-           error == EALREADY ? 0 : error);
+           g_va_rc);
 }
 
 void pearl_audio_hal_install(void)
@@ -284,11 +342,13 @@ void pearl_audio_hal_install(void)
     unsigned count = pearl_audio_hal_bundle(&files);
 
     if (!count) {
+        g_hal_install_rc = ENOENT;
         printf("YukinoXNU: AUD HAL bundle not built in; skipped\n");
         return;
     }
     PE_parse_boot_argn("yukino-root-rw", &writable, sizeof(writable));
     if (writable != 1) {
+        g_hal_install_rc = EROFS;
         printf("YukinoXNU: AUD HAL root not writable (yukino-root-rw=%d); skipped\n",
                writable);
         return;
@@ -296,12 +356,14 @@ void pearl_audio_hal_install(void)
     virtual_audio_select();
     int bad = pearl_audio_hal_validate(files, count);
     if (bad) {
+        g_hal_install_rc = EINVAL;
         printf("YukinoXNU: AUD HAL bundle rejected (%d)\n", bad);
         return;
     }
     vnode_t dir = NULL;
     int error = ensure_bundle_dir(&dir);
     if (error) {
+        g_hal_install_rc = error;
         printf("YukinoXNU: AUD HAL bundle directory error=%d\n", error);
         return;
     }
@@ -312,6 +374,7 @@ void pearl_audio_hal_install(void)
                action, files[i].bytes, error);
     }
     vnode_put(dir);
+    g_hal_install_rc = error;
     printf("YukinoXNU: AUD HAL PearlAudio.driver %s\n",
            error ? "NOT installed" : "installed; mediaserverd may load it");
 }

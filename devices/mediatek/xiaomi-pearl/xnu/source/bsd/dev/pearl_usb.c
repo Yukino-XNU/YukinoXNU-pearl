@@ -4256,6 +4256,24 @@ shell_execute(char *line)
         shell_puts("ERR nopower\n");
         return ENODEV;
     }
+    if (!strcmp(line, "audio") || !strncmp(line, "audio ", 6)) {
+        extern void pearl_audio_shell(const char *, void (*)(const char *)) __attribute__((weak));
+        if (pearl_audio_shell) {
+            pearl_audio_shell(line[5] ? line + 6 : "", shell_puts);
+            return 0;
+        }
+        shell_puts("ERR noaudio\n");
+        return ENODEV;
+    }
+    if (!strcmp(line, "haptic") || !strncmp(line, "haptic ", 7)) {
+        extern void pearl_haptic_shell(const char *, void (*)(const char *)) __attribute__((weak));
+        if (pearl_haptic_shell) {
+            pearl_haptic_shell(line[6] ? line + 7 : "", shell_puts);
+            return 0;
+        }
+        shell_puts("ERR nohaptic\n");
+        return ENODEV;
+    }
     shell_puts("ERR unknown\n");
     return EINVAL;
 }

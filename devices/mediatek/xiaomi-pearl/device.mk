@@ -108,6 +108,7 @@ XNU_DEVICE_SOURCES += application/include/lk/pearl_modem_proto.h
 XNU_DEVICE_SOURCES += application/modem/pearl_modem_proto.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_modem.c
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_modem_dpmaif.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_ip_appender.cpp
 # Read-only MT6895 CPU frequency-domain snapshot.
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_cpufreq.c
 # Opt-in MT6895 GPU snapshot and GPUEB power handshake.
@@ -134,6 +135,7 @@ XNU_DEVICE_SOURCES += application/include/lk/pearl_display_flip.h
 # Speaker (xaga 17e8bb0 port): TFA9873 ID probe (audio-probe=1); AFE DL1/I2S3,
 # TFA9873 init and the /dev/redwood-audio sink (=2); plus test beeps (=3).
 XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_audio.c
+XNU_DEVICE_SOURCES += devices/mediatek/xiaomi-pearl/xnu_haptic.c
 XNU_DEVICE_SOURCES += application/audio/pearl_audio_probe.c
 XNU_DEVICE_SOURCES += application/include/lk/pearl_audio_probe.h
 # iOS output: PearlAudio.driver (build/pearl-audio) installed at root mount.

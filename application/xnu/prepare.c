@@ -196,8 +196,10 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         if(lk_adt_begin(&w,"defaults") ||
            lk_adt_property(&w,"no-effaceable-storage",&no_effaceable,4) || lk_adt_end(&w))return -1;
         lk_u32 home=2,opposed=1;
+        static const char btn_names[]="volup\0voldown\0hold\0ringerab";
         if(lk_adt_begin(&w,"buttons") || lk_adt_property(&w,"home-button-type",&home,4) ||
-           lk_adt_property(&w,"opposed-power-vol-buttons",&opposed,4) || lk_adt_end(&w))return -1;
+           lk_adt_property(&w,"opposed-power-vol-buttons",&opposed,4) ||
+           lk_adt_property(&w,"button-names",btn_names,sizeof(btn_names)) || lk_adt_end(&w))return -1;
         if(lk_adt_begin(&w,"product"))return -1;
         /* MobileGestalt compares this firmware model token before selecting
          * platform classes. Names/model strings do not replace this input. */
@@ -212,6 +214,13 @@ static int tree(struct lk_xnu_boot *boot, const struct lk_xnu_image *image,
         for(unsigned i=0;i<sizeof(lk_ios_product_ui)/sizeof(lk_ios_product_ui[0]);++i)
             if(lk_adt_property(&w,lk_ios_product_ui[i].name,lk_ios_product_ui[i].data,
                                lk_ios_product_ui[i].size))return -1;
+        /* Match D22AP /product/haptics so MobileGestalt & Settings expose
+         * Sounds & Haptics / Vibration capability for the Pearl AW86927 LRA. */
+        lk_u32 haptic_yes=1;
+        if(lk_adt_begin(&w,"haptics") ||
+           lk_adt_property(&w,"closed-loop",&haptic_yes,4) ||
+           lk_adt_property(&w,"supports-3rd-party-haptics",&haptic_yes,4) ||
+           lk_adt_end(&w))return -1;
         if(lk_adt_end(&w))return -1;
     }
     tree_stage = TREE_STAGE_SPARSE;

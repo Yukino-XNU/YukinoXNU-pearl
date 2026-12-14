@@ -17,6 +17,7 @@
 #include <pexpert/device_tree.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -143,6 +144,14 @@ struct audio_speaker {
 static struct audio_speaker speaker;
 static unsigned speaker_ready;
 
+struct audio_diag_snapshot {
+    unsigned probed;
+    int probe_rc, prereq_rc, afe_rc, lrc, rrc;
+    struct pearl_audio_report report;
+    struct pearl_audio_tfa_state left, right;
+};
+static struct audio_diag_snapshot g_audio_diag;
+
 static lk_u32 afe_reg(lk_u32 offset)
 {
     lk_u32 value = 0xffffffffU;
@@ -224,6 +233,11 @@ static void speaker_thread(void *parameter, wait_result_t wresult)
         lrc = pearl_audio_tfa_init(&speaker.io, PEARL_AUDIO_TFA_LEFT, &l);
         rrc = pearl_audio_tfa_init(&speaker.io, PEARL_AUDIO_TFA_RIGHT, &r);
     }
+    g_audio_diag.afe_rc = afe;
+    g_audio_diag.lrc = lrc;
+    g_audio_diag.rrc = rrc;
+    g_audio_diag.left = l;
+    g_audio_diag.right = r;
     if (!lrc || !rrc)
         (void)lk_mtk_gpio_output(&speaker.gpio, PEARL_AUDIO_SPK_SW_PIN, 1);
     printf("YukinoXNU: AUD SPK afe=%d dac=%08x i2s3=%08x dl1=%08x base=%08x cur=%08x end=%08x\n",
@@ -251,10 +265,12 @@ static void speaker_thread(void *parameter, wait_result_t wresult)
     /* Underrun watchdog, as on xaga: 300 ms without a write silences and
      * stops the loop; the next write starts it again from its beginning. */
     for (;;) {
-        uint64_t age = 0;
+        uint64_t age = 0, deadline = 0;
         unsigned stopped = 0;
         unsigned long long frames = 0, starts = 0, lates = 0;
-        delay(50000);
+        clock_interval_to_deadline(50U, NSEC_PER_MSEC, &deadline);
+        (void)assert_wait_deadline((event_t)&speaker_ready, THREAD_UNINT, deadline);
+        thread_block(THREAD_CONTINUE_NULL);
         lck_mtx_lock(speaker.lock);
         if (speaker.running) {
             absolutetime_to_nanoseconds(
@@ -409,6 +425,10 @@ void pearl_audio_probe_present(void)
     struct pearl_audio_report report;
     int result = pearl_audio_probe(&gpio, &io, &report);
     int prereq = pearl_audio_prereq(&gpio, &io, &report);
+    g_audio_diag.probed = 1;
+    g_audio_diag.probe_rc = result;
+    g_audio_diag.prereq_rc = prereq;
+    g_audio_diag.report = report;
 
     printf("YukinoXNU: AUD probe result=%d clock=%08x>%08x enabled=%u reset=%u attempts=%u gpio=%u/%u\n",
         result, report.clock_before, report.clock_after, report.clock_enabled,
@@ -444,4 +464,54 @@ void pearl_audio_probe_present(void)
                     : "speaker amplifier not fully identified");
     if (enabled >= 2)
         audio_speaker_start(enabled, result, prereq, &gpio, &io, &report);
+}
+
+void pearl_audio_shell(const char *args, void (*out)(const char *))
+{
+    if (!out)
+        return;
+    while (args && *args == ' ')
+        args++;
+    if (args && !strcmp(args, "beep")) {
+        if (!pearl_audio_sink_ready()) {
+            out("ERR speaker not ready\n");
+            return;
+        }
+        lck_mtx_lock(speaker.lock);
+        speaker_beep("LR", 64, 3);
+        lck_mtx_unlock(speaker.lock);
+        out("OK beep played\n");
+        return;
+    }
+    char buf[256], hal_buf[96];
+    extern void pearl_audio_hal_status(char *, size_t) __attribute__((weak));
+    if (pearl_audio_hal_status)
+        pearl_audio_hal_status(hal_buf, sizeof(hal_buf));
+    else
+        snprintf(hal_buf, sizeof(hal_buf), "hal=none");
+    snprintf(buf, sizeof(buf),
+        "audio probed=%u ready=%u running=%u level=%u %s\n",
+        g_audio_diag.probed, pearl_audio_sink_ready(), speaker.running,
+        speaker.level, hal_buf);
+    out(buf);
+    snprintf(buf, sizeof(buf),
+        "  probe=%d prereq=%d pd_ack=%u sram_pdn=%u afe_valid=%u pins=%u/%u/%u(on=%u) L=%04x(err=%d) R=%04x(err=%d)\n",
+        g_audio_diag.probe_rc, g_audio_diag.prereq_rc,
+        g_audio_diag.report.pd_ack, g_audio_diag.report.pd_sram_pdn,
+        g_audio_diag.report.afe_valid,
+        g_audio_diag.report.i2s3_mode[0], g_audio_diag.report.i2s3_mode[1],
+        g_audio_diag.report.i2s3_mode[2], g_audio_diag.report.i2s3_pins_on,
+        g_audio_diag.report.left_id, g_audio_diag.report.left_error,
+        g_audio_diag.report.right_id, g_audio_diag.report.right_error);
+    out(buf);
+    snprintf(buf, sizeof(buf),
+        "  spk afe=%d L=%d(sys=%04x/%04x flg=%04x/%04x) R=%d(sys=%04x/%04x flg=%04x/%04x) frames=%llu starts=%llu stops=%llu lates=%llu\n",
+        g_audio_diag.afe_rc, g_audio_diag.lrc,
+        g_audio_diag.left.sys0, g_audio_diag.left.sys1,
+        g_audio_diag.left.flags0, g_audio_diag.left.flags1,
+        g_audio_diag.rrc,
+        g_audio_diag.right.sys0, g_audio_diag.right.sys1,
+        g_audio_diag.right.flags0, g_audio_diag.right.flags1,
+        speaker.frames_in, speaker.starts, speaker.stops, speaker.lates);
+    out(buf);
 }
