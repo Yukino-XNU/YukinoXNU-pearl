@@ -38,6 +38,9 @@ int lk_mt6375_poll(const struct lk_power_bus *,unsigned,struct lk_battery_sample
 int lk_mt6375_poll_limits(const struct lk_power_bus *,unsigned,struct lk_battery_sample *,int,
                          const struct lk_charge_limits *);
 int lk_mt6375_stop(const struct lk_power_bus *,unsigned);
+/* Enable/disable MT6375 buck power-path (F_BUCK_EN/F_CHG_EN in CHG_TOP1 0x20).
+ * Must be disabled before SC8551 2:1 charge pump startup (matches Xiaomi pd_cp_manager). */
+int lk_mt6375_powerpath(const struct lk_power_bus *,unsigned,int enable);
 int lk_mt6375_bc12(const struct lk_power_bus *,unsigned,int);
 /* Read-only TCPCI sink advertisement; zero on absent/invalid/unresolved CC.
  * No PD contract is negotiated and the caller still caps its own current. */

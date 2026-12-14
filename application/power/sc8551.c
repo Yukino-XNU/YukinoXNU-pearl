@@ -136,8 +136,15 @@ lk_sc8551_enable(const struct lk_power_bus *b, unsigned addr, int enable)
         if (sc_update8(b, addr, SC8551_REG_ADC_CTRL, SC8551_ADC_EN_BIT, SC8551_ADC_EN_BIT))
             return -1;
     }
-    return sc_update8(b, addr, SC8551_REG_CHG_CTRL, SC8551_CHG_EN_BIT,
-        enable ? SC8551_CHG_EN_BIT : 0U);
+    /* Write CHG_EN without demanding immediate same-us readback: SC8551 runs
+     * pin-diag / soft-start asynchronously (caller verifies via lk_sc8551_sample). */
+    unsigned old = 0;
+    if (sc_read8(b, addr, SC8551_REG_CHG_CTRL, &old))
+        return -1;
+    unsigned next = (old & ~SC8551_CHG_EN_BIT) | (enable ? SC8551_CHG_EN_BIT : 0U);
+    if (next != old && sc_write8(b, addr, SC8551_REG_CHG_CTRL, next))
+        return -1;
+    return 0;
 }
 
 int
@@ -170,7 +177,12 @@ lk_sc8551_sample(const struct lk_power_bus *b, unsigned addr, struct lk_sc8551_s
     out->conv_state = conv;
     out->flt_stat0 = flt0;
     out->flt_stat1 = flt1;
-    out->fault_mask = (conv & 0xCBU) | (int_stat & 0xF0U);
+    /* 0x0A (CONV_STATE): TSHUT_FLAG|TSHUT_STAT|SS_TIMEOUT|CONV_OCP|PIN_DIAG_FAIL (0xCB).
+     * 0x10 (FLT_STAT0): BAT_OVP_STAT|BAT_OCP_STAT|BUS_OVP_STAT|BUS_OCP_STAT (0xF0).
+     * Do NOT mask 0x0D (INT_STAT): its upper nibble holds non-fatal ALM bits
+     * (whose reset BUS_OCP_ALM default is ~2.5A) rather than hardware faults. */
+    (void)int_stat;
+    out->fault_mask = (conv & 0xCBU) | (flt0 & 0xF0U);
 
     if (!sc_read16_be(b, addr, SC8551_REG_ADC_VBUS, &raw))
         out->vbus_mv = ((raw & 0x0FFFU) * 375U) / 100U;

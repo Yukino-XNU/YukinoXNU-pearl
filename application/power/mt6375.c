@@ -36,6 +36,14 @@ int lk_mt6375_observe(const struct lk_power_bus *b,unsigned a,struct lk_battery_
 }
 int lk_mt6375_stop(const struct lk_power_bus *b,unsigned a)
 {return !b || !b->transfer ? -1:update(b,a,0x20,1,0);}
+int lk_mt6375_powerpath(const struct lk_power_bus *b,unsigned a,int enable)
+{
+    if(!b || !b->transfer)return -1;
+    /* CHG_TOP1 (0x20): bit0=F_CHG_EN, bit1=F_BUCK_EN, bit3=F_HZ.
+     * Disable: clear F_CHG_EN + F_BUCK_EN so MT6375 buck does not fight SC8551.
+     * Enable:  restore F_BUCK_EN=1, F_HZ=0 (F_CHG_EN managed by poll_pearl). */
+    return enable ? update(b,a,0x20,0x0a,0x02) : update(b,a,0x20,0x03,0x00);
+}
 int lk_mt6375_bc12(const struct lk_power_bus *b,unsigned a,int enable)
 {return !b || !b->transfer ? -1:update(b,a,0x50,0x80,enable ? 0x80:0);}
 unsigned lk_mt6375_typec_current(const struct lk_power_bus *b,unsigned a)

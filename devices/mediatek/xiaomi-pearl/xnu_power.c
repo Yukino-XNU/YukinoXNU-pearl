@@ -48,9 +48,13 @@ static enum pearl_cp_stage g_cp_stage = CP_STAGE_IDLE;
 static unsigned g_pps_vreq_mv;
 static unsigned g_pps_ireq_ma;
 static lk_u64 g_cp_active_since_ms;
+static lk_u64 g_cp_last_enable_ms;
 static unsigned g_cp_tune_steps;
 static char g_last_cp_exit[24] = "none";
 static unsigned g_last_cp_vbus, g_last_cp_vbat, g_last_cp_conv, g_last_cp_flt0, g_last_cp_flt1;
+static char g_last_cp_err[24] = "none";
+static unsigned g_last_cp_err_vbus, g_last_cp_err_ibus, g_last_cp_err_vbat;
+static unsigned g_last_cp_err_conv, g_last_cp_err_flt0, g_last_cp_err_flt1, g_cp_exit_cnt;
 
 static lk_u64
 pearl_now_ms(void)
@@ -90,6 +94,16 @@ cp_force_off_locked(const char *reason, lk_u64 now_ms)
         g_last_cp_conv = g_cp.conv_state;
         g_last_cp_flt0 = g_cp.flt_stat0;
         g_last_cp_flt1 = g_cp.flt_stat1;
+        if (!reason || (strcmp(reason, "detached") != 0 && strcmp(reason, "mode") != 0)) {
+            g_cp_exit_cnt++;
+            snprintf(g_last_cp_err, sizeof(g_last_cp_err), "%s", reason ? reason : "stop");
+            g_last_cp_err_vbus = g_cp.vbus_mv;
+            g_last_cp_err_ibus = g_cp.ibus_ma;
+            g_last_cp_err_vbat = g_last_cp_vbat;
+            g_last_cp_err_conv = g_cp.conv_state;
+            g_last_cp_err_flt0 = g_cp.flt_stat0;
+            g_last_cp_err_flt1 = g_cp.flt_stat1;
+        }
         printf("YukinoXNU: PEARL CP exit (%s) vbus=%umV ibus=%umA vbat=%umV conv=0x%02x flt=0x%02x/0x%02x\n",
             reason ? reason : "stop", g_cp.vbus_mv, g_cp.ibus_ma,
             g_last_cp_vbat, g_cp.conv_state, g_cp.flt_stat0, g_cp.flt_stat1);
@@ -97,6 +111,7 @@ cp_force_off_locked(const char *reason, lk_u64 now_ms)
         if (g_pd.attached && g_pd.fixed5v_pos && g_pd.contract_pps) {
             (void)lk_mt6375_pd_request_fixed5v(&charger, 0x4e, &g_pd, g_pd.fixed5v_ma, now_ms);
         }
+        (void)lk_mt6375_powerpath(&charger, 0x34, 1);
     }
 }
 
@@ -186,14 +201,14 @@ pearl_fastchg_thread(void *param __unused, wait_result_t wr __unused)
 
         if (g_cp_stage == CP_STAGE_IDLE) {
             if (g_pd.state == LK_PD_READY && !g_pd.contract_pps) {
-                /* Stop buck before requesting high-voltage PPS so VBUS rises cleanly.
-                 * Pearl live.dts pd_cp_manager uses vbus_low_gap_div=400mV, vbus_high_gap_div=600mV;
-                 * start at 2*VBAT + 500mV (min 8000mV) so measured SC8551 VBUS lands cleanly in window. */
-                (void)lk_mt6375_stop(&charger, 0x34);
+                /* Disable MT6375 buck powerpath before requesting PPS so MT6375
+                 * does not fight SC8551 on VBUS (matches Xiaomi pd_cp_manager).
+                 * Pearl live.dts uses vbus_low_gap_div=400mV, vbus_high_gap_div=600mV. */
+                (void)lk_mt6375_powerpath(&charger, 0x34, 0);
                 unsigned vbat_ref = g_cp.vbat_mv ? g_cp.vbat_mv : last_sample.voltage_mv;
-                g_pps_vreq_mv = vbat_ref * 2U + 500U;
-                if (g_pps_vreq_mv < 8000U)
-                    g_pps_vreq_mv = 8000U;
+                g_pps_vreq_mv = vbat_ref * 2U + 450U;
+                if (g_pps_vreq_mv < g_pd.pps_min_mv)
+                    g_pps_vreq_mv = g_pd.pps_min_mv;
                 g_pps_ireq_ma = 2500U;
                 g_cp_tune_steps = 0;
                 if (!lk_mt6375_pd_request_pps(&charger, 0x4e, &g_pd,
@@ -201,28 +216,34 @@ pearl_fastchg_thread(void *param __unused, wait_result_t wr __unused)
                     g_cp_stage = CP_STAGE_REQUESTING_PPS;
                     printf("YukinoXNU: PEARL CP requesting PPS %umV/%umA (vbat=%umV)\n",
                         g_pd.req_mv, g_pd.req_ma, vbat_ref);
+                } else {
+                    (void)lk_mt6375_powerpath(&charger, 0x34, 1);
                 }
             }
         } else if (g_cp_stage == CP_STAGE_REQUESTING_PPS) {
             if (g_pd.contract_pps && g_pd.contract_ready) {
                 unsigned vbat_ref = g_cp.vbat_mv ? g_cp.vbat_mv : last_sample.voltage_mv;
-                unsigned target_min = vbat_ref * 2U + 400U;
-                unsigned target_max = vbat_ref * 2U + 700U;
-                if (g_cp.vbus_mv >= target_min && g_cp.vbus_mv <= target_max) {
+                unsigned target_min = vbat_ref * 2U + 350U;
+                unsigned target_max = vbat_ref * 2U + 580U;
+                int vbus_err_lo = (g_cp.conv_state & 0x20U) != 0U;
+                int vbus_err_hi = (g_cp.conv_state & 0x10U) != 0U;
+                if (!vbus_err_lo && !vbus_err_hi &&
+                    g_cp.vbus_mv >= target_min && g_cp.vbus_mv <= target_max) {
                     if (!lk_sc8551_enable(&gauge, g_cp_addr, 1)) {
                         g_cp_stage = CP_STAGE_ACTIVE;
                         g_cp_active_since_ms = now_ms;
+                        g_cp_last_enable_ms = now_ms;
                         printf("YukinoXNU: PEARL CP active vbus=%umV vbat=%umV\n",
                             g_cp.vbus_mv, vbat_ref);
                     } else {
                         cp_force_off_locked("enable-err", now_ms);
                     }
-                } else if (now_ms >= g_pd.last_req_ms + 300U && g_cp_tune_steps < 8U) {
+                } else if (now_ms >= g_pd.last_req_ms + 300U && g_cp_tune_steps < 10U) {
                     /* Closed-loop VBUS pre-tune (matching Xiaomi PD_PM_STATE_INIT_VBUS). */
                     g_cp_tune_steps++;
-                    if (g_cp.vbus_mv < target_min && g_pps_vreq_mv + 100U <= 9600U)
+                    if ((vbus_err_lo || g_cp.vbus_mv < target_min) && g_pps_vreq_mv + 100U <= 9600U)
                         g_pps_vreq_mv += 100U;
-                    else if (g_cp.vbus_mv > target_max && g_pps_vreq_mv > g_pd.pps_min_mv + 100U)
+                    else if ((vbus_err_hi || g_cp.vbus_mv > target_max) && g_pps_vreq_mv > g_pd.pps_min_mv + 100U)
                         g_pps_vreq_mv -= 100U;
                     (void)lk_mt6375_pd_request_pps(&charger, 0x4e, &g_pd,
                         g_pps_vreq_mv, g_pps_ireq_ma, now_ms);
@@ -233,12 +254,18 @@ pearl_fastchg_thread(void *param __unused, wait_result_t wr __unused)
                 cp_force_off_locked("pps-timeout", now_ms);
             }
         } else if (g_cp_stage == CP_STAGE_ACTIVE) {
-            /* Verify pump is still healthy and actually switching (never stall at 0A). */
+            /* Verify pump is still healthy and actually switching (never stall at 0A).
+             * During the first 1.5s, retry CHG_EN at 300ms intervals like Xiaomi PD_PM_STATE_ENABLE_CP. */
             if (!g_pd.contract_pps || g_cp.fault_mask != 0U) {
                 cp_force_off_locked("fault", now_ms);
+            } else if ((!g_cp.chg_enabled || !g_cp.switching) &&
+                       now_ms <= g_cp_active_since_ms + 1500U) {
+                if (now_ms >= g_cp_last_enable_ms + 300U) {
+                    g_cp_last_enable_ms = now_ms;
+                    (void)lk_sc8551_enable(&gauge, g_cp_addr, 1);
+                }
             } else if (now_ms > g_cp_active_since_ms + 2500U &&
                        (!g_cp.chg_enabled || !g_cp.switching)) {
-                g_pd.pps_rejected = 1;
                 cp_force_off_locked(g_cp.chg_enabled ? "no-switch" : "wd-off", now_ms);
             } else {
                 unsigned target_ibus = g_pd.pps_max_ma;
@@ -525,12 +552,14 @@ pearl_power_shell(const char *args, void (*out)(const char *))
     out(buf);
     if (g_cp_present) {
         snprintf(buf, sizeof(buf),
-            "  sc8551: addr=0x%02x part=0x%02x stage=%u en=%u sw=%u vbus=%umV ibus=%umA vbat=%umV tdie=%d.%dC fault=0x%02x\n",
+            "  sc8551: addr=0x%02x part=0x%02x stage=%u en=%u sw=%u vbus=%umV ibus=%umA vbat=%umV tdie=%d.%dC fault=0x%02x err=%s#%u(%u/%umA/%u c=%02x f=%02x/%02x)\n",
             g_cp_addr, g_cp_part, (unsigned)g_cp_stage, g_cp.chg_enabled, g_cp.switching,
             g_cp.vbus_mv, g_cp.ibus_ma, g_cp.vbat_mv,
             g_cp.tdie_decic / 10,
             (g_cp.tdie_decic < 0 ? -g_cp.tdie_decic : g_cp.tdie_decic) % 10,
-            g_cp.fault_mask);
+            g_cp.fault_mask, g_last_cp_err, g_cp_exit_cnt,
+            g_last_cp_err_vbus, g_last_cp_err_ibus, g_last_cp_err_vbat,
+            g_last_cp_err_conv, g_last_cp_err_flt0, g_last_cp_err_flt1);
     } else {
         snprintf(buf, sizeof(buf), "  sc8551: not detected on i2c7\n");
     }
