@@ -29,7 +29,9 @@ enum {
     kCodecIn = 8,
     kSpeakerVol = 9,
     kCodecSrc = 10,
-    kObjectLast = kCodecSrc,
+    kActuator = 11,
+    kActuatorOut = 12,
+    kObjectLast = kActuatorOut,
 };
 
 #define DEVICE_NODE "/dev/redwood-audio"
@@ -52,9 +54,10 @@ struct pearl_dev {
 };
 
 static struct pearl_dev devs[] = {
-    { kSpeaker, NULL, kSpeakerOut, kSpeakerIn, PEARL_HAL_CHANNELS, 2U, WRITE_FRAMES, 0, {0} },
-    { kHawking, NULL, 0, kHawkingIn, 0, 1U, WRITE_FRAMES, 0, {0} },
-    { kCodec,   NULL, 0, kCodecIn,   0, 1U, WRITE_FRAMES, 0, {0} },
+    { kSpeaker,  NULL, kSpeakerOut,  kSpeakerIn, PEARL_HAL_CHANNELS, 2U, WRITE_FRAMES, 0, {0} },
+    { kHawking,  NULL, 0,            kHawkingIn, 0,                  1U, WRITE_FRAMES, 0, {0} },
+    { kCodec,    NULL, 0,            kCodecIn,   0,                  1U, WRITE_FRAMES, 0, {0} },
+    { kActuator, NULL, kActuatorOut, 0,          1U,                 0,  WRITE_FRAMES, 0, {0} },
 };
 #define NUM_DEVS (sizeof(devs) / sizeof(devs[0]))
 
@@ -65,6 +68,11 @@ static struct pearl_hal_ring ring;
 static _Atomic int writer_run;
 static pthread_t writer;
 static int writer_started;
+static _Atomic int act_writer_run;
+static _Atomic uint32_t act_active_frames;
+static _Atomic uint32_t act_peak_q15;
+static pthread_t act_writer;
+static int act_writer_started;
 static Float32 speaker_volume = 1.0f;
 static Boolean stream_inactive[kObjectLast + 1];
 static unsigned log_budget = 600;
@@ -184,6 +192,51 @@ static void *writer_main(void *unused)
     say("writer stopped frames=%llu drops=%llu peak_l=%d peak_r=%d", written, (unsigned long long)atomic_load(&ring.dropped), peak_l, peak_r);
     return NULL;
 }
+static void actuator_send(int *fdp, uint8_t mode, uint8_t gain, uint8_t dur_10ms)
+{
+    uint8_t pkt[4] = { 0xA5U, mode, gain, dur_10ms };
+    if (*fdp < 0) { *fdp = open(ACTUATOR_NODE, O_WRONLY | O_CLOEXEC); if (*fdp < 0) return; }
+    ssize_t got = write(*fdp, pkt, sizeof(pkt));
+    if (got != (ssize_t)sizeof(pkt)) { say("actuator write %zd/%zu errno=%d", got, sizeof(pkt), errno); close(*fdp); *fdp = -1; }
+}
+
+static void *actuator_main(void *unused)
+{
+    (void)unused;
+    int fd = open(ACTUATOR_NODE, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) say("open %s failed errno=%d", ACTUATOR_NODE, errno);
+    else say("actuator opened %s", ACTUATOR_NODE);
+    unsigned in_burst = 0, burst_ms = 0, since_cont_ms = 0, silent_ms = 0, bursts = 0;
+    while (atomic_load(&act_writer_run)) {
+        uint32_t active = atomic_exchange_explicit(&act_active_frames, 0, memory_order_acq_rel);
+        uint32_t peak = atomic_exchange_explicit(&act_peak_q15, 0, memory_order_acq_rel);
+        if (active) {
+            unsigned g = 0x20U + (peak * 0x4cU) / 32767U;
+            if (g > 0x6cU) g = 0x6cU;
+            silent_ms = 0;
+            if (!in_burst) {
+                actuator_send(&fd, 1U, (uint8_t)g, 3U);
+                if (!bursts) say("first actuator burst peak=%u gain=0x%02x", (unsigned)peak, g);
+                bursts++; in_burst = 1; burst_ms = 8; since_cont_ms = 0;
+            } else {
+                burst_ms += 8; since_cont_ms += 8;
+                if (in_burst == 1 && burst_ms >= 80) { actuator_send(&fd, 2U, (uint8_t)g, 12U); in_burst = 2; since_cont_ms = 0; }
+                else if (in_burst == 2 && since_cont_ms >= 40) { actuator_send(&fd, 2U, (uint8_t)g, 12U); since_cont_ms = 0; }
+            }
+        } else if (in_burst) {
+            silent_ms += 8;
+            if (silent_ms >= 16) {
+                if (in_burst == 2) actuator_send(&fd, 0U, 0U, 0U);
+                in_burst = 0; burst_ms = 0; since_cont_ms = 0; silent_ms = 0;
+            }
+        }
+        if (atomic_load(&act_writer_run)) usleep(8000);
+    }
+    if (in_burst) actuator_send(&fd, 0U, 0U, 0U);
+    if (fd >= 0) close(fd);
+    say("actuator stopped bursts=%u", bursts);
+    return NULL;
+}
 
 static AudioServerPlugInDriverInterface vtable;
 static AudioServerPlugInDriverInterface *vtable_ptr = &vtable;
@@ -211,12 +264,13 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     devs[0].uid = CFSTR("Speaker");
     devs[1].uid = CFSTR("Hawking");
     devs[2].uid = CFSTR("Codec");
+    devs[3].uid = CFSTR("Actuator");
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
     double ticks_per_period = 1e9 * ((double)tb.denom / (double)tb.numer) *
                               (double)PEARL_HAL_PERIOD_FRAMES / (double)PEARL_HAL_RATE;
     for (unsigned i = 0; i < NUM_DEVS; i++) devs[i].clock.ticks_per_period = ticks_per_period;
-    say("initialized (VA mode: Speaker+Hawking+Codec) pid=%d node=%s haptic=%s", getpid(),
+    say("initialized (VA mode: Speaker+Hawking+Codec+Actuator) pid=%d node=%s haptic=%s", getpid(),
         access(DEVICE_NODE, W_OK) == 0 ? "writable" : "missing",
         access(ACTUATOR_NODE, W_OK) == 0 ? "writable" : "missing");
     return kAudioHardwareNoError;
@@ -480,7 +534,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID o, p
         int is_out = (o == dev->out_stream);
         UInt32 ch = stream_channels(o);
         switch (sel) {
-        case kAudioObjectPropertyName: { CFStringRef s = is_out ? CFSTR("Speaker Out") : CFSTR("Mic In"); CFRetain(s); PUT(CFStringRef, s); }
+        case kAudioObjectPropertyName: { CFStringRef s = (o == kActuatorOut) ? CFSTR("Actuator Out") : is_out ? CFSTR("Speaker Out") : CFSTR("Mic In"); CFRetain(s); PUT(CFStringRef, s); }
         case kAudioStreamPropertyIsActive: PUT(UInt32, stream_inactive[o] ? 0U : 1U);
         case kAudioStreamPropertyDirection: PUT(UInt32, is_out ? 0U : 1U);
         case kAudioStreamPropertyTerminalType: PUT(UInt32, is_out ? kAudioStreamTerminalTypeSpeaker : kAudioStreamTerminalTypeMicrophone);
@@ -585,6 +639,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 ci
             pearl_hal_ring_reset(&ring);
             atomic_store(&writer_run, 1);
             writer_started = (pthread_create(&writer, NULL, writer_main, NULL) == 0);
+        } else if (dev->id == kActuator) {
+            atomic_store(&act_active_frames, 0);
+            atomic_store(&act_peak_q15, 0);
+            atomic_store(&act_writer_run, 1);
+            act_writer_started = (pthread_create(&act_writer, NULL, actuator_main, NULL) == 0);
         }
     }
     pthread_mutex_unlock(&state_lock);
@@ -595,16 +654,16 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cid
 {
     if (d != driver_ref || !is_device(o)) return kAudioHardwareBadObjectError;
     struct pearl_dev *dev = dev_of(o);
-    int join_writer = 0;
+    int join_writer = 0, join_act = 0;
     pthread_mutex_lock(&state_lock);
     say("StopIO dev=%u cid=%u running=%u", (unsigned)o, (unsigned)cid, (unsigned)dev->running);
-    if (dev->running && --dev->running == 0 && dev->id == kSpeaker && writer_started) {
-        atomic_store(&writer_run, 0);
-        writer_started = 0;
-        join_writer = 1;
+    if (dev->running && --dev->running == 0) {
+        if (dev->id == kSpeaker && writer_started) { atomic_store(&writer_run, 0); writer_started = 0; join_writer = 1; }
+        else if (dev->id == kActuator && act_writer_started) { atomic_store(&act_writer_run, 0); act_writer_started = 0; join_act = 1; }
     }
     pthread_mutex_unlock(&state_lock);
     if (join_writer) pthread_join(writer, NULL);
+    if (join_act) pthread_join(act_writer, NULL);
     return kAudioHardwareNoError;
 }
 
@@ -666,6 +725,22 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             }
             src += samples;
             frames -= chunk;
+        }
+    } else if (op == kAudioServerPlugInIOOperationWriteMix && o == kActuator) {
+        const float *src = (const float *)main_buf;
+        uint32_t peak = 0;
+        for (UInt32 i = 0; i < frames; i++) {
+            float v = src[i];
+            if (!(v >= -10.0f && v <= 10.0f)) continue;
+            if (v < 0.0f) v = -v;
+            if (v > 1.0f) v = 1.0f;
+            uint32_t q = (uint32_t)(v * 32767.0f);
+            if (q > peak) peak = q;
+        }
+        if (peak >= 256U) {
+            uint32_t cur = atomic_load_explicit(&act_peak_q15, memory_order_relaxed);
+            while (peak > cur && !atomic_compare_exchange_weak_explicit(&act_peak_q15, &cur, peak, memory_order_acq_rel, memory_order_relaxed)) {}
+            atomic_fetch_add_explicit(&act_active_frames, frames, memory_order_acq_rel);
         }
     }
     return kAudioHardwareNoError;

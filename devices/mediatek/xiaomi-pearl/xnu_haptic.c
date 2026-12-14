@@ -153,10 +153,11 @@ static const int8_t sin32[32] = {
 };
 
 /* Built-in 170 Hz LRA RAM waveform table (3 waveforms, ~1.4 KiB) */
-#define WF_CYC_SAMPLES 141U /* 24000 Hz / 170 Hz */
-#define WF1_SAMPLES    (WF_CYC_SAMPLES * 3U) /* ~17.6 ms crisp tap */
-#define WF2_SAMPLES    (WF_CYC_SAMPLES * 5U) /* ~29.4 ms medium tap */
-#define WF3_SAMPLES    (WF_CYC_SAMPLES * 2U) /* ~11.8 ms sharp click */
+#define WF_CYC_SAMPLES   140U /* 24000 Hz / 171.4 Hz (Pearl LRA f0 ~171.7 Hz) */
+#define WF_BRAKE_SAMPLES (WF_CYC_SAMPLES / 2U) /* 0.5-cycle reverse-phase active brake */
+#define WF1_SAMPLES      ((WF_CYC_SAMPLES * 3U) / 2U + WF_BRAKE_SAMPLES) /* ~11.7 ms crisp tap */
+#define WF2_SAMPLES      (WF_CYC_SAMPLES * 2U + WF_BRAKE_SAMPLES)        /* ~14.6 ms firm thud */
+#define WF3_SAMPLES      (WF_CYC_SAMPLES + WF_BRAKE_SAMPLES)             /* ~8.8 ms light click */
 #define WF_HDR_BYTES   (1U + 3U * 4U)
 #define WF_TOTAL_BYTES (WF_HDR_BYTES + WF1_SAMPLES + WF2_SAMPLES + WF3_SAMPLES)
 static uint8_t g_ram_image[WF_TOTAL_BYTES];
@@ -324,17 +325,19 @@ aw_wait_standby(unsigned max_ms)
 static void
 build_wave_pcm(uint8_t *dst, unsigned count, unsigned peak_scale)
 {
+    unsigned drive_count = count > WF_BRAKE_SAMPLES ? count - WF_BRAKE_SAMPLES : count;
+    unsigned ramp_in = WF_CYC_SAMPLES / 4U;
+    unsigned brake_scale = (peak_scale * 55U) / 100U;
     for (unsigned i = 0; i < count; ++i) {
         unsigned phase = ((i % WF_CYC_SAMPLES) * 32U) / WF_CYC_SAMPLES;
         int32_t s = sin32[phase & 31U];
-        /* Smooth ramp-in over first 0.5 cycle, ramp-out over last 1.0 cycle */
-        unsigned env = peak_scale;
-        unsigned ramp_in = WF_CYC_SAMPLES / 2U;
-        unsigned ramp_out = WF_CYC_SAMPLES;
-        if (i < ramp_in)
-            env = (peak_scale * (i + 1U)) / ramp_in;
-        else if (i + ramp_out > count)
-            env = (peak_scale * (count - i)) / ramp_out;
+        unsigned env;
+        if (i < drive_count) {
+            env = (i < ramp_in) ? (peak_scale * (i + 1U)) / ramp_in : peak_scale;
+        } else {
+            s = -s;
+            env = brake_scale;
+        }
         int32_t v = (s * (int32_t)env) / 128;
         if (v > 127) v = 127;
         if (v < -127) v = -127;
@@ -361,9 +364,9 @@ build_ram_image(void)
     g_ram_image[9] = (uint8_t)(s3 >> 8); g_ram_image[10] = (uint8_t)s3;
     g_ram_image[11] = (uint8_t)(e3 >> 8); g_ram_image[12] = (uint8_t)e3;
 
-    build_wave_pcm(g_ram_image + off1, WF1_SAMPLES, 116U);
-    build_wave_pcm(g_ram_image + off2, WF2_SAMPLES, 127U);
-    build_wave_pcm(g_ram_image + off3, WF3_SAMPLES, 127U);
+    build_wave_pcm(g_ram_image + off1, WF1_SAMPLES, 112U);
+    build_wave_pcm(g_ram_image + off2, WF2_SAMPLES, 122U);
+    build_wave_pcm(g_ram_image + off3, WF3_SAMPLES, 102U);
 }
 
 static int
@@ -601,11 +604,11 @@ pearl_haptic_cont_start_locked(unsigned gain)
     if (!g_ready || g_broken)
         return -1;
     unsigned lvl = gain;
-    if (lvl < 0x20U) lvl = 0x20U;
-    if (lvl > 0x7fU) lvl = 0x7fU;
+    if (lvl < 0x1cU) lvl = 0x1cU;
+    if (lvl > 0x64U) lvl = 0x64U;
     unsigned drv2 = lvl >> 2;
-    if (drv2 < 0x06U) drv2 = 0x06U;
-    if (drv2 > 0x24U) drv2 = 0x24U;
+    if (drv2 < 0x05U) drv2 = 0x05U;
+    if (drv2 > 0x1cU) drv2 = 0x1cU;
 
     if (!g_cont_active) {
         if (aw_haptic_stop() ||
@@ -752,12 +755,12 @@ pearl_haptic_cmd(unsigned mode, unsigned gain, unsigned dur_ms)
     }
     uint64_t now = haptic_now_ms();
     if (mode == 1U) {
-        if (g_last_fast_ms && now >= g_last_fast_ms && now - g_last_fast_ms < 20U) {
+        if (g_last_fast_ms && now >= g_last_fast_ms && now - g_last_fast_ms < 16U) {
             lck_mtx_unlock(haptic_lock);
             return 0;
         }
         g_last_fast_ms = now;
-        g_pending_wave = (gain >= 0x70U) ? 2U : (gain >= 0x48U) ? 1U : 3U;
+        g_pending_wave = (gain >= 0x56U) ? 2U : (gain >= 0x36U) ? 1U : 3U;
     }
     g_pending_mode = mode;
     g_pending_gain = gain;

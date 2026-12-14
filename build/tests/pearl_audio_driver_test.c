@@ -216,24 +216,27 @@ int main(void)
     assert((*driver)->Initialize(driver, NULL) == 0);
     AudioObjectPropertyAddress devlist_addr = {0x64657623U, 0x676c6f62U, 0}; /* dev#, glob */
     UInt32 devlist_bytes = 0, devlist_used = 0;
-    AudioObjectID devices[3] = {0, 0, 0};
+    AudioObjectID devices[4] = {0, 0, 0, 0};
     assert((*driver)->GetPropertyDataSize(driver, 1, 0, &devlist_addr, 0, NULL, &devlist_bytes) == 0);
     assert(devlist_bytes == sizeof(devices));
     assert((*driver)->GetPropertyData(driver, 1, 0, &devlist_addr, 0, NULL,
                                       sizeof(devices), &devlist_used, devices) == 0);
-    assert(devlist_used == sizeof(devices) && devices[0] == 2 && devices[1] == 5 && devices[2] == 7);
+    assert(devlist_used == sizeof(devices) && devices[0] == 2 && devices[1] == 5 && devices[2] == 7 && devices[3] == 11);
     AudioObjectID device = devices[0];
     AudioObjectID hawking = devices[1];
     AudioObjectID codec = devices[2];
+    AudioObjectID actuator = devices[3];
     AudioObjectID stream = first_object(driver, device, 0x73746d23U, 0x6f757470U); /* stm#, outp */
     AudioObjectID hawk_in = first_object(driver, hawking, 0x73746d23U, 0x696e7074U); /* stm#, inpt */
+    AudioObjectID act_out = first_object(driver, actuator, 0x73746d23U, 0x6f757470U); /* stm#, outp */
+    assert(act_out == 12);
 
-    /* Verify D22 VirtualAudio.plugin UID translations: Speaker, Hawking, Codec. */
+    /* Verify D22 VirtualAudio.plugin UID translations: Speaker, Hawking, Codec, Actuator. */
     AudioObjectPropertyAddress uidd_addr = {0x75696464U, 0x676c6f62U, 0}; /* uidd, glob */
-    CFStringRef uids[3] = {CFSTR("Speaker"), CFSTR("Hawking"), CFSTR("Codec")};
-    AudioObjectID want_ids[3] = {device, hawking, codec};
+    CFStringRef uids[4] = {CFSTR("Speaker"), CFSTR("Hawking"), CFSTR("Codec"), CFSTR("Actuator")};
+    AudioObjectID want_ids[4] = {device, hawking, codec, actuator};
     UInt32 used = 0;
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < 4; i++) {
         AudioObjectID translated = 0;
         assert((*driver)->GetPropertyData(driver, 1, 0, &uidd_addr, sizeof(uids[i]), &uids[i],
                                           sizeof(translated), &used, &translated) == 0);
