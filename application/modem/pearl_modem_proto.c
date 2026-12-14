@@ -963,6 +963,8 @@ int pmd_fs_map_drive(const char *mpath, char *rel_path, lk_u32 rel_cap)
         rel_path[pos++] = c;
         ++rest;
     }
+    while (pos > 1U && rel_path[pos - 1U] == '/')
+        --pos;
     rel_path[pos] = 0;
     return idx;
 }

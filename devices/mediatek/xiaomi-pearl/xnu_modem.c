@@ -289,6 +289,7 @@ static struct md_mipc_slot g_mipc_slots[MD_MIPC_SLOTS];
 static uint64_t g_mipc_next_tok;
 static uint16_t g_mipc_next_txid = 1U;
 static int g_mipc_online;
+static int g_mipc_opened;
 static unsigned char g_mipc_ev_buf[MD_MIPC_EV_MAX][MD_MIPC_FRAME_MAX];
 static uint32_t g_mipc_ev_len[MD_MIPC_EV_MAX];
 static uint32_t g_mipc_ev_head, g_mipc_ev_tail;
@@ -445,22 +446,56 @@ static void md_fill_nvram_cache(void)
         printf("YukinoXNU: MODEM no NVRAM cache SMEM region\n");
         return;
     }
-    struct lk_native_partition part;
-    if (yukino_storage_partition_open("nvram", &part)) {
-        printf("YukinoXNU: MODEM nvram partition unavailable\n");
-        return;
-    }
     uint32_t copy_len = r->size;
-    if ((uint64_t)copy_len > part.bytes) copy_len = (uint32_t)part.bytes;
     if (copy_len > 2U * 1024U * 1024U) copy_len = 2U * 1024U * 1024U;
-
     if (!copy_len) return;
+
     vm_offset_t dst = ml_io_map_unmappable((vm_offset_t)r->ap_phy, copy_len, VM_WIMG_WCOMB);
     if (!dst) {
         printf("YukinoXNU: MODEM NVRAM cache map failed pa=%llx sz=%x\n",
                (unsigned long long)r->ap_phy, copy_len);
         return;
     }
+
+    /* Inspect whether stock LK already populated SMEM_USER_MD_NVRAM_CACHE. */
+    uint32_t lk_w[4] = {0, 0, 0, 0};
+    int lk_nonzero = 0;
+    for (unsigned i = 0; i < 4U && (i + 1U) * 4U <= copy_len; ++i) {
+        lk_w[i] = *(volatile uint32_t *)(dst + i * 4U);
+        if (lk_w[i]) lk_nonzero = 1;
+    }
+    if (!lk_nonzero) {
+        for (uint32_t off = 16U; off < (copy_len < 4096U ? copy_len : 4096U); off += 4U) {
+            if (*(volatile uint32_t *)(dst + off)) { lk_nonzero = 1; break; }
+        }
+    }
+
+    struct lk_native_partition part;
+    uint32_t part_w[4] = {0, 0, 0, 0};
+    int have_part = !yukino_storage_partition_open("nvram", &part);
+    if (have_part && part.bytes >= 16U) {
+        unsigned char phead[16];
+        if (!yukino_storage_partition_read(&part, 0, sizeof(phead), phead)) {
+            for (unsigned i = 0; i < 4U; ++i) part_w[i] = pmd_rd32(phead + i * 4U);
+        }
+    }
+
+    if (lk_nonzero) {
+        printf("YukinoXNU: MODEM NVRAM cache kept from LK pa=%llx sz=0x%x lk=%08x/%08x/%08x/%08x part=%08x/%08x/%08x/%08x\n",
+               (unsigned long long)r->ap_phy, r->size,
+               lk_w[0], lk_w[1], lk_w[2], lk_w[3],
+               part_w[0], part_w[1], part_w[2], part_w[3]);
+        md_unmap_shared_ram(dst, copy_len);
+        return;
+    }
+
+    if (!have_part) {
+        printf("YukinoXNU: MODEM nvram partition unavailable (LK cache zero)\n");
+        md_unmap_shared_ram(dst, copy_len);
+        return;
+    }
+    if ((uint64_t)copy_len > part.bytes) copy_len = (uint32_t)part.bytes;
+
     static unsigned char chunk_buf[32768];
     uint32_t done = 0;
     while (done < copy_len) {
@@ -474,8 +509,8 @@ static void md_fill_nvram_cache(void)
     }
     __asm__ volatile("dsb sy" ::: "memory");
     md_unmap_shared_ram(dst, copy_len);
-    printf("YukinoXNU: MODEM NVRAM cache filled pa=%llx len=0x%x/0x%x\n",
-           (unsigned long long)r->ap_phy, done, r->size);
+    printf("YukinoXNU: MODEM NVRAM cache filled pa=%llx len=0x%x/0x%x part=%08x/%08x\n",
+           (unsigned long long)r->ap_phy, done, r->size, part_w[0], part_w[1]);
 }
 
 static void md_open_fs_partitions(void)
@@ -538,10 +573,14 @@ struct md_fs_handle {
     int      file_idx;
     uint32_t pos;
     uint32_t flags;
+    int      is_dir;
 };
 
+#define MD_FS_MAX_DIRS 32U
 static struct md_fs_file   g_fs_files[MD_FS_MAX_FILES];
 static struct md_fs_handle g_fs_handles[MD_FS_MAX_HANDLES];
+static char     g_fs_dirs[MD_FS_MAX_DIRS][128];
+static uint32_t g_fs_dir_cnt;
 static char     g_fs_find_names[MD_FS_FIND_MAX][64];
 static uint32_t g_fs_find_cnt, g_fs_find_idx;
 
@@ -559,6 +598,32 @@ static struct {
     unsigned char packet[MD_FS_TRANSFER_CAP + 128U];
 } g_fs_regular_write;
 
+#define MD_FS_LOG_MAX  48U
+#define MD_RPC_LOG_MAX 64U
+static uint32_t g_fs_op_cnt[0x30];
+static uint32_t g_fs_open_miss, g_fs_cmpt_read_miss, g_fs_cmpt_write_err, g_fs_detail_cnt, g_fs_unknown_cnt;
+static char     g_fs_log[MD_FS_LOG_MAX][96];
+static uint32_t g_fs_log_cnt;
+static char     g_rpc_log[MD_RPC_LOG_MAX][96];
+static uint32_t g_rpc_log_cnt;
+
+static void md_fs_note(const char *tag, uint32_t op, const char *path, int val)
+{
+    if (g_fs_log_cnt < MD_FS_LOG_MAX) {
+        snprintf(g_fs_log[g_fs_log_cnt], sizeof(g_fs_log[0]),
+                 "%s op=%04x val=%d '%s'", tag, op, val, path ? path : "");
+        g_fs_log_cnt++;
+    }
+}
+
+static void md_rpc_note(const char *msg)
+{
+    if (g_rpc_log_cnt < MD_RPC_LOG_MAX) {
+        strlcpy(g_rpc_log[g_rpc_log_cnt], msg, sizeof(g_rpc_log[0]));
+        g_rpc_log_cnt++;
+    }
+}
+
 static int md_fs_norm_key(const char *mpath, int *drv_out, char *rel_out, unsigned rel_cap,
                           char *key_out, unsigned key_cap)
 {
@@ -568,6 +633,32 @@ static int md_fs_norm_key(const char *mpath, int *drv_out, char *rel_out, unsign
     snprintf(key_out, key_cap, "%c:%s", letters[drv], rel_out);
     if (drv_out) *drv_out = drv;
     return 0;
+}
+
+static int md_fs_dir_exists(int drv, const char *rel, const char *key)
+{
+    if (!strcmp(rel, "/") || !strcmp(rel, "/md"))
+        return 1;
+    for (unsigned i = 0; i < g_fs_dir_cnt; ++i) {
+        if (!strcmp(g_fs_dirs[i], key))
+            return 1;
+    }
+    if (drv >= 0 && drv < 3 && g_md.fs_part_ok[drv]) {
+        unsigned is_dir = 0, sz = 0;
+        if (!lk_ext4_stat(&g_md.fs_ext4[drv], rel, &is_dir, &sz) && is_dir)
+            return 1;
+    }
+    return 0;
+}
+
+static void md_fs_dir_record(const char *key)
+{
+    for (unsigned i = 0; i < g_fs_dir_cnt; ++i) {
+        if (!strcmp(g_fs_dirs[i], key))
+            return;
+    }
+    if (g_fs_dir_cnt < MD_FS_MAX_DIRS)
+        strlcpy(g_fs_dirs[g_fs_dir_cnt++], key, sizeof(g_fs_dirs[0]));
 }
 
 static int md_fs_find_file(const char *key)
@@ -707,6 +798,10 @@ static void md_fs_commit_write(uint32_t rsv, uint32_t steps, const char *path,
         g_fs_chain_end = offset + size;
         g_fs_chain_source_end = source && source <= UINT32_MAX - size ? source + size : 0U;
     }
+    if (status) {
+        g_fs_cmpt_write_err++;
+        md_fs_note("CWR_ERR", PMD_FS_CMPT_WRITE, path, (int)size);
+    }
     if (g_md.fs_trace)
         printf("YukinoXNU: MODEM FS compact write '%s' off=%u len=%u status=%u fragmented=%d\n",
                path, offset, size, status, fragmented);
@@ -834,6 +929,7 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
     uint32_t rsv = pmd_rd32(pkt + 12U);
     uint32_t op  = pmd_rd32(pkt + 16U) & 0x7FFFFFFFU;
     g_md.fs_cnt++;
+    if (op >= 0x1000U && op < 0x1030U) g_fs_op_cnt[op - 0x1000U]++;
     if (op == PMD_FS_CMPT_WRITE) {
         md_fs_handle_compact_write(pkt, len, rsv);
         return;
@@ -860,12 +956,42 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
         if (nblk < 2U || lv[1].len < 4U) { md_fs_reply_u32(rsv, op, (uint32_t)-2); break; }
         pmd_fs_decode_path(lv[0].data, lv[0].len, mpath, sizeof(mpath));
         uint32_t fl = pmd_rd32(lv[1].data);
-        /* FS_CREATE = 0x10000, FS_CREATE_ALWAYS = 0x20000, FS_READ_WRITE = 0 */
+        /* FS_OPEN_DIR = 0x0800, FS_CREATE = 0x10000, FS_CREATE_ALWAYS = 0x20000 */
         int create = ((fl & 0x30000U) != 0U);
+        if (fl & 0x0800U) {
+            int drv = -1;
+            char rel[120], key[128];
+            int ok = 0;
+            if (!md_fs_norm_key(mpath, &drv, rel, sizeof(rel), key, sizeof(key))) {
+                ok = md_fs_dir_exists(drv, rel, key);
+                if (!ok && create) {
+                    md_fs_dir_record(key);
+                    ok = 1;
+                }
+            }
+            if (g_md.fs_trace)
+                printf("YukinoXNU: MODEM FS open dir '%s' flags=%x found=%d\n", mpath, fl, ok);
+            if (!ok) {
+                g_fs_open_miss++;
+                md_fs_note("OPEN_MISS", op, mpath, (int)fl);
+                md_fs_reply_u32(rsv, op, (uint32_t)-9); /* FS_FILE_NOT_FOUND */
+                break;
+            }
+            int h = -1;
+            for (unsigned i = 1U; i < MD_FS_MAX_HANDLES; ++i) {
+                if (!g_fs_handles[i].used) { h = (int)i; break; }
+            }
+            if (h < 0) { md_fs_reply_u32(rsv, op, (uint32_t)-5); break; }
+            g_fs_handles[h] = (struct md_fs_handle){ 1, -1, 0, fl, 1 };
+            md_fs_reply_u32(rsv, op, (uint32_t)h);
+            break;
+        }
         int fidx = md_fs_ensure_file(mpath, create);
         if (g_md.fs_trace)
             printf("YukinoXNU: MODEM FS open '%s' flags=%x found=%d\n", mpath, fl, fidx >= 0);
         if (fidx < 0) {
+            g_fs_open_miss++;
+            md_fs_note("OPEN_MISS", op, mpath, (int)fl);
             md_fs_reply_u32(rsv, op, (uint32_t)-9); /* FS_FILE_NOT_FOUND */
             break;
         }
@@ -875,7 +1001,7 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
             if (!g_fs_handles[i].used) { h = (int)i; break; }
         }
         if (h < 0) { md_fs_reply_u32(rsv, op, (uint32_t)-5); break; }
-        g_fs_handles[h] = (struct md_fs_handle){ 1, fidx, 0, fl };
+        g_fs_handles[h] = (struct md_fs_handle){ 1, fidx, 0, fl, 0 };
         md_fs_reply_u32(rsv, op, (uint32_t)h);
         break;
     }
@@ -884,7 +1010,9 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
         uint32_t h = pmd_rd32(lv[0].data);
         int32_t  off = (int32_t)pmd_rd32(lv[1].data);
         uint32_t wh  = pmd_rd32(lv[2].data);
-        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used) { md_fs_reply_u32(rsv, op, (uint32_t)-9); break; }
+        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used || g_fs_handles[h].file_idx < 0) {
+            md_fs_reply_u32(rsv, op, (uint32_t)-9); break;
+        }
         struct md_fs_file *f = &g_fs_files[g_fs_handles[h].file_idx];
         int64_t np = (wh == 0U) ? off : (wh == 1U) ? ((int64_t)g_fs_handles[h].pos + off) : ((int64_t)f->size + off);
         if (np < 0) np = 0;
@@ -897,7 +1025,9 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
         if (nblk < 2U) { md_fs_reply_u32(rsv, op, (uint32_t)-2); break; }
         uint32_t h    = pmd_rd32(lv[0].data);
         uint32_t want = pmd_rd32(lv[1].data);
-        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used) { md_fs_reply_u32(rsv, op, (uint32_t)-9); break; }
+        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used || g_fs_handles[h].file_idx < 0) {
+            md_fs_reply_u32(rsv, op, (uint32_t)-9); break;
+        }
         struct md_fs_file *f = &g_fs_files[g_fs_handles[h].file_idx];
         uint32_t pos = g_fs_handles[h].pos;
         uint32_t avail = (pos < f->size) ? (f->size - pos) : 0U;
@@ -914,7 +1044,9 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
     case 0x1004U: { /* FS_OP_WRITE: {h}{data}{len} -> {s32 status} */
         if (nblk < 2U || lv[0].len < 4U) { md_fs_reply_u32(rsv, op, (uint32_t)-2); break; }
         uint32_t h = pmd_rd32(lv[0].data);
-        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used) { md_fs_reply_u32(rsv, op, (uint32_t)-9); break; }
+        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used || g_fs_handles[h].file_idx < 0) {
+            md_fs_reply_u32(rsv, op, (uint32_t)-9); break;
+        }
         struct md_fs_file *f = &g_fs_files[g_fs_handles[h].file_idx];
         uint32_t wlen = lv[1].len;
         uint32_t end = g_fs_handles[h].pos + wlen;
@@ -942,7 +1074,16 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
         md_fs_reply_u32(rsv, op, 0U);
         break;
     }
-    case 0x1007U: /* FS_OP_CREATE_DIR */
+    case 0x1007U: { /* FS_OP_CREATE_DIR */
+        if (nblk >= 1U) {
+            char rel[120], key[128];
+            pmd_fs_decode_path(lv[0].data, lv[0].len, mpath, sizeof(mpath));
+            if (!md_fs_norm_key(mpath, NULL, rel, sizeof(rel), key, sizeof(key)))
+                md_fs_dir_record(key);
+        }
+        md_fs_reply_u32(rsv, op, 0U);
+        break;
+    }
     case 0x1008U: /* FS_OP_REMOVE_DIR */
     case 0x1011U: /* FS_OP_OPEN_HINT */
     case 0x1014U: /* FS_OP_FIND_CLOSE */
@@ -958,7 +1099,9 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
     case 0x1009U: { /* FS_OP_GET_FILE_SIZE: {h} -> {status}{size} */
         if (nblk < 1U) { md_fs_reply_u32(rsv, op, (uint32_t)-2); break; }
         uint32_t h = pmd_rd32(lv[0].data);
-        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used) { md_fs_reply_u32(rsv, op, (uint32_t)-9); break; }
+        if (h >= MD_FS_MAX_HANDLES || !g_fs_handles[h].used || g_fs_handles[h].file_idx < 0) {
+            md_fs_reply_u32(rsv, op, (uint32_t)-9); break;
+        }
         uint32_t st = 0U, sz = g_fs_files[g_fs_handles[h].file_idx].size;
         pmd_lv_append(rep, sizeof(rep), &rpos, &st, 4U);
         pmd_lv_append(rep, sizeof(rep), &rpos, &sz, 4U);
@@ -1011,6 +1154,8 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
                 int fidx = md_fs_find_file(key);
                 if (fidx >= 0 && !g_fs_files[fidx].deleted) {
                     ret = 0x20U; /* ATTR_ARCHIVE */
+                } else if (fidx < 0 && md_fs_dir_exists(drv, rel, key)) {
+                    ret = 0x10U; /* ATTR_DIRECTORY */
                 } else if (fidx < 0 && drv >= 0 && drv < 3 && g_md.fs_part_ok[drv]) {
                     unsigned is_dir = 0, sz = 0;
                     if (!lk_ext4_stat(&g_md.fs_ext4[drv], rel, &is_dir, &sz))
@@ -1081,6 +1226,10 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
             if (got > MD_FS_TRANSFER_CAP) got = MD_FS_TRANSFER_CAP;
             if (got) data = f->data + roff;
         }
+        if (fidx < 0) {
+            g_fs_cmpt_read_miss++;
+            md_fs_note("CRD_MISS", op, mpath, (int)want);
+        }
         if (g_md.fs_trace)
             printf("YukinoXNU: MODEM FS compact read '%s' off=%u want=%u got=%u found=%d\n",
                    mpath, roff, want, got, fidx >= 0);
@@ -1091,10 +1240,16 @@ static void md_handle_fs(const unsigned char *pkt, uint32_t len)
         break;
     }
     case 0x1025U: { /* FS_OP_GET_FILE_DETAIL -> {ENOENT=-2} */
+        g_fs_detail_cnt++;
+        mpath[0] = 0;
+        if (nblk >= 1U) pmd_fs_decode_path(lv[0].data, lv[0].len, mpath, sizeof(mpath));
+        md_fs_note("DETAIL", op, mpath, (int)nblk);
         md_fs_reply_u32(rsv, op, (uint32_t)-2);
         break;
     }
     default:
+        g_fs_unknown_cnt++;
+        md_fs_note("UNK_OP", op, "", (int)nblk);
         md_fs_reply_u32(rsv, op, 0U);
         break;
     }
@@ -1117,6 +1272,23 @@ static const struct pearl_gpio_ent k_pearl_gpios[] = {
     { "GPIO_SIM1_SRST",     48U },
     { "GPIO_SIM1_SCLK",     49U },
 };
+
+static int md_lookup_gpio_pin(const char *name)
+{
+    if (!name || !*name) return -5;
+    for (unsigned i = 0; i < sizeof(k_pearl_gpios) / sizeof(k_pearl_gpios[0]); ++i) {
+        if (!strcmp(name, k_pearl_gpios[i].name))
+            return (int)k_pearl_gpios[i].pin;
+    }
+    return -5;
+}
+
+static uint32_t md_read_gpio_din(uint32_t pin)
+{
+    if (!g_md.gpio || pin >= 256U) return 0U;
+    uint32_t din = md_rd32(g_md.gpio, 0x200U + (pin / 32U) * 0x10U);
+    return (din >> (pin % 32U)) & 1U;
+}
 
 static void md_rpc_send(uint32_t rsv, uint32_t op, uint32_t nblk,
                         const unsigned char *body, uint32_t body_len)
@@ -1142,67 +1314,132 @@ static void md_handle_rpc(const unsigned char *pkt, uint32_t len)
 
     unsigned char rep[256];
     lk_u32 rpos = 0;
+    char rnote[96];
 
     switch (op) {
-    case 0x4002U: { /* IPC_RPC_GET_GPIO_NUM_OP */
+    case 0x4002U: { /* IPC_RPC_GET_GPIO_NUM_OP: port_rpc.c returns 2 blocks {num, num} */
         int found = -5;
+        char name[64];
+        name[0] = 0;
         if (nblk >= 1U && lv[0].len > 0U) {
-            char name[64];
             unsigned n = lv[0].len < sizeof(name) - 1U ? lv[0].len : (unsigned)sizeof(name) - 1U;
             memcpy(name, lv[0].data, n);
             name[n] = 0;
-            for (unsigned i = 0; i < sizeof(k_pearl_gpios) / sizeof(k_pearl_gpios[0]); ++i) {
-                if (!strcmp(name, k_pearl_gpios[i].name)) {
-                    found = (int)k_pearl_gpios[i].pin;
-                    break;
-                }
-            }
+            found = md_lookup_gpio_pin(name);
         }
+        snprintf(rnote, sizeof(rnote), "GPIO_NUM '%s' -> %d", name, found);
+        md_rpc_note(rnote);
+        printf("YukinoXNU: MODEM %s\n", rnote);
         uint32_t v = (uint32_t)found;
         pmd_lv_append(rep, sizeof(rep), &rpos, &v, 4U);
-        md_rpc_send(rsv, op, 1U, rep, rpos);
+        pmd_lv_append(rep, sizeof(rep), &rpos, &v, 4U);
+        md_rpc_send(rsv, op, 2U, rep, rpos);
         break;
     }
-    case 0x4006U: { /* IPC_RPC_GET_GPIO_VAL_OP */
-        uint32_t val = 0U;
-        if (nblk >= 1U && lv[0].len >= 4U && g_md.gpio) {
-            uint32_t pin = pmd_rd32(lv[0].data);
-            if (pin < 256U) {
-                uint32_t din = md_rd32(g_md.gpio, 0x200U + (pin / 32U) * 0x10U);
-                val = (din >> (pin % 32U)) & 1U;
-            }
+    case 0x4006U: { /* IPC_RPC_GET_GPIO_VAL_OP: port_rpc.c returns 2 blocks {val, val} */
+        uint32_t val = 0U, pin = 0xFFFFFFFFU;
+        if (nblk >= 1U && lv[0].len >= 4U) {
+            pin = pmd_rd32(lv[0].data);
+            val = md_read_gpio_din(pin);
         }
+        snprintf(rnote, sizeof(rnote), "GPIO_VAL pin=%u -> %u", pin, val);
+        md_rpc_note(rnote);
+        printf("YukinoXNU: MODEM %s\n", rnote);
         pmd_lv_append(rep, sizeof(rep), &rpos, &val, 4U);
-        md_rpc_send(rsv, op, 1U, rep, rpos);
+        pmd_lv_append(rep, sizeof(rep), &rpos, &val, 4U);
+        md_rpc_send(rsv, op, 2U, rep, rpos);
         break;
     }
-    case 0x4005U: { /* IPC_RPC_GET_EINT_ATTR_OP */
+    case 0x4005U: { /* IPC_RPC_GET_EINT_ATTR_OP: 2 blocks {0, outv} or {ret, ret} */
         uint32_t ret = (uint32_t)-11, outv = 0;
+        char name[64];
+        name[0] = 0;
+        uint32_t qtype = 0xFFU;
         if (nblk >= 3U && lv[2].len >= 4U) {
-            char name[64];
             unsigned n = lv[0].len < sizeof(name) - 1U ? lv[0].len : (unsigned)sizeof(name) - 1U;
             memcpy(name, lv[0].data, n);
             name[n] = 0;
-            uint32_t qtype = pmd_rd32(lv[2].data);
+            qtype = pmd_rd32(lv[2].data);
             int sim = -1;
             if (strnstr(name, "SIM1", sizeof(name))) sim = 0;
             else if (strnstr(name, "SIM2", sizeof(name))) sim = 1;
             if (sim >= 0) {
                 ret = (uint32_t)pmd_sim_eint_attr((unsigned)sim, qtype, &outv);
-                printf("YukinoXNU: MODEM EINT sim=%d query=%u value=%u rc=%d\n",
-                       sim + 1, qtype, outv, (int32_t)ret);
+                snprintf(rnote, sizeof(rnote), "EINT sim=%d q=%u val=%u rc=%d",
+                         sim + 1, qtype, outv, (int32_t)ret);
+                md_rpc_note(rnote);
+                printf("YukinoXNU: MODEM %s\n", rnote);
+            } else {
+                snprintf(rnote, sizeof(rnote), "EINT '%s' q=%u -> -11", name, qtype);
+                md_rpc_note(rnote);
             }
         }
         pmd_lv_append(rep, sizeof(rep), &rpos, &ret, 4U);
         if (ret == 0U) {
             pmd_lv_append(rep, sizeof(rep), &rpos, &outv, 4U);
+        } else {
+            pmd_lv_append(rep, sizeof(rep), &rpos, &ret, 4U);
+        }
+        md_rpc_send(rsv, op, 2U, rep, rpos);
+        break;
+    }
+    case 0x4009U: { /* IPC_RPC_GET_GPIO_ADC_OP: v1 (157B->32B) or v2 (425B->88B) */
+        if (nblk == 1U && (lv[0].len == 157U || lv[0].len == 425U)) {
+            int v2 = (lv[0].len == 425U);
+            unsigned max_cnt = v2 ? 10U : 3U;
+            uint32_t req_mask = v2 ? ((uint32_t)lv[0].data[0] | ((uint32_t)lv[0].data[1] << 8))
+                                   : (uint32_t)lv[0].data[0];
+            uint32_t valid_mask = v2 ? ((uint32_t)lv[0].data[2] | ((uint32_t)lv[0].data[3] << 8))
+                                     : (uint32_t)lv[0].data[1];
+            const unsigned char *names_base = lv[0].data + (v2 ? 4U : 2U);
+            const unsigned char *nums_base  = names_base + max_cnt * 34U;
+            unsigned char out_buf[88];
+            uint32_t out_len = v2 ? 88U : 32U;
+            memset(out_buf, 0x0F, out_len);
+            for (unsigned i = 0; i < max_cnt; ++i) {
+                if (!(valid_mask & (1U << i))) continue;
+                int pin = -1;
+                char gname[35];
+                memcpy(gname, names_base + i * 34U, 34U);
+                gname[34] = 0;
+                if (req_mask & 1U) { /* RPC_REQ_GPIO_PIN */
+                    pin = md_lookup_gpio_pin(gname);
+                    if (pin >= 0) pmd_wr32(out_buf + i * 4U, (uint32_t)pin);
+                } else {
+                    pin = (int)pmd_rd32(nums_base + i * 4U);
+                }
+                if ((req_mask & 2U) && pin >= 0) { /* RPC_REQ_GPIO_VALUE */
+                    uint32_t val = md_read_gpio_din((uint32_t)pin);
+                    pmd_wr32(out_buf + (max_cnt + i) * 4U, val);
+                }
+                snprintf(rnote, sizeof(rnote), "GPIO_ADC v%d m=%x [%u] '%s' pin=%d",
+                         v2 ? 2 : 1, req_mask, i, gname, pin);
+                md_rpc_note(rnote);
+            }
+            if (!valid_mask) {
+                snprintf(rnote, sizeof(rnote), "GPIO_ADC v%d m=%x valid=0", v2 ? 2 : 1, req_mask);
+                md_rpc_note(rnote);
+            }
+            uint32_t ok = 0U;
+            pmd_lv_append(rep, sizeof(rep), &rpos, &ok, 4U);
+            pmd_lv_append(rep, sizeof(rep), &rpos, out_buf, out_len);
             md_rpc_send(rsv, op, 2U, rep, rpos);
         } else {
-            md_rpc_send(rsv, op, 1U, rep, rpos);
+            snprintf(rnote, sizeof(rnote), "GPIO_ADC bad nblk=%u len=%u",
+                     nblk, nblk ? lv[0].len : 0U);
+            md_rpc_note(rnote);
+            uint32_t err = (uint32_t)-2;
+            pmd_lv_append(rep, sizeof(rep), &rpos, &err, 4U);
+            pmd_lv_append(rep, sizeof(rep), &rpos, &err, 4U);
+            md_rpc_send(rsv, op, 2U, rep, rpos);
         }
         break;
     }
     case 0x400DU: { /* IPC_RPC_CCCI_LHIF_MAPPING */
+        uint32_t nif = (nblk >= 1U && lv[0].len >= 8U) ? pmd_rd32(lv[0].data) : 0U;
+        uint32_t lhq = (nblk >= 1U && lv[0].len >= 8U) ? pmd_rd32(lv[0].data + 4U) : 0U;
+        snprintf(rnote, sizeof(rnote), "LHIF_MAP netif=%u q=%u", nif, lhq);
+        md_rpc_note(rnote);
         uint32_t z = 0U;
         pmd_lv_append(rep, sizeof(rep), &rpos, &z, 4U);
         pmd_lv_append(rep, sizeof(rep), &rpos, &z, 4U);
@@ -1212,17 +1449,24 @@ static void md_handle_rpc(const unsigned char *pkt, uint32_t len)
     case 0x400EU: { /* IPC_RPC_DTSI_QUERY_OP */
         unsigned char dtsi_out[68];
         memset(dtsi_out, 0x0F, sizeof(dtsi_out));
+        char prop[65];
+        prop[0] = 0;
+        uint32_t retv = 0x0F0F0F0FU;
         if (nblk >= 1U && lv[0].len >= 66U) {
-            char prop[65];
             memcpy(prop, lv[0].data + 2U, 64U);
             prop[64] = 0;
             if (!strcmp(prop, "mediatek,md_drdi_rf_set_idx")) {
-                /* Pearl verified value: 2 (stock 5 asserts in mml1_rf_error_check). */
-                pmd_wr32(dtsi_out, 2U);
+                /* Pearl 23054RA19C live.dtb & Android ccci_dump: md_drdi_rf_set_idx = 0x3. */
+                retv = 3U;
+                pmd_wr32(dtsi_out, retv);
             } else if (!strcmp(prop, "mediatek,md_product_name_model_id")) {
-                pmd_wr32(dtsi_out, 0x0F0F0F0FU);
+                retv = 0x0F0F0F0FU;
+                pmd_wr32(dtsi_out, retv);
             }
         }
+        snprintf(rnote, sizeof(rnote), "DTSI '%s' -> 0x%x", prop, retv);
+        md_rpc_note(rnote);
+        printf("YukinoXNU: MODEM %s\n", rnote);
         uint32_t ok = 0U;
         pmd_lv_append(rep, sizeof(rep), &rpos, &ok, 4U);
         pmd_lv_append(rep, sizeof(rep), &rpos, dtsi_out, sizeof(dtsi_out));
@@ -1230,14 +1474,25 @@ static void md_handle_rpc(const unsigned char *pkt, uint32_t len)
         break;
     }
     case 0x400FU: { /* IPC_RPC_QUERY_AP_SYS_PROPERTY: CRITICAL 2-block reply {5, "pearl\0"} */
+        char pname[64];
+        pname[0] = 0;
+        if (nblk >= 1U && lv[0].len > 0U) {
+            unsigned n = lv[0].len < sizeof(pname) - 1U ? lv[0].len : (unsigned)sizeof(pname) - 1U;
+            memcpy(pname, lv[0].data, n);
+            pname[n] = 0;
+        }
         static const char prod[] = "pearl";
         uint32_t plen = 5U;
+        snprintf(rnote, sizeof(rnote), "SYS_PROP '%s' -> '%s'", pname, prod);
+        md_rpc_note(rnote);
+        printf("YukinoXNU: MODEM %s\n", rnote);
         pmd_lv_append(rep, sizeof(rep), &rpos, &plen, 4U);
         pmd_lv_append(rep, sizeof(rep), &rpos, prod, sizeof(prod));
         md_rpc_send(rsv, op, 2U, rep, rpos);
         break;
     }
     case 0x4010U: { /* IPC_RPC_SAR_TABLE_IDX_QUERY_OP: 2-block {0, 0} */
+        md_rpc_note("SAR_TABLE -> 0");
         uint32_t z = 0U;
         pmd_lv_append(rep, sizeof(rep), &rpos, &z, 4U);
         pmd_lv_append(rep, sizeof(rep), &rpos, &z, 4U);
@@ -1273,6 +1528,9 @@ static void md_handle_rpc(const unsigned char *pkt, uint32_t len)
                     if (soff > g_md.drdi_len || slen > g_md.drdi_len - soff) ok = 0;
                 }
                 if (!ok) { rsp[0] = 0xFFU; rsp[6] = 0xFFU; ret = 0xFFFFFFFFU; }
+                snprintf(rnote, sizeof(rnote), "AMMS_INIT seq=%u ver=%u sets=%u ok=%d",
+                         seq, ver, nset, ok);
+                md_rpc_note(rnote);
                 printf("YukinoXNU: MODEM AMMS INIT seq=%u ver=%u sets=%u drdi=%u ok=%d\n",
                        seq, ver, nset, g_md.drdi_len, ok);
             } else if (cmd == 2U) { /* COPY (ver=1) */
@@ -1305,12 +1563,19 @@ static void md_handle_rpc(const unsigned char *pkt, uint32_t len)
         break;
     }
     case 0x4015U: { /* IPC_RPC_SAVE_MD_CAPID */
+        uint32_t capid = (nblk >= 1U && lv[0].len >= 4U) ? pmd_rd32(lv[0].data) : 0U;
+        snprintf(rnote, sizeof(rnote), "SAVE_CAPID 0x%x", capid);
+        md_rpc_note(rnote);
         uint32_t ok = 0U;
         pmd_lv_append(rep, sizeof(rep), &rpos, &ok, 4U);
         md_rpc_send(rsv, op, 1U, rep, rpos);
         break;
     }
     default: {
+        snprintf(rnote, sizeof(rnote), "UNK_RPC op=0x%04x nblk=%u lv0=%u",
+                 op, nblk, nblk ? lv[0].len : 0U);
+        md_rpc_note(rnote);
+        printf("YukinoXNU: MODEM %s\n", rnote);
         uint32_t err = (uint32_t)-1;
         pmd_lv_append(rep, sizeof(rep), &rpos, &err, 4U);
         md_rpc_send(rsv, op, 1U, rep, rpos);
@@ -1324,9 +1589,11 @@ static void md_handle_rpc(const unsigned char *pkt, uint32_t len)
 static void md_handle_sysmsg(const unsigned char *pkt, uint32_t len)
 {
     if (len < 16U) return;
+    uint32_t d0     = pmd_rd32(pkt + 0U);
     uint32_t msg_id = pmd_rd32(pkt + 4U);
     uint32_t rsv    = pmd_rd32(pkt + 12U);
     g_md.sys_cnt++;
+    printf("YukinoXNU: MODEM SYSMSG rx id=0x%x d0=%08x rsv=%08x\n", msg_id, d0, rsv);
     if (msg_id == 0x105U) { /* MD_GET_BATTERY_INFO -> reply 3900 mV */
         md_ccif_tx(PMD_CCIF_Q_CTRL, PMD_CH_SYSTEM_TX, 0xFFFFFFFFU, 0x105U, 3900U, NULL, 0);
     } else if (msg_id == 0x114U) { /* TEST_MSG_ID_MD2AP -> echo */
@@ -1441,14 +1708,28 @@ static void md_at_tick(uint32_t now_ms)
 
 /* ---- MIPC RX / TX pump (CCCI ch216/217, Q5) ---- */
 
+static uint32_t g_mipc_rx_cnt, g_mipc_tx_cnt;
+
+struct md_mipc_ind_entry {
+    uint32_t ms;
+    uint16_t mid;
+    uint16_t len;
+    uint8_t  slot;
+    unsigned char data[48];
+};
+#define MD_MIPC_IND_LOG_MAX 48U
+static struct md_mipc_ind_entry g_mipc_ind_log[MD_MIPC_IND_LOG_MAX];
+static uint32_t g_mipc_ind_cnt;
+
 static void md_handle_mipc_rx(const unsigned char *pkt, uint32_t len)
 {
-    if (len <= 16U + 16U) return;
+    if (len < 16U + 16U) return;
     const unsigned char *f = pkt + 16U;
     uint32_t flen = len - 16U;
     if (flen > MD_MIPC_FRAME_MAX) flen = MD_MIPC_FRAME_MAX;
-    uint16_t txid = (uint16_t)((unsigned)f[12] | ((unsigned)f[13] << 8));
     uint16_t mid  = (uint16_t)((unsigned)f[10] | ((unsigned)f[11] << 8));
+    uint16_t txid = (uint16_t)((unsigned)f[12] | ((unsigned)f[13] << 8));
+    g_mipc_rx_cnt++;
 
     lck_mtx_lock(&g_mipc_lock);
     int matched = 0;
@@ -1461,12 +1742,21 @@ static void md_handle_mipc_rx(const unsigned char *pkt, uint32_t len)
             break;
         }
     }
-    if (!matched && ((mid & 0xC000U) == 0x4000U || (mid & 0xC000U) == 0x8000U)) {
+    if (!matched) {
         uint32_t next = (g_mipc_ev_head + 1U) % MD_MIPC_EV_MAX;
         if (next != g_mipc_ev_tail) {
             memcpy(g_mipc_ev_buf[g_mipc_ev_head], f, flen);
             g_mipc_ev_len[g_mipc_ev_head] = flen;
             g_mipc_ev_head = next;
+        }
+        if (g_mipc_ind_cnt < MD_MIPC_IND_LOG_MAX) {
+            struct md_mipc_ind_entry *e = &g_mipc_ind_log[g_mipc_ind_cnt++];
+            e->ms = md_now_ms();
+            e->mid = mid;
+            e->len = (uint16_t)flen;
+            e->slot = f[8];
+            uint32_t cp = flen < sizeof(e->data) ? flen : (uint32_t)sizeof(e->data);
+            memcpy(e->data, f, cp);
         }
     }
     lck_mtx_unlock(&g_mipc_lock);
@@ -1491,39 +1781,75 @@ static void md_mipc_tick(void)
     lck_mtx_unlock(&g_mipc_lock);
 
     if (flen) {
+        g_mipc_tx_cnt++;
         md_ccif_tx(PMD_CCIF_Q_AT, PMD_CH_MIPC1_TX, 0U, 16U + flen, 0U, frame, flen);
     }
 }
 
 /* ---- EE decoder (MDSS_DBG printable strings) ---- */
 
-static void md_decode_ee(const char *tag)
+static void md_decode_ee_out(const char *tag, void (*out_fn)(const char *))
 {
     struct pmd_smem_region *ss = &g_md.plan.reg[PMD_SMEM_RAW_MDSS_DBG];
     if (!g_md.nc_va || !ss->present || ss->ap_off + ss->size > g_md.plan.nc_size) return;
 
     volatile unsigned char *b = (volatile unsigned char *)(g_md.nc_va + ss->ap_off);
-    printf("YukinoXNU: MODEM EE[%s] mdss_off=%x sz=%x\n", tag, ss->ap_off, ss->size);
+    char msg[192];
+    snprintf(msg, sizeof(msg), "YukinoXNU: MODEM EE[%s] mdss_off=%x sz=%x\n", tag, ss->ap_off, ss->size);
+    if (out_fn) out_fn(msg); else printf("%s", msg);
+    if (ss->size >= 0xE0U) {
+        unsigned char ov[0xE0];
+        for (uint32_t k = 0; k < sizeof(ov); ++k) ov[k] = b[k];
+        uint32_t ver = pmd_rd32(ov + 0x00U);
+        uint32_t cores = pmd_rd32(ov + 0x04U);
+        uint16_t ex_type = (uint16_t)(ov[0x98U] | ((uint16_t)ov[0x99U] << 8));
+        uint8_t fmt = ov[0x9AU], mct = ov[0x9BU], vpe = ov[0x9DU], tc = ov[0x9EU];
+        uint32_t c1 = pmd_rd32(ov + 0xA0U), c2 = pmd_rd32(ov + 0xA4U), c3 = pmd_rd32(ov + 0xA8U);
+        char off_name[9];
+        for (unsigned k = 0; k < 8U; ++k) {
+            unsigned char ch = ov[0xACU + k];
+            off_name[k] = (ch >= 32U && ch <= 126U) ? (char)ch : '.';
+        }
+        off_name[8] = 0;
+        uint32_t sp = pmd_rd32(ov + 0xC0U), pc = pmd_rd32(ov + 0xC4U), lr = pmd_rd32(ov + 0xC8U);
+        uint32_t addr = pmd_rd32(ov + 0xCCU), cause = pmd_rd32(ov + 0xD0U);
+        if (ver || ex_type || c1) {
+            snprintf(msg, sizeof(msg),
+                     "YukinoXNU: MODEM EE_HDR ver=%u cores=%u type=0x%x fmt=%u/%u vpe=%u tc=%u c1=%x c2=%x c3=%x off='%s' pc=%08x lr=%08x sp=%08x addr=%08x cause=%08x\n",
+                     ver, cores, (unsigned)ex_type, (unsigned)fmt, (unsigned)mct,
+                     (unsigned)vpe, (unsigned)tc, c1, c2, c3, off_name, pc, lr, sp, addr, cause);
+            if (out_fn) out_fn(msg); else printf("%s", msg);
+        }
+    }
     unsigned shown = 0;
     g_md.ee_summary[0] = 0;
-    for (uint32_t o = 0; o < ss->size && shown < 16U;) {
+    for (uint32_t o = 0; o < ss->size && shown < 80U;) {
         uint32_t n = 0;
         while (o + n < ss->size && n < 120U) {
             unsigned char c = b[o + n];
             if (c < 32U || c > 126U) break;
             ++n;
         }
-        if (n >= 6U) {
+        if (n >= 5U) {
             char line[124];
             for (uint32_t k = 0; k < n; ++k) line[k] = (char)b[o + k];
             line[n] = 0;
-            printf("YukinoXNU: MODEM EE +%04x '%s'\n", o, line);
-            if (!g_md.ee_summary[0] && (strnstr(line, ".c", sizeof(line)) || strnstr(line, "assert", sizeof(line)) || shown == 0))
+            snprintf(msg, sizeof(msg), "YukinoXNU: MODEM EE +%04x '%s'\n", o, line);
+            if (out_fn) out_fn(msg); else printf("%s", msg);
+            if (!g_md.ee_summary[0] &&
+                (strnstr(line, "BriefException", sizeof(line)) ||
+                 strnstr(line, ".c", sizeof(line)) ||
+                 strnstr(line, "assert", sizeof(line))))
                 strlcpy(g_md.ee_summary, line, sizeof(g_md.ee_summary));
             ++shown;
         }
         o += n + 1U;
     }
+}
+
+static void md_decode_ee(const char *tag)
+{
+    md_decode_ee_out(tag, NULL);
 }
 
 /* ---- MT6895 Power-off / Power-on / Dual-view CCIF / HS1->HS2->READY ---- */
@@ -1678,28 +2004,12 @@ static int md_mt6895_power_cycle_and_boot(void)
     return 0;
 }
 
-static void md_run_ready_selftest(void)
-{
-    static const char *const cmds[] = {
-        "ATE0\r", "AT+CMEE=1\r", "AT+CGMI\r", "AT+CGMM\r",
-        "AT+CPIN?\r", "AT+COPS?\r", "AT+CSQ\r"
-    };
-    char rsp[512];
-    for (unsigned i = 0; i < sizeof(cmds) / sizeof(cmds[0]); ++i) {
-        rsp[0] = 0;
-        int rc = pearl_modem_at_exec(cmds[i], rsp, sizeof(rsp), 4000U);
-        /* Sanitize CR/LF for compact single-line boot log. */
-        for (char *p = rsp; *p; ++p)
-            if (*p == '\r' || *p == '\n') *p = ' ';
-        printf("YukinoXNU: MODEM AT '%.*s' rc=%d -> %s\n",
-               (int)(strlen(cmds[i]) - 1U), cmds[i], rc, rsp);
-    }
-}
+static void md_run_ready_selftest(void);
 
 static void md_selftest_thread(void *arg, wait_result_t wr)
 {
     (void)arg; (void)wr;
-    md_sleep_ms(1500U);
+    md_sleep_ms(1200U);
     if (g_md.state == PEARL_MD_READY)
         md_run_ready_selftest();
 }
@@ -1959,7 +2269,7 @@ static void md_owner_thread(void *arg, wait_result_t wr)
             g_md.ee_bits |= (rch >> 16);
             printf("YukinoXNU: MODEM exception rch=%08x at %u ms\n", rch, now - t0);
             lck_mtx_lock(&g_at_lock); g_at_online = 0; lck_mtx_unlock(&g_at_lock);
-            lck_mtx_lock(&g_mipc_lock); g_mipc_online = 0; lck_mtx_unlock(&g_mipc_lock);
+            lck_mtx_lock(&g_mipc_lock); g_mipc_online = 0; g_mipc_opened = 0; lck_mtx_unlock(&g_mipc_lock);
             g_md.state = PEARL_MD_EXCEPTION;
             if (rch & (1U << PMD_CCIF_EX_INIT)) {
                 md_decode_ee("EX_INIT");
@@ -2266,7 +2576,351 @@ int pearl_modem_mipc_pop_event(unsigned char *frame, lk_u32 cap, lk_u32 *len)
     return got;
 }
 
-/* ---- Interactive PEARL> shell ("modem status|start|at|dpmaif|ping|ee") ---- */
+/* ---- MIPC synchronous helper & TLV dumper (Gen98 ttyCMIPC1 ch216/217) ---- */
+
+struct md_mipc_req {
+    unsigned char buf[512];
+    uint32_t len;
+};
+
+static void md_mipc_req_init(struct md_mipc_req *r, uint8_t slot, uint16_t msg_id)
+{
+    bzero(r, sizeof(*r));
+    /* Header verified from Pearl stock libmipc.so (mipc_msg_init / mipc_msg_serialize):
+     * +0x00 u32 magic=0x24541984, +0x08 u8 slot (1=SIM1, 2=SIM2, 0xFF=global),
+     * +0x0A u16 msg_id, +0x0C u16 txid (filled by submit), +0x0E u16 tlv_len */
+    pmd_wr32(r->buf + 0U, 0x24541984U);
+    r->buf[8]  = slot;
+    r->buf[10] = (unsigned char)(msg_id & 0xFFU);
+    r->buf[11] = (unsigned char)(msg_id >> 8);
+    r->len = 16U;
+}
+
+static int md_mipc_req_add_tlv(struct md_mipc_req *r, uint16_t type,
+                               const void *val, uint16_t vlen)
+{
+    /* Exact 8-byte alignment from Pearl libmipc.so mipc_msg_serialize_cb */
+    uint32_t step = (vlen == 0U) ? 16U : (((4U + (uint32_t)vlen) + 7U) & ~7U);
+    if (r->len + step > sizeof(r->buf)) return -1;
+    unsigned char *p = r->buf + r->len;
+    bzero(p, step);
+    p[0] = (unsigned char)(type & 0xFFU);
+    p[1] = (unsigned char)(type >> 8);
+    p[2] = (unsigned char)(vlen & 0xFFU);
+    p[3] = (unsigned char)(vlen >> 8);
+    if (vlen && val) memcpy(p + 4U, val, vlen);
+    r->len += step;
+    uint16_t tlen = (uint16_t)(r->len - 16U);
+    r->buf[14] = (unsigned char)(tlen & 0xFFU);
+    r->buf[15] = (unsigned char)(tlen >> 8);
+    return 0;
+}
+
+static const unsigned char *md_mipc_find_tlv(const unsigned char *f, uint32_t len,
+                                             uint16_t want_type, uint16_t *vlen_out)
+{
+    if (!f || len < 16U) return NULL;
+    uint16_t tlen = (uint16_t)((unsigned)f[14] | ((unsigned)f[15] << 8));
+    uint32_t end = (16U + (uint32_t)tlen <= len) ? (16U + (uint32_t)tlen) : len;
+    uint32_t pos = 16U;
+    while (pos + 4U <= end) {
+        uint16_t tt = (uint16_t)((unsigned)f[pos] | ((unsigned)f[pos + 1U] << 8));
+        uint16_t tl = (uint16_t)((unsigned)f[pos + 2U] | ((unsigned)f[pos + 3U] << 8));
+        if (pos + 4U + tl > end) break;
+        if (tt == want_type) {
+            if (vlen_out) *vlen_out = tl;
+            return f + pos + 4U;
+        }
+        uint32_t step = (tl == 0U) ? 16U : (((4U + (uint32_t)tl) + 7U) & ~7U);
+        pos += step;
+    }
+    return NULL;
+}
+
+static void md_mipc_cancel(lk_u64 token)
+{
+    lck_mtx_lock(&g_mipc_lock);
+    for (unsigned i = 0; i < MD_MIPC_SLOTS; ++i) {
+        if (g_mipc_slots[i].state && g_mipc_slots[i].token == token) {
+            bzero(&g_mipc_slots[i], sizeof(g_mipc_slots[i]));
+            break;
+        }
+    }
+    lck_mtx_unlock(&g_mipc_lock);
+}
+
+static int md_mipc_exec_req(const struct md_mipc_req *req,
+                            unsigned char *rsp, uint32_t rsp_cap, uint32_t *rsp_len,
+                            uint32_t timeout_ms)
+{
+    lk_u64 tok = pearl_modem_mipc_submit(req->buf, req->len);
+    if (!tok) return -1;
+    uint32_t t0 = md_now_ms();
+    for (;;) {
+        lk_u32 got_len = 0;
+        int rc = pearl_modem_mipc_take(tok, rsp, rsp_cap, &got_len);
+        if (rc == 1) {
+            if (rsp_len) *rsp_len = got_len;
+            return 0;
+        }
+        if (rc < 0) return -1;
+        if (md_now_ms() - t0 >= timeout_ms) {
+            md_mipc_cancel(tok);
+            return -2;
+        }
+        md_sleep_ms(5U);
+    }
+}
+
+static int md_mipc_exec_u8(uint8_t slot, uint16_t msg_id,
+                           int has_tlv, uint16_t tlv_type, uint8_t tlv_val,
+                           unsigned char *rsp, uint32_t rsp_cap, uint32_t *rsp_len,
+                           uint32_t timeout_ms)
+{
+    struct md_mipc_req req;
+    md_mipc_req_init(&req, slot, msg_id);
+    if (has_tlv && md_mipc_req_add_tlv(&req, tlv_type, &tlv_val, 1U))
+        return -1;
+    return md_mipc_exec_req(&req, rsp, rsp_cap, rsp_len, timeout_ms);
+}
+
+/* Exact Pearl stock libmipc.so mipc_init() handshake on ttyCMIPC1 (ch216/217):
+ *   1) 0x0305 MIPC_INTERNAL_TEST_REQ (slot=0xFF, 0 TLVs) -> 0x0306
+ *   2) 0x0301 MIPC_INTERNAL_OPEN_REQ (slot=0xFF, TLV 0x0100=u32(2),
+ *      TLV 0x0101="/dev/ttyCMIPC1\0", TLV 0x0102=u8(1)) -> 0x0302 */
+static int md_mipc_open_session(int force)
+{
+    if (!g_mipc_online) return -1;
+    if (g_mipc_opened && !force) return 0;
+
+    unsigned char rsp[512];
+    uint32_t rlen = 0;
+    struct md_mipc_req req;
+    int test_rc = -2;
+    for (unsigned tries = 0; tries < 10U; ++tries) {
+        md_mipc_req_init(&req, 0xFFU, 0x0305U); /* INTERNAL_TEST_REQ */
+        rlen = 0;
+        test_rc = md_mipc_exec_req(&req, rsp, sizeof(rsp), &rlen, 300U);
+        if (test_rc == 0) break;
+        md_sleep_ms(100U);
+    }
+    if (test_rc != 0) {
+        printf("YukinoXNU: MODEM MIPC INTERNAL_TEST_REQ (0x0305) failed rc=%d\n", test_rc);
+        return test_rc;
+    }
+
+    md_mipc_req_init(&req, 0xFFU, 0x0301U); /* INTERNAL_OPEN_REQ */
+    unsigned char ver_le[4] = { 2U, 0U, 0U, 0U };
+    static const char client_name[] = "/dev/ttyCMIPC1";
+    uint8_t flag = 1U;
+    (void)md_mipc_req_add_tlv(&req, 0x0100U, ver_le, 4U);
+    (void)md_mipc_req_add_tlv(&req, 0x0101U, client_name, (uint16_t)sizeof(client_name));
+    (void)md_mipc_req_add_tlv(&req, 0x0102U, &flag, 1U);
+
+    rlen = 0;
+    int open_rc = md_mipc_exec_req(&req, rsp, sizeof(rsp), &rlen, 3000U);
+    if (open_rc != 0) {
+        printf("YukinoXNU: MODEM MIPC INTERNAL_OPEN_REQ (0x0301) failed rc=%d\n", open_rc);
+        return open_rc;
+    }
+
+    uint16_t vl0 = 0, vl1 = 0;
+    const unsigned char *v0 = md_mipc_find_tlv(rsp, rlen, 0x0100U, &vl0);
+    const unsigned char *v1 = md_mipc_find_tlv(rsp, rlen, 0x0101U, &vl1);
+    uint32_t res0 = (v0 && vl0 >= 4U) ? pmd_rd32(v0) : 0xFFFFFFFFU;
+    uint32_t res1 = (v1 && vl1 >= 4U) ? pmd_rd32(v1) : 0U;
+    g_mipc_opened = 1;
+    printf("YukinoXNU: MODEM MIPC session opened (0x0302 len=%u res=%u timeout=%u)\n",
+           rlen, res0, res1);
+    return 0;
+}
+
+/* Gen98 AT over MIPC: 0x0003 SYS_AT_REQ (TLV 0x8100 = NUL-terminated AT cmd)
+ * -> 0x0004 SYS_AT_CNF (TLV 0x0000 = u32 result, TLV 0x8100 = AT reply string) */
+static int md_mipc_at_exec(uint8_t slot, const char *cmd,
+                           char *resp, uint32_t resp_cap,
+                           uint32_t *mipc_res_out, uint32_t timeout_ms)
+{
+    if (!cmd || !*cmd) return -1;
+    if (resp && resp_cap) resp[0] = 0;
+    if (mipc_res_out) *mipc_res_out = 0xFFFFFFFFU;
+
+    int orc = md_mipc_open_session(0);
+    if (orc != 0) return orc;
+
+    struct md_mipc_req req;
+    md_mipc_req_init(&req, slot, 0x0003U); /* SYS_AT_REQ */
+    uint32_t clen = (uint32_t)strlen(cmd) + 1U;
+    if (clen > 240U) return -1;
+    if (md_mipc_req_add_tlv(&req, 0x8100U, cmd, (uint16_t)clen))
+        return -1;
+
+    unsigned char raw[1024];
+    uint32_t rlen = 0;
+    int rc = md_mipc_exec_req(&req, raw, sizeof(raw), &rlen, timeout_ms);
+    if (rc != 0) return rc;
+
+    uint16_t r_vl = 0, s_vl = 0;
+    const unsigned char *rv = md_mipc_find_tlv(raw, rlen, 0x0000U, &r_vl);
+    if (rv && r_vl >= 4U && mipc_res_out)
+        *mipc_res_out = pmd_rd32(rv);
+
+    const unsigned char *sv = md_mipc_find_tlv(raw, rlen, 0x8100U, &s_vl);
+    if (sv && s_vl && resp && resp_cap) {
+        uint32_t n = s_vl < resp_cap - 1U ? s_vl : resp_cap - 1U;
+        memcpy(resp, sv, n);
+        resp[n] = 0;
+    }
+    return 0;
+}
+
+static void md_run_ready_selftest(void)
+{
+    int orc = md_mipc_open_session(1);
+    if (orc == 0) {
+        static const char *const mcmds[] = {
+            "AT+EURCRPT=2", "AT+CGMI", "AT+CGMM", "AT+CPIN?", "AT+ESIMS?", "AT+CSQ"
+        };
+        char rsp[512];
+        for (unsigned i = 0; i < sizeof(mcmds) / sizeof(mcmds[0]); ++i) {
+            uint32_t mres = 0xFFFFFFFFU;
+            rsp[0] = 0;
+            int rc = md_mipc_at_exec(1U, mcmds[i], rsp, sizeof(rsp), &mres, 4000U);
+            for (char *p = rsp; *p; ++p)
+                if (*p == '\r' || *p == '\n') *p = ' ';
+            printf("YukinoXNU: MODEM MIPC-AT '%s' rc=%d res=%u -> %s\n",
+                   mcmds[i], rc, mres, rsp);
+        }
+
+        unsigned char raw[512];
+        uint32_t rlen = 0;
+        int rc0 = md_mipc_exec_u8(1U, 0x050FU, 1, 0x0100U, 0U, raw, sizeof(raw), &rlen, 4000U);
+        uint16_t vl = 0;
+        const unsigned char *v = (!rc0) ? md_mipc_find_tlv(raw, rlen, 0x0100U, &vl) : NULL;
+        printf("YukinoXNU: MODEM MIPC SIM1 detect(0x050F/0) rc=%d len=%u card=%d\n",
+               rc0, rlen, (v && vl >= 1U) ? (int)v[0] : -1);
+
+        rlen = 0;
+        int rc1 = md_mipc_exec_u8(1U, 0x0511U, 0, 0U, 0U, raw, sizeof(raw), &rlen, 4000U);
+        const unsigned char *ic = (!rc1) ? md_mipc_find_tlv(raw, rlen, 0x8100U, &vl) : NULL;
+        if (!ic && !rc1) ic = md_mipc_find_tlv(raw, rlen, 0x0100U, &vl);
+        printf("YukinoXNU: MODEM MIPC SIM1 iccid(0x0511) rc=%d len=%u vl=%u\n", rc1, rlen, (unsigned)vl);
+        (void)ic;
+    }
+
+    /* Quick single probe on legacy ttyC0 (ch10/12) for completeness. */
+    char at_rsp[256];
+    at_rsp[0] = 0;
+    int arc = pearl_modem_at_exec("ATE0\r", at_rsp, sizeof(at_rsp), 1500U);
+    for (char *p = at_rsp; *p; ++p)
+        if (*p == '\r' || *p == '\n') *p = ' ';
+    printf("YukinoXNU: MODEM ttyC0 'ATE0' rc=%d -> %s\n", arc, at_rsp);
+}
+
+static void md_mipc_dump_frame(const char *tag, const unsigned char *f, uint32_t len,
+                               void (*out_fn)(const char *))
+{
+    char buf[256];
+    if (len < 16U) {
+        snprintf(buf, sizeof(buf), "MIPC %s short len=%u\n", tag, len);
+        out_fn(buf);
+        return;
+    }
+    uint32_t magic = pmd_rd32(f);
+    uint8_t  slot  = f[8];
+    uint16_t mid   = (uint16_t)((unsigned)f[10] | ((unsigned)f[11] << 8));
+    uint16_t txid  = (uint16_t)((unsigned)f[12] | ((unsigned)f[13] << 8));
+    uint16_t tlen  = (uint16_t)((unsigned)f[14] | ((unsigned)f[15] << 8));
+    snprintf(buf, sizeof(buf),
+             "MIPC %s len=%u magic=%08x slot=%u msg=0x%04x txid=%u tlv=%u\n",
+             tag, len, magic, (unsigned)slot, (unsigned)mid, (unsigned)txid, (unsigned)tlen);
+    out_fn(buf);
+
+    uint32_t pos = 16U;
+    uint32_t end = (16U + (uint32_t)tlen <= len) ? (16U + (uint32_t)tlen) : len;
+    unsigned idx = 0;
+    while (pos + 4U <= end && idx < 24U) {
+        uint16_t tt = (uint16_t)((unsigned)f[pos] | ((unsigned)f[pos + 1U] << 8));
+        uint16_t tl = (uint16_t)((unsigned)f[pos + 2U] | ((unsigned)f[pos + 3U] << 8));
+        if (pos + 4U + tl > end) break;
+        const unsigned char *v = f + pos + 4U;
+        if (tl == 1U) {
+            snprintf(buf, sizeof(buf), "  tlv[%u] type=0x%04x len=1 u8=%u (0x%02x)\n",
+                     idx, (unsigned)tt, (unsigned)v[0], (unsigned)v[0]);
+        } else if (tl == 2U) {
+            uint16_t u16 = (uint16_t)((unsigned)v[0] | ((unsigned)v[1] << 8));
+            snprintf(buf, sizeof(buf), "  tlv[%u] type=0x%04x len=2 u16=%u (0x%04x)\n",
+                     idx, (unsigned)tt, (unsigned)u16, (unsigned)u16);
+        } else if (tl == 4U) {
+            uint32_t u32 = pmd_rd32(v);
+            snprintf(buf, sizeof(buf), "  tlv[%u] type=0x%04x len=4 u32=%u (0x%08x)\n",
+                     idx, (unsigned)tt, u32, u32);
+        } else {
+            char hex[80];
+            char asc[48];
+            unsigned hp = 0, ap = 0, printable = 0;
+            unsigned show = tl < 24U ? tl : 24U;
+            for (unsigned k = 0; k < show && hp + 3U < sizeof(hex); ++k)
+                hp += (unsigned)snprintf(hex + hp, sizeof(hex) - hp, "%02x", (unsigned)v[k]);
+            hex[hp] = 0;
+            unsigned ashow = tl < 44U ? tl : 44U;
+            for (unsigned k = 0; k < ashow && v[k]; ++k) {
+                unsigned char c = v[k];
+                if (c >= 32U && c <= 126U) { asc[ap++] = (char)c; printable++; }
+                else if (c == '\r' || c == '\n') { asc[ap++] = ' '; printable++; }
+                else { asc[ap++] = '.'; }
+            }
+            asc[ap] = 0;
+            if (ap >= 2U && printable * 4U >= ap * 3U) {
+                snprintf(buf, sizeof(buf), "  tlv[%u] type=0x%04x len=%u str='%s' hex=%s%s\n",
+                         idx, (unsigned)tt, (unsigned)tl, asc, hex, tl > show ? "..." : "");
+            } else {
+                snprintf(buf, sizeof(buf), "  tlv[%u] type=0x%04x len=%u hex=%s%s\n",
+                         idx, (unsigned)tt, (unsigned)tl, hex, tl > show ? "..." : "");
+            }
+        }
+        out_fn(buf);
+        uint32_t step = (tl == 0U) ? 16U : (((4U + (uint32_t)tl) + 7U) & ~7U);
+        pos += step;
+        idx++;
+    }
+}
+
+static void md_print_sim_gpios(void (*out_fn)(const char *))
+{
+    char buf[256];
+    if (!g_md.gpio) {
+        out_fn("SIM GPIO: not mapped\n");
+        return;
+    }
+    for (unsigned i = 0; i < sizeof(k_pearl_gpios) / sizeof(k_pearl_gpios[0]); ++i) {
+        uint32_t pin = k_pearl_gpios[i].pin;
+        uint32_t dir = (md_rd32(g_md.gpio, 0x000U + (pin / 32U) * 0x10U) >> (pin % 32U)) & 1U;
+        uint32_t din = (md_rd32(g_md.gpio, 0x200U + (pin / 32U) * 0x10U) >> (pin % 32U)) & 1U;
+        uint32_t mod = (md_rd32(g_md.gpio, 0x300U + (pin / 8U) * 0x10U) >> ((pin % 8U) * 4U)) & 0x7U;
+        snprintf(buf, sizeof(buf), "SIM %-18s pin=%2u mode=%u dir=%u din=%u\n",
+                 k_pearl_gpios[i].name, pin, mod, dir, din);
+        out_fn(buf);
+    }
+}
+
+static uint32_t parse_hex_u32(const char *s, const char **end_out)
+{
+    while (*s == ' ') ++s;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    uint32_t v = 0;
+    while (*s) {
+        if (*s >= '0' && *s <= '9') v = (v << 4) | (uint32_t)(*s - '0');
+        else if (*s >= 'a' && *s <= 'f') v = (v << 4) | (uint32_t)(*s - 'a' + 10);
+        else if (*s >= 'A' && *s <= 'F') v = (v << 4) | (uint32_t)(*s - 'A' + 10);
+        else break;
+        ++s;
+    }
+    if (end_out) *end_out = s;
+    return v;
+}
+
+/* ---- Interactive PEARL> shell ("modem status|start|at|sim|radio|mipc-ev|dpmaif|ping|ee") ---- */
 
 static int parse_ipv4(const char *s, unsigned char ip[4])
 {
@@ -2424,9 +3078,290 @@ void pearl_modem_shell(const char *args, void (*out_fn)(const char *))
         return;
     }
     if (!strcmp(args, "ee")) {
-        md_decode_ee("SHELL");
+        md_decode_ee_out("SHELL", out_fn);
         snprintf(buf, sizeof(buf), "ee=%x summary='%s'\n", g_md.ee_bits, g_md.ee_summary);
         out_fn(buf);
+        return;
+    }
+    if (!strcmp(args, "rpclog")) {
+        snprintf(buf, sizeof(buf), "RPC log count=%u total_rpc=%u\n", g_rpc_log_cnt, g_md.rpc_cnt);
+        out_fn(buf);
+        for (unsigned i = 0; i < g_rpc_log_cnt; ++i) {
+            snprintf(buf, sizeof(buf), "  [%02u] %s\n", i, g_rpc_log[i]);
+            out_fn(buf);
+        }
+        return;
+    }
+    if (!strcmp(args, "fslog")) {
+        snprintf(buf, sizeof(buf),
+                 "FS total=%u open_miss=%u crd_miss=%u cwr_err=%u detail=%u unk=%u notes=%u\n",
+                 g_md.fs_cnt, g_fs_open_miss, g_fs_cmpt_read_miss,
+                 g_fs_cmpt_write_err, g_fs_detail_cnt, g_fs_unknown_cnt, g_fs_log_cnt);
+        out_fn(buf);
+        for (unsigned i = 0; i < 0x30U; ++i) {
+            if (g_fs_op_cnt[i]) {
+                snprintf(buf, sizeof(buf), "  op=0x%04x cnt=%u\n", 0x1000U + i, g_fs_op_cnt[i]);
+                out_fn(buf);
+            }
+        }
+        for (unsigned i = 0; i < g_fs_log_cnt; ++i) {
+            snprintf(buf, sizeof(buf), "  [%02u] %s\n", i, g_fs_log[i]);
+            out_fn(buf);
+        }
+        return;
+    }
+    if (!strcmp(args, "mipc-init")) {
+        int orc = md_mipc_open_session(1);
+        snprintf(buf, sizeof(buf), "MIPC open rc=%d\n", orc);
+        out_fn(buf);
+        if (!orc) {
+            unsigned char rsp[512];
+            uint32_t rlen = 0;
+            int rc = md_mipc_exec_u8(1U, 0x0001U, 0, 0U, 0U, rsp, sizeof(rsp), &rlen, 4000U);
+            snprintf(buf, sizeof(buf), "MIPC SYS_GET_INFO(0x0001) rc=%d\n", rc);
+            out_fn(buf);
+            if (!rc) md_mipc_dump_frame("INFO", rsp, rlen, out_fn);
+
+            rlen = 0;
+            rc = md_mipc_exec_u8(1U, 0x0059U, 1, 0x0101U, 2U, rsp, sizeof(rsp), &rlen, 4000U);
+            snprintf(buf, sizeof(buf), "MIPC ENABLE_MD_PROTOCOL(0x0059,sim=2) rc=%d\n", rc);
+            out_fn(buf);
+            if (!rc) md_mipc_dump_frame("EN_PROTO", rsp, rlen, out_fn);
+
+            rlen = 0;
+            rc = md_mipc_exec_u8(1U, 0x0057U, 1, 0x0100U, 1U, rsp, sizeof(rsp), &rlen, 4000U);
+            snprintf(buf, sizeof(buf), "MIPC SILENT_REBOOT(0x0057) rc=%d\n", rc);
+            out_fn(buf);
+            if (!rc) md_mipc_dump_frame("SILENT_RB", rsp, rlen, out_fn);
+        }
+        return;
+    }
+    if (!strcmp(args, "mipc-open")) {
+        int rc = md_mipc_open_session(1);
+        snprintf(buf, sizeof(buf), "MIPC open rc=%d opened=%d online=%d\n",
+                 rc, g_mipc_opened, g_mipc_online);
+        out_fn(buf);
+        return;
+    }
+    if (!strncmp(args, "mipc-ind ", 9)) {
+        const char *p = args + 9;
+        uint8_t slot = (uint8_t)parse_hex_u32(p, &p);
+        uint16_t ind_id = (uint16_t)parse_hex_u32(p, &p);
+        (void)md_mipc_open_session(0);
+        struct md_mipc_req req;
+        md_mipc_req_init(&req, slot, 0x0307U); /* INTERNAL_REGISTER_IND_REQ */
+        unsigned char id_le[2] = { (unsigned char)(ind_id & 0xFFU), (unsigned char)(ind_id >> 8) };
+        (void)md_mipc_req_add_tlv(&req, 0x0100U, id_le, 2U);
+        unsigned char rsp[512];
+        uint32_t rlen = 0;
+        int rc = md_mipc_exec_req(&req, rsp, sizeof(rsp), &rlen, 4000U);
+        snprintf(buf, sizeof(buf), "MIPC reg_ind slot=%u ind=0x%04x rc=%d\n",
+                 (unsigned)slot, (unsigned)ind_id, rc);
+        out_fn(buf);
+        if (!rc) md_mipc_dump_frame("IND_REG", rsp, rlen, out_fn);
+        return;
+    }
+    if (!strncmp(args, "mat ", 4) || !strncmp(args, "mat2 ", 5)) {
+        uint8_t slot = (!strncmp(args, "mat2 ", 5)) ? 2U : 1U;
+        const char *cmd = args + (slot == 2U ? 5 : 4);
+        while (*cmd == ' ') ++cmd;
+        char rsp[1024];
+        uint32_t mres = 0xFFFFFFFFU;
+        rsp[0] = 0;
+        int rc = md_mipc_at_exec(slot, cmd, rsp, sizeof(rsp), &mres, 8000U);
+        snprintf(buf, sizeof(buf), "MIPC-AT slot=%u rc=%d res=%u\n", (unsigned)slot, rc, mres);
+        out_fn(buf);
+        if (rsp[0]) out_fn(rsp);
+        out_fn("\n");
+        return;
+    }
+    if (!strcmp(args, "mipclog")) {
+        lck_mtx_lock(&g_mipc_lock);
+        uint32_t cnt = g_mipc_ind_cnt;
+        lck_mtx_unlock(&g_mipc_lock);
+        snprintf(buf, sizeof(buf), "MIPC ind_log=%u (tx=%u rx=%u online=%d opened=%d)\n",
+                 cnt, g_mipc_tx_cnt, g_mipc_rx_cnt, g_mipc_online, g_mipc_opened);
+        out_fn(buf);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            struct md_mipc_ind_entry e;
+            lck_mtx_lock(&g_mipc_lock);
+            e = g_mipc_ind_log[i];
+            lck_mtx_unlock(&g_mipc_lock);
+            char hex[104];
+            unsigned hp = 0;
+            uint32_t dump = e.len < sizeof(e.data) ? e.len : (uint32_t)sizeof(e.data);
+            for (uint32_t k = 16U; k < dump && hp + 3U < sizeof(hex); ++k)
+                hp += (unsigned)snprintf(hex + hp, sizeof(hex) - hp, "%02x", e.data[k]);
+            hex[hp] = 0;
+            snprintf(buf, sizeof(buf), "  [%02u] t=%u slot=%u msg=0x%04x len=%u tlv=%s\n",
+                     i, e.ms, (unsigned)e.slot, (unsigned)e.mid, (unsigned)e.len,
+                     hp ? hex : "-");
+            out_fn(buf);
+        }
+        return;
+    }
+    if (!strcmp(args, "proto") || !strncmp(args, "proto ", 6)) {
+        uint8_t sim_cnt = 2U;
+        if (!strncmp(args, "proto ", 6)) {
+            const char *p = args + 6;
+            while (*p == ' ') ++p;
+            if (*p >= '1' && *p <= '4') sim_cnt = (uint8_t)(*p - '0');
+        }
+        (void)md_mipc_open_session(0);
+        struct md_mipc_req req;
+        md_mipc_req_init(&req, 1U, 0x0059U); /* RmmOemRequestHandler::enableMdProtocol */
+        (void)md_mipc_req_add_tlv(&req, 0x0101U, &sim_cnt, 1U);
+        unsigned char rsp[1024];
+        uint32_t rlen = 0;
+        int rc = md_mipc_exec_req(&req, rsp, sizeof(rsp), &rlen, 10000U);
+        snprintf(buf, sizeof(buf), "PROTO sim_cnt=%u (0x0059 tlv 0x0101) rc=%d\n",
+                 (unsigned)sim_cnt, rc);
+        out_fn(buf);
+        if (!rc) md_mipc_dump_frame("PROTO", rsp, rlen, out_fn);
+        return;
+    }
+    if (!strncmp(args, "sim-power ", 10)) {
+        const char *p = args + 10;
+        while (*p == ' ') ++p;
+        uint8_t onoff = (*p == '1' || !strncmp(p, "on", 2)) ? 1U : 0U;
+        uint8_t slot = 1U;
+        const char *sp = strchr(p, ' ');
+        if (sp) {
+            while (*sp == ' ') ++sp;
+            if (*sp == '2') slot = 2U;
+        }
+        (void)md_mipc_open_session(0);
+        struct md_mipc_req req;
+        md_mipc_req_init(&req, slot, 0x0549U); /* MIPC_SIM_SET_SIM_POWER_REQ */
+        uint8_t mode = 0U;
+        (void)md_mipc_req_add_tlv(&req, 0x0100U, &onoff, 1U);
+        (void)md_mipc_req_add_tlv(&req, 0x0101U, &mode, 1U);
+        unsigned char rsp[1024];
+        uint32_t rlen = 0;
+        int rc = md_mipc_exec_req(&req, rsp, sizeof(rsp), &rlen, 10000U);
+        snprintf(buf, sizeof(buf), "SIM-POWER slot=%u onoff=%u (0x0549) rc=%d\n",
+                 (unsigned)slot, (unsigned)onoff, rc);
+        out_fn(buf);
+        if (!rc) md_mipc_dump_frame("SIM_PWR", rsp, rlen, out_fn);
+        return;
+    }
+    if (!strcmp(args, "mipc-ev")) {
+        unsigned char ev[1024];
+        lk_u32 evlen = 0;
+        unsigned cnt = 0;
+        snprintf(buf, sizeof(buf), "MIPC stats tx=%u rx=%u online=%d opened=%d\n",
+                 g_mipc_tx_cnt, g_mipc_rx_cnt, g_mipc_online, g_mipc_opened);
+        out_fn(buf);
+        while (pearl_modem_mipc_pop_event(ev, sizeof(ev), &evlen)) {
+            md_mipc_dump_frame("EV", ev, evlen, out_fn);
+            cnt++;
+        }
+        if (!cnt) out_fn("MIPC no queued events\n");
+        return;
+    }
+    if (!strcmp(args, "sim") || !strncmp(args, "sim ", 4)) {
+        uint8_t slot = 1U;
+        if (!strncmp(args, "sim ", 4)) {
+            const char *p = args + 4;
+            while (*p == ' ') ++p;
+            if (*p == '2') slot = 2U;
+        }
+        md_print_sim_gpios(out_fn);
+        int orc = md_mipc_open_session(0);
+        if (orc) {
+            snprintf(buf, sizeof(buf), "MIPC open failed rc=%d\n", orc);
+            out_fn(buf);
+        }
+        unsigned char rsp[1024];
+        uint32_t rlen = 0;
+        int rc0 = md_mipc_exec_u8(slot, 0x050FU, 1, 0x0100U, 0U, rsp, sizeof(rsp), &rlen, 6000U);
+        snprintf(buf, sizeof(buf), "SIM%u detect (0x050F/0) rc=%d\n", (unsigned)slot, rc0);
+        out_fn(buf);
+        if (!rc0) md_mipc_dump_frame("SIM_DET", rsp, rlen, out_fn);
+
+        rlen = 0;
+        int rc1 = md_mipc_exec_u8(slot, 0x050FU, 1, 0x0100U, 1U, rsp, sizeof(rsp), &rlen, 6000U);
+        snprintf(buf, sizeof(buf), "SIM%u status (0x050F/1) rc=%d\n", (unsigned)slot, rc1);
+        out_fn(buf);
+        if (!rc1) md_mipc_dump_frame("SIM_STA", rsp, rlen, out_fn);
+
+        rlen = 0;
+        int rc2 = md_mipc_exec_u8(slot, 0x0511U, 0, 0U, 0U, rsp, sizeof(rsp), &rlen, 6000U);
+        snprintf(buf, sizeof(buf), "SIM%u iccid (0x0511) rc=%d\n", (unsigned)slot, rc2);
+        out_fn(buf);
+        if (!rc2) md_mipc_dump_frame("SIM_ICCID", rsp, rlen, out_fn);
+        return;
+    }
+    if (!strcmp(args, "reg") || !strncmp(args, "reg ", 4)) {
+        uint8_t slot = 1U;
+        if (!strncmp(args, "reg ", 4)) {
+            const char *p = args + 4;
+            while (*p == ' ') ++p;
+            if (*p == '2') slot = 2U;
+        }
+        (void)md_mipc_open_session(0);
+        unsigned char rsp[1024];
+        uint32_t rlen = 0;
+        int rc0 = md_mipc_exec_u8(slot, 0x0401U, 0, 0U, 0U, rsp, sizeof(rsp), &rlen, 6000U);
+        snprintf(buf, sizeof(buf), "NW%u radio_state (0x0401) rc=%d\n", (unsigned)slot, rc0);
+        out_fn(buf);
+        if (!rc0) md_mipc_dump_frame("NW_RADIO", rsp, rlen, out_fn);
+
+        rlen = 0;
+        int rc1 = md_mipc_exec_u8(slot, 0x0407U, 0, 0U, 0U, rsp, sizeof(rsp), &rlen, 6000U);
+        snprintf(buf, sizeof(buf), "NW%u reg_state (0x0407) rc=%d\n", (unsigned)slot, rc1);
+        out_fn(buf);
+        if (!rc1) md_mipc_dump_frame("NW_REG", rsp, rlen, out_fn);
+        return;
+    }
+    if (!strncmp(args, "radio ", 6)) {
+        const char *p = args + 6;
+        while (*p == ' ') ++p;
+        uint8_t onoff = (!strncmp(p, "on", 2) || *p == '1') ? 1U : 0U;
+        uint8_t slot = 1U;
+        const char *sp = strchr(p, ' ');
+        if (sp) {
+            while (*sp == ' ') ++sp;
+            if (*sp == '2') slot = 2U;
+        }
+        (void)md_mipc_open_session(0);
+        struct md_mipc_req req;
+        md_mipc_req_init(&req, slot, 0x0403U); /* NW_SET_RADIO_STATE_REQ */
+        (void)md_mipc_req_add_tlv(&req, 0x0100U, &onoff, 1U);
+        if (!onoff) {
+            uint8_t cause = 0U;
+            (void)md_mipc_req_add_tlv(&req, 0x0101U, &cause, 1U);
+        }
+        unsigned char rsp[1024];
+        uint32_t rlen = 0;
+        int rc = md_mipc_exec_req(&req, rsp, sizeof(rsp), &rlen, 10000U);
+        snprintf(buf, sizeof(buf), "RADIO slot=%u onoff=%u (0x0403) rc=%d\n",
+                 (unsigned)slot, (unsigned)onoff, rc);
+        out_fn(buf);
+        if (!rc) md_mipc_dump_frame("RADIO", rsp, rlen, out_fn);
+        return;
+    }
+    if (!strncmp(args, "mipc ", 5)) {
+        const char *p = args + 5;
+        uint8_t slot = (uint8_t)parse_hex_u32(p, &p);
+        uint16_t mid = (uint16_t)parse_hex_u32(p, &p);
+        while (*p == ' ') ++p;
+        int has_tlv = 0;
+        uint16_t ttype = 0;
+        uint8_t tval = 0;
+        if (*p) {
+            ttype = (uint16_t)parse_hex_u32(p, &p);
+            tval = (uint8_t)parse_hex_u32(p, &p);
+            has_tlv = 1;
+        }
+        if (mid != 0x0305U && mid != 0x0301U)
+            (void)md_mipc_open_session(0);
+        unsigned char rsp[1024];
+        uint32_t rlen = 0;
+        int rc = md_mipc_exec_u8(slot, mid, has_tlv, ttype, tval, rsp, sizeof(rsp), &rlen, 6000U);
+        snprintf(buf, sizeof(buf), "MIPC slot=%u msg=0x%04x rc=%d\n", (unsigned)slot, (unsigned)mid, rc);
+        out_fn(buf);
+        if (!rc) md_mipc_dump_frame("RSP", rsp, rlen, out_fn);
         return;
     }
     if (!strncmp(args, "at ", 3)) {
@@ -2499,5 +3434,5 @@ void pearl_modem_shell(const char *args, void (*out_fn)(const char *))
         out_fn(buf);
         return;
     }
-    out_fn("modem commands: status | diag | start | at <cmd> | dpmaif | ping <dst> <src> | ee\n");
+    out_fn("modem commands: status | diag | rpclog | fslog | start | mipc-open | mipc-init | mat <cmd> | sim [1|2] | reg [1|2] | radio on|off [1|2] | mipc-ev | mipc-ind <slot> <hex_id> | mipc <slot> <hex_id> [hex_tlv hex_u8] | at <cmd> | dpmaif | ping <dst> <src> | ee\n");
 }

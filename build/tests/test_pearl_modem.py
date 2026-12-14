@@ -295,6 +295,10 @@ static void test_proto_and_rings(void)
     assert(strcmp(asc, "Z:\\NV") == 0);
     assert(pmd_fs_map_drive(asc, rel, sizeof(rel)) == 2);
     assert(strcmp(rel, "/md/NV") == 0);
+    assert(pmd_fs_map_drive("Z:\\NVRAM\\NVD_DATA\\", rel, sizeof(rel)) == 2);
+    assert(strcmp(rel, "/md/NVRAM/NVD_DATA") == 0);
+    assert(pmd_fs_map_drive("Z:\\", rel, sizeof(rel)) == 2);
+    assert(strcmp(rel, "/md") == 0);
     assert(pmd_fs_map_drive("Z:\\..\\etc", rel, sizeof(rel)) == -1);
 
     /* DPMAIF bank remap */
