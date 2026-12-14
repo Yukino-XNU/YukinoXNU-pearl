@@ -7,6 +7,16 @@ description: Changelog for the Yukino-XNU documentation site and public status.
 
 This site records only stage status that can be made public. Internal session notes, raw device logs and unverified conclusions are not published directly.
 
+## 2026-12-14
+
+### Pearl hardware bring-up and userland progress
+
+- **Haptics / LRA and iOS actuator bridge**: Added the AW86927 LRA kernel driver (`/dev/pearl-haptic`), published `/product/haptics` and `/buttons` in ADT so iOS Settings displays the Haptics & ringtone vibration UI, and exposed `VirtualAudioDevice_Actuator` (48 kHz mono) in `PearlAudio.driver` (`mediaserverd` registration verified on hardware; end-to-end ringtone playback validation continues).
+- **MT6895 MD1 baseband**: Fixed `FS_OPEN_DIR` (`0x0800`) and `md_drdi_rf_set_idx = 3`, eliminating `Z:\NVRAM\*` enumeration misses; hardware testing confirmed `READY (state=4)`, MIPC handshake, `AT+EGMR`, `AT+EMDVER?`, and `0x050F` SIM1 detect responses, plus added `modem proto`, `modem sim-power`, `modem mipclog`, and binary EE overview decoding; added a minimal `AppleIPAppender` stub eliminating the CommCenter `callStructMethod` NULL-mutex crash (SIM1 init and RF registration remain in progress).
+- **Power & I2C**: Added MT6375 buck power-path handoff for SC8551 2:1 charge pump startup, refined SC8551 fault bitmasking, and hardened MT6895 kernel I2C transfers.
+- **Boot command line**: Expanded XNU `boot_line` capacity to 1024 bytes to avoid long boot-arg truncation.
+- Updated the [Redmi Note 12T Pro](/en/devices/pearl) device page.
+
 ## 2026-11-23
 
 ### Documentation site

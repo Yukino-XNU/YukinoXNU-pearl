@@ -7,6 +7,16 @@ description: Yukino-XNU 文档站和公开状态的变更记录。
 
 本站只记录可公开的阶段状态。内部 session 笔记、设备日志原文和未验证结论不直接发布。
 
+## 2026-12-14
+
+### Pearl 硬件驱动与用户态进展
+
+- **线性马达与 iOS 触感桥接**：新增 AW86927 线性马达内核驱动（`/dev/pearl-haptic`），在 ADT 发布 `/product/haptics` 与 `/buttons` 以显示 iOS 设置触感与铃声振动页面，并在 `PearlAudio.driver` 中新增 `VirtualAudioDevice_Actuator`（48 kHz 单声道）桥接设备（`mediaserverd` 已在真机完成注册，端到端铃声回放持续验证中）。
+- **MT6895 MD1 基带**：修复 `FS_OPEN_DIR`（`0x0800`）与 `md_drdi_rf_set_idx = 3`，消除 `Z:\NVRAM\*` 目录枚举缺失；真机实测 `state=4 (READY)` 下 MIPC 会话握手、`AT+EGMR`、`AT+EMDVER?` 与 `0x050F` SIM1 卡槽检测均返回响应，并补充 `modem proto` / `modem sim-power` / `modem mipclog` 与二进制 EE 概览解析；新增 `AppleIPAppender` 最小桩消除 CommCenter `callStructMethod` 空指针崩溃（SIM1 就绪与射频入网仍在调试）。
+- **快充与 I2C**：完善 MT6375 buck power-path 切换、SC8551 异步 `CHG_EN` 启动与故障位掩码，以及 MT6895 内核 I2C 传输稳定性。
+- **启动命令行扩展**：将 XNU `boot_line` 缓冲区扩展至 1024 字节，避免长启动参数截断。
+- 更新 [Redmi Note 12T Pro](/devices/pearl) 设备状态页。
+
 ## 2026-11-23
 
 ### 文档站
