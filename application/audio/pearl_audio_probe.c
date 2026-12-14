@@ -386,7 +386,7 @@ void pearl_audio_loop_clear(volatile lk_u32 *slots, unsigned frames)
     unsigned i;
     if (!slots)
         return;
-    for (i = 0; i < frames * 2U; i++)
+    for (i = 0; i < frames; i++)
         slots[i] = 0;
 }
 
@@ -402,9 +402,8 @@ void pearl_audio_tone_fill(volatile lk_u32 *slots, unsigned frames,
         lk_u32 phase =
             (lk_u32)((((unsigned long long)i * cycles) << 32) / frames);
         int sample = sine_q15(phase) * (int)amplitude / 32767;
-        lk_u32 word = (lk_u32)(unsigned short)(short)sample << 16;
-        slots[2U * i] = (mask & 1U) ? word : 0;
-        slots[2U * i + 1U] = (mask & 2U) ? word : 0;
+        lk_u32 s = (lk_u32)(unsigned short)(short)sample;
+        slots[i] = ((mask & 1U) ? s : 0U) | ((mask & 2U) ? (s << 16) : 0U);
     }
 }
 
@@ -417,8 +416,8 @@ unsigned pearl_audio_loop_put(volatile lk_u32 *slots, unsigned frames,
         return 0;
     at = *index % frames;
     for (i = 0; i < count; i++) {
-        slots[2U * at] = (lk_u32)(unsigned short)pcm[2U * i] << 16;
-        slots[2U * at + 1U] = (lk_u32)(unsigned short)pcm[2U * i + 1U] << 16;
+        slots[at] = (lk_u32)(unsigned short)pcm[2U * i] |
+                    ((lk_u32)(unsigned short)pcm[2U * i + 1U] << 16);
         at = at + 1U == frames ? 0 : at + 1U;
     }
     *index = at;

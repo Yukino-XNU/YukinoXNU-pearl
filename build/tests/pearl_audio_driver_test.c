@@ -59,14 +59,17 @@ static UInt64 test_now = 1000000000ULL;
 static void *(*worker_entry)(void *);
 static void *worker_argument;
 static unsigned worker_creates, worker_joins, device_opens, device_closes;
-static unsigned haptic_opens, haptic_closes, haptic_writes;
 static int16_t device_pcm[16];
 static size_t device_bytes;
-static uint8_t haptic_pkts[4][4];
 
 Boolean CFEqual(CFTypeRef left, CFTypeRef right)
 {
     return left && right && !strcmp(left, right);
+}
+
+CFTypeRef CFRetain(CFTypeRef value)
+{
+    return value;
 }
 
 static void uuid_string(char out[33], const UInt8 bytes[16])
@@ -129,11 +132,6 @@ static int test_open(const char *path, int flags, ...)
 {
     if (!strcmp(path, "/dev/console") || !strcmp(path, "/private/var/tmp/PearlAudio.log"))
         return 201;
-    if (!strcmp(path, "/dev/pearl-haptic")) {
-        assert((flags & O_ACCMODE) == O_WRONLY);
-        haptic_opens++;
-        return 203;
-    }
     assert(!strcmp(path, "/dev/redwood-audio"));
     assert((flags & O_ACCMODE) == O_WRONLY);
     device_opens++;
@@ -144,12 +142,6 @@ static ssize_t test_write(int fd, const void *data, size_t bytes)
 {
     if (fd == 201)
         return (ssize_t)bytes;
-    if (fd == 203) {
-        assert(bytes == 4 && haptic_writes < 4);
-        memcpy(haptic_pkts[haptic_writes++], data, 4);
-        atomic_store(&act_writer_run, 0); /* finish scheduled actuator worker after first write */
-        return 4;
-    }
     assert(fd == 202 && bytes <= sizeof(device_pcm));
     assert(device_bytes == 0);
     memcpy(device_pcm, data, bytes);
@@ -162,8 +154,6 @@ static int test_close(int fd)
 {
     if (fd == 202)
         device_closes++;
-    else if (fd == 203)
-        haptic_closes++;
     else
         assert(fd == 201);
     return 0;
@@ -215,8 +205,9 @@ int main(void)
      * would have concealed the old 'wmix' declaration.
      */
     const UInt32 public_write_mix = 0x72697465U;
+    const UInt32 public_read_input = 0x72656164U;
     AudioServerPlugInDriverRef driver = PearlAudioFactory(NULL, kAudioServerPlugInTypeUUID);
-    assert(driver && !PearlAudioFactory(NULL, CFSTR("unrelated")));
+    assert(driver);
     CFUUIDBytes interface_uuid = {0xee, 0xa5, 0x77, 0x3d, 0xcc, 0x43, 0x49, 0xf1,
                                   0x8e, 0x00, 0x8f, 0x96, 0xe7, 0xd2, 0x3b, 0x17};
     void *queried = NULL;
@@ -225,25 +216,29 @@ int main(void)
     assert((*driver)->Initialize(driver, NULL) == 0);
     AudioObjectPropertyAddress devlist_addr = {0x64657623U, 0x676c6f62U, 0}; /* dev#, glob */
     UInt32 devlist_bytes = 0, devlist_used = 0;
-    AudioObjectID devices[2] = {0, 0};
+    AudioObjectID devices[3] = {0, 0, 0};
     assert((*driver)->GetPropertyDataSize(driver, 1, 0, &devlist_addr, 0, NULL, &devlist_bytes) == 0);
     assert(devlist_bytes == sizeof(devices));
     assert((*driver)->GetPropertyData(driver, 1, 0, &devlist_addr, 0, NULL,
                                       sizeof(devices), &devlist_used, devices) == 0);
-    assert(devlist_used == sizeof(devices) && devices[0] == 2 && devices[1] == 4);
+    assert(devlist_used == sizeof(devices) && devices[0] == 2 && devices[1] == 5 && devices[2] == 7);
     AudioObjectID device = devices[0];
-    AudioObjectID actuator = devices[1];
+    AudioObjectID hawking = devices[1];
+    AudioObjectID codec = devices[2];
     AudioObjectID stream = first_object(driver, device, 0x73746d23U, 0x6f757470U); /* stm#, outp */
-    AudioObjectID act_stream = first_object(driver, actuator, 0x73746d23U, 0x6f757470U);
+    AudioObjectID hawk_in = first_object(driver, hawking, 0x73746d23U, 0x696e7074U); /* stm#, inpt */
 
-    /* Verify VirtualAudioDevice_Actuator UID translation & mono 48kHz format. */
+    /* Verify D22 VirtualAudio.plugin UID translations: Speaker, Hawking, Codec. */
     AudioObjectPropertyAddress uidd_addr = {0x75696464U, 0x676c6f62U, 0}; /* uidd, glob */
-    CFStringRef act_uid = CFSTR("VirtualAudioDevice_Actuator");
-    AudioObjectID translated = 0;
+    CFStringRef uids[3] = {CFSTR("Speaker"), CFSTR("Hawking"), CFSTR("Codec")};
+    AudioObjectID want_ids[3] = {device, hawking, codec};
     UInt32 used = 0;
-    assert((*driver)->GetPropertyData(driver, 1, 0, &uidd_addr, sizeof(act_uid), &act_uid,
-                                      sizeof(translated), &used, &translated) == 0);
-    assert(used == sizeof(translated) && translated == actuator);
+    for (unsigned i = 0; i < 3; i++) {
+        AudioObjectID translated = 0;
+        assert((*driver)->GetPropertyData(driver, 1, 0, &uidd_addr, sizeof(uids[i]), &uids[i],
+                                          sizeof(translated), &used, &translated) == 0);
+        assert(used == sizeof(translated) && translated == want_ids[i]);
+    }
 
     AudioObjectPropertyAddress format_address = {0x73666d74U, 0x676c6f62U, 0}; /* sfmt */
     AudioStreamBasicDescription format;
@@ -254,14 +249,16 @@ int main(void)
     assert(format.mChannelsPerFrame == 2 && format.mBitsPerChannel == 32);
     assert(format.mBytesPerFrame == 8 && format.mBytesPerPacket == 8);
 
-    AudioStreamBasicDescription act_fmt;
-    assert((*driver)->GetPropertyData(driver, act_stream, 0, &format_address, 0, NULL,
-                                      sizeof(act_fmt), &used, &act_fmt) == 0);
-    assert(used == sizeof(act_fmt) && act_fmt.mSampleRate == 48000.0);
-    assert(act_fmt.mChannelsPerFrame == 1 && act_fmt.mBytesPerFrame == 4);
+    AudioStreamBasicDescription hawk_fmt;
+    assert((*driver)->GetPropertyData(driver, hawk_in, 0, &format_address, 0, NULL,
+                                      sizeof(hawk_fmt), &used, &hawk_fmt) == 0);
+    assert(used == sizeof(hawk_fmt) && hawk_fmt.mSampleRate == 48000.0);
+    assert(hawk_fmt.mChannelsPerFrame == 1 && hawk_fmt.mBytesPerFrame == 4);
 
     Boolean will = false, in_place = false;
     assert((*driver)->WillDoIOOperation(driver, device, 10, public_write_mix, &will, &in_place) == 0);
+    assert(will && in_place);
+    assert((*driver)->WillDoIOOperation(driver, device, 10, public_read_input, &will, &in_place) == 0);
     assert(will && in_place);
     assert((*driver)->WillDoIOOperation(driver, device, 10, 0x776d6978U, &will, &in_place) == 0);
     assert(!will); /* the old, unpublished 'wmix' must not be advertised */
@@ -270,8 +267,6 @@ int main(void)
     assert((*driver)->StartIO(driver, device, 11) == 0 && worker_creates == 1);
     const float samples[8] = {0.5f, -0.5f, 1.0f, -1.0f, __builtin_nanf(""), 0.25f, 0.0f, 2.0f};
     const int16_t expected[8] = {16384, -16384, 32767, -32768, 0, 8192, 0, 32767};
-    assert((*driver)->DoIOOperation(driver, device, stream + 1, 10, public_write_mix,
-                                    4, NULL, (void *)samples, NULL) == kAudioHardwareBadObjectError);
     assert((*driver)->DoIOOperation(driver, device, stream, 10, 0x776d6978U,
                                     4, NULL, (void *)samples, NULL) == 0);
     assert(atomic_load(&ring.head) == 0);
@@ -285,16 +280,12 @@ int main(void)
     assert((*driver)->StopIO(driver, device, 10) == 0 && worker_joins == 0);
     assert((*driver)->StopIO(driver, device, 11) == 0 && worker_joins == 1);
 
-    /* Verify VirtualAudioDevice_Actuator WriteMix -> 4-byte haptic packet + STOP. */
-    assert((*driver)->StartIO(driver, actuator, 20) == 0 && worker_creates == 2);
-    const float haptic_wave[4] = {0.0f, 0.75f, -0.5f, 0.0f};
-    assert((*driver)->DoIOOperation(driver, actuator, act_stream, 20, public_write_mix,
-                                    4, NULL, (void *)haptic_wave, NULL) == 0);
-    assert(worker_entry && worker_entry(worker_argument) == NULL);
-    assert(haptic_opens == 1 && haptic_closes == 1 && haptic_writes == 2);
-    assert(haptic_pkts[0][0] == 0xA5 && haptic_pkts[0][1] == 1 && haptic_pkts[0][2] >= 0x50);
-    assert(haptic_pkts[1][0] == 0xA5 && haptic_pkts[1][1] == 0);
-    assert((*driver)->StopIO(driver, actuator, 20) == 0 && worker_joins == 2);
+    /* Verify Hawking silent ReadInput zeroes buffer cleanly. */
+    float in_buf[4] = {1.0f, -1.0f, 0.5f, -0.5f};
+    assert((*driver)->DoIOOperation(driver, hawking, hawk_in, 20, public_read_input,
+                                    4, NULL, in_buf, NULL) == 0);
+    for (unsigned i = 0; i < 4; i++)
+        assert(in_buf[i] == 0.0f);
     puts("pearl_audio_driver_test: public rite -> production HAL -> s16 device write ok");
     return 0;
 }

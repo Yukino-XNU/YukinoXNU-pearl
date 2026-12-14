@@ -39,6 +39,7 @@ typedef CFUUIDBytes REFIID;
 #define E_NOINTERFACE ((HRESULT)0x80004002U)
 
 Boolean CFEqual(CFTypeRef left, CFTypeRef right);
+CFTypeRef CFRetain(CFTypeRef value);
 void CFRelease(CFTypeRef value);
 CFUUIDRef CFUUIDCreateFromUUIDBytes(CFAllocatorRef allocator, CFUUIDBytes bytes);
 CFUUIDRef CFUUIDGetConstantUUIDWithBytes(CFAllocatorRef allocator,
@@ -72,6 +73,7 @@ enum {
     kAudioChannelLayoutTag_UseChannelDescriptions = 0U,
     kAudioChannelLabel_Left = 1U,
     kAudioChannelLabel_Right = 2U,
+    kAudioChannelLabel_Mono = 42U,
 };
 
 typedef struct {

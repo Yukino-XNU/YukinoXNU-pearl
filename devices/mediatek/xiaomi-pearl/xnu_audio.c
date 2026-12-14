@@ -323,8 +323,7 @@ unsigned pearl_audio_sink_write(const short *pcm, unsigned frames,
             unsigned at = (unsigned)(played % PEARL_AUDIO_DL1_FRAMES);
             for (unsigned i = 0; i < PEARL_AUDIO_PACE_LEAD; i++) {
                 unsigned f = (at + i) % PEARL_AUDIO_DL1_FRAMES;
-                speaker.loop[2U * f] = 0;
-                speaker.loop[2U * f + 1U] = 0;
+                speaker.loop[f] = 0;
             }
             speaker.queued = played + PEARL_AUDIO_PACE_LEAD;
             speaker.write_index =
@@ -478,9 +477,33 @@ void pearl_audio_shell(const char *args, void (*out)(const char *))
             return;
         }
         lck_mtx_lock(speaker.lock);
-        speaker_beep("LR", 64, 3);
+        speaker_beep("L", 64, 1);
+        speaker_beep("R", 96, 2);
+        speaker_beep("LR", 128, 3);
         lck_mtx_unlock(speaker.lock);
-        out("OK beep played\n");
+        out("OK beep L/R/LR played\n");
+        return;
+    }
+    if (args && (!strcmp(args, "sw 0") || !strcmp(args, "sw 1"))) {
+        unsigned val = (args[3] == '1') ? 1U : 0U;
+        int rc = lk_mtk_gpio_output(&speaker.gpio, PEARL_AUDIO_SPK_SW_PIN, val);
+        char b[64];
+        snprintf(b, sizeof(b), "OK spk-sw GPIO160=%u rc=%d\n", val, rc);
+        out(b);
+        return;
+    }
+    if (args && !strncmp(args, "tfa ", 4)) {
+        unsigned addr = 0, reg = 0, val = 0;
+        const char *q = args + 4;
+        char *e1 = NULL, *e2 = NULL;
+        addr = (unsigned)strtoul(q, &e1, 16);
+        if (e1 && *e1 == ' ') reg = (unsigned)strtoul(e1 + 1, &e2, 16);
+        if (e2 && *e2 == ' ') val = (unsigned)strtoul(e2 + 1, NULL, 16);
+        unsigned char pkt[3] = { (unsigned char)reg, (unsigned char)(val >> 8), (unsigned char)val };
+        int rc = speaker.io.transfer ? speaker.io.transfer(speaker.io.context, addr, pkt, 3, 0, 0) : -1;
+        char b[80];
+        snprintf(b, sizeof(b), "OK tfa 0x%02x reg 0x%02x = 0x%04x rc=%d\n", addr, reg, val, rc);
+        out(b);
         return;
     }
     char buf[256], hal_buf[96];

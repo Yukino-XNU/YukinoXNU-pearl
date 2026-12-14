@@ -206,7 +206,7 @@ static void check_afe(void)
     CHECK(end >= 0 && a.value[end] == 0x1e105fffU);
     CHECK(i2s3 >= 0 && a.value[i2s3] == 0x00000a0bU);
     CHECK(dac >= 0 && a.value[dac] == 0x00000001U);
-    CHECK(PEARL_AUDIO_DL1_FRAMES == 2048U);
+    CHECK(PEARL_AUDIO_DL1_FRAMES == 4096U);
     CHECK(PEARL_AUDIO_AFE_SRAM == PEARL_AUDIO_AFE_BASE + PEARL_AUDIO_AFE_WINDOW);
 
     struct pearl_audio_io none = {&a, 0, 0, 0, 0, 0};
@@ -220,26 +220,30 @@ static void check_afe(void)
     }
 }
 
-static int sample_of(lk_u32 word)
+static int sample_l(lk_u32 word)
 {
-    CHECK((word & 0xffffU) == 0); /* 16-bit sample in bits 31:16 */
+    return (short)(word & 0xffffU);
+}
+
+static int sample_r(lk_u32 word)
+{
     return (short)(word >> 16);
 }
 
 static void check_tone(void)
 {
     enum { FRAMES = PEARL_AUDIO_DL1_FRAMES };
-    static lk_u32 loop[FRAMES * 2 + 2];
+    static lk_u32 loop[FRAMES + 2];
     for (unsigned mask = 1; mask <= 3; mask++) {
-        for (unsigned i = 0; i < FRAMES * 2 + 2; i++)
+        for (unsigned i = 0; i < FRAMES + 2; i++)
             loop[i] = 0xdeadbeefU;
         pearl_audio_tone_fill(loop, FRAMES, 32, PEARL_AUDIO_BEEP_AMPLITUDE,
                               mask);
-        CHECK(loop[FRAMES * 2] == 0xdeadbeefU); /* no overrun */
-        CHECK(loop[FRAMES * 2 + 1] == 0xdeadbeefU);
+        CHECK(loop[FRAMES] == 0xdeadbeefU); /* no overrun */
+        CHECK(loop[FRAMES + 1] == 0xdeadbeefU);
         int peak = 0, crossings = 0, prev = 0;
         for (unsigned i = 0; i < FRAMES; i++) {
-            int l = sample_of(loop[2 * i]), r = sample_of(loop[2 * i + 1]);
+            int l = sample_l(loop[i]), r = sample_r(loop[i]);
             int s = (mask & 1) ? l : r;
             CHECK((mask & 1) || l == 0);
             CHECK((mask & 2) || r == 0);
@@ -247,9 +251,9 @@ static void check_tone(void)
                 CHECK(l == r);
             if (abs(s) > peak)
                 peak = abs(s);
-            /* 64 frames per period: the loop repeats seamlessly */
-            int next = (mask & 1) ? sample_of(loop[2 * ((i + 64) % FRAMES)])
-                                  : sample_of(loop[2 * ((i + 64) % FRAMES) + 1]);
+            /* 128 frames per period: the loop repeats seamlessly */
+            int next = (mask & 1) ? sample_l(loop[(i + 128) % FRAMES])
+                                  : sample_r(loop[(i + 128) % FRAMES]);
             CHECK(next == s);
             if (i && ((prev < 0 && s >= 0) || (prev >= 0 && s < 0)))
                 crossings++;
@@ -261,36 +265,40 @@ static void check_tone(void)
     }
     /* amplitude is clamped to full scale, zero amplitude is silence */
     pearl_audio_tone_fill(loop, FRAMES, 16, 70000, 3);
-    for (unsigned i = 0; i < FRAMES * 2; i++)
-        CHECK(abs(sample_of(loop[i])) <= 32767);
+    for (unsigned i = 0; i < FRAMES; i++) {
+        CHECK(abs(sample_l(loop[i])) <= 32767);
+        CHECK(abs(sample_r(loop[i])) <= 32767);
+    }
     pearl_audio_tone_fill(loop, FRAMES, 32, 0, 3);
-    for (unsigned i = 0; i < FRAMES * 2; i++)
+    for (unsigned i = 0; i < FRAMES; i++)
         CHECK(loop[i] == 0);
     pearl_audio_tone_fill(0, FRAMES, 32, 100, 3);
     pearl_audio_loop_clear(loop, 4);
-    for (unsigned i = 0; i < 8; i++)
+    for (unsigned i = 0; i < 4; i++)
         CHECK(loop[i] == 0);
 }
 
 static void check_put(void)
 {
-    static lk_u32 loop[2 * 8 + 2];
+    static lk_u32 loop[8 + 2];
     short pcm[2 * 6] = {1, -1, 32767, -32768, 2, 3, 4, 5, 6, 7, 8, 9};
     unsigned index = 5;
-    for (unsigned i = 0; i < 18; i++)
+    for (unsigned i = 0; i < 10; i++)
         loop[i] = 0xdeadbeefU;
     CHECK(pearl_audio_loop_put(loop, 8, &index, pcm, 6) == 6);
     CHECK(index == 3); /* 5 + 6 wraps at 8 */
-    CHECK(loop[2 * 5] == 0x00010000U && loop[2 * 5 + 1] == 0xffff0000U);
-    CHECK(loop[2 * 6] == 0x7fff0000U && loop[2 * 6 + 1] == 0x80000000U);
-    CHECK(loop[2 * 0] == 0x00040000U && loop[2 * 0 + 1] == 0x00050000U);
-    CHECK(loop[2 * 2] == 0x00080000U && loop[2 * 2 + 1] == 0x00090000U);
-    CHECK(loop[2 * 3] == 0xdeadbeefU && loop[2 * 4] == 0xdeadbeefU);
-    CHECK(loop[16] == 0xdeadbeefU && loop[17] == 0xdeadbeefU);
+    CHECK(loop[5] == 0xffff0001U);
+    CHECK(loop[6] == 0x80007fffU);
+    CHECK(loop[7] == 0x00030002U);
+    CHECK(loop[0] == 0x00050004U);
+    CHECK(loop[1] == 0x00070006U);
+    CHECK(loop[2] == 0x00090008U);
+    CHECK(loop[3] == 0xdeadbeefU && loop[4] == 0xdeadbeefU);
+    CHECK(loop[8] == 0xdeadbeefU && loop[9] == 0xdeadbeefU);
     /* an out-of-range index is reduced into the loop first */
     index = 8 * 3 + 1;
     CHECK(pearl_audio_loop_put(loop, 8, &index, pcm, 1) == 1);
-    CHECK(index == 2 && loop[2] == 0x00010000U);
+    CHECK(index == 2 && loop[1] == 0xffff0001U);
     CHECK(pearl_audio_loop_put(loop, 0, &index, pcm, 1) == 0);
     CHECK(pearl_audio_loop_put(0, 8, &index, pcm, 1) == 0);
     CHECK(pearl_audio_loop_put(loop, 8, 0, pcm, 1) == 0);
@@ -300,21 +308,21 @@ static void check_put(void)
 static void check_pace(void)
 {
     unsigned late = 9;
-    CHECK(PEARL_AUDIO_PACE_HIGH == 1536U);
-    CHECK(pearl_audio_pace(1000, 512, 0, &late) == 0 && late == 0);
-    CHECK(pearl_audio_pace(1024, 512, 0, &late) == 0 && late == 0);
-    CHECK(pearl_audio_pace(1025, 512, 0, &late) == 21 && late == 0);
-    CHECK(pearl_audio_pace(2048, 512, 1000, &late) == 500 && late == 0);
+    CHECK(PEARL_AUDIO_PACE_HIGH == 3072U);
+    CHECK(pearl_audio_pace(2500, 512, 0, &late) == 0 && late == 0);
+    CHECK(pearl_audio_pace(2560, 512, 0, &late) == 0 && late == 0);
+    CHECK(pearl_audio_pace(2561, 512, 0, &late) == 21 && late == 0);
+    CHECK(pearl_audio_pace(3584, 512, 1000, &late) == 500 && late == 0);
     CHECK(pearl_audio_pace(500, 512, 500, &late) == 0 && late == 1);
     CHECK(pearl_audio_pace(400, 512, 500, &late) == 0 && late == 1);
     CHECK(pearl_audio_pace(1000000000000ULL, 512, 1000000000000ULL - 100,
                            &late) == 0 && late == 0);
-    CHECK(pearl_audio_pace(1025, 512, 0, 0) == 21);
+    CHECK(pearl_audio_pace(2561, 512, 0, 0) == 21);
     /* the writer never gets a whole loop ahead: after waiting the returned
      * time, the same chunk fits under the high mark */
     for (unsigned long long q = 1; q < 6000; q += 37) {
         for (unsigned f = 1; f <= 512; f += 73) {
-            unsigned long long played = q > 1500 ? q - 1500 : 0;
+            unsigned long long played = q > 3000 ? q - 3000 : 0;
             unsigned w = pearl_audio_pace(q, f, played, &late);
             unsigned long long caught = played + (unsigned long long)w *
                 PEARL_AUDIO_RATE / 1000000ULL;

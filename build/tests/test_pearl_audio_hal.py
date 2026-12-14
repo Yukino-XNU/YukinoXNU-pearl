@@ -120,7 +120,7 @@ class AudioHalTests(unittest.TestCase):
     def test_driver_traces_queries(self):
         drv = (ROOT / 'build/pearl-audio/Driver.c').read_text()
         for line in ('trace("has", o, a, known);', 'say("StartIO', 'say("StopIO',
-                     'say("AddDeviceClient', 'say("first WriteMix'):
+                     'say("AddDeviceClient', 'say("first write'):
             self.assertIn(line, drv)
 
 

@@ -46,6 +46,16 @@ typedef struct AudioServerPlugInIOCycleInfo AudioServerPlugInIOCycleInfo;
 typedef struct AudioServerPlugInHostInterface AudioServerPlugInHostInterface;
 typedef const AudioServerPlugInHostInterface *AudioServerPlugInHostRef;
 
+struct AudioServerPlugInHostInterface {
+    OSStatus (*PropertiesChanged)(AudioServerPlugInHostRef, AudioObjectID, UInt32,
+                                  const AudioObjectPropertyAddress *);
+    OSStatus (*CopyFromStorage)(AudioServerPlugInHostRef, CFStringRef, CFPropertyListRef *);
+    OSStatus (*WriteToStorage)(AudioServerPlugInHostRef, CFStringRef, CFPropertyListRef);
+    OSStatus (*DeleteFromStorage)(AudioServerPlugInHostRef, CFStringRef);
+    OSStatus (*RequestDeviceConfigurationChange)(AudioServerPlugInHostRef, AudioObjectID,
+                                                 UInt64, void *);
+};
+
 typedef struct AudioServerPlugInDriverInterface AudioServerPlugInDriverInterface;
 typedef AudioServerPlugInDriverInterface **AudioServerPlugInDriverRef;
 
@@ -162,9 +172,31 @@ enum {
     kAudioStreamPropertyAvailablePhysicalFormats = PEARL_FCC('p', 'f', 't', 'a'),
 
     kAudioDeviceTransportTypeBuiltIn = PEARL_FCC('b', 'l', 't', 'n'),
+    kAudioPlugInPropertyBoxList = PEARL_FCC('b', 'o', 'x', '#'),
+    kAudioPlugInPropertyTranslateUIDToBox = PEARL_FCC('u', 'i', 'd', 'b'),
+
+    kAudioSelectorControlClassID = PEARL_FCC('s', 'l', 'c', 't'),
+    kAudioDataSourceControlClassID = PEARL_FCC('d', 's', 'r', 'c'),
+    kAudioSelectorControlPropertyCurrentItem = PEARL_FCC('s', 'c', 'c', 'i'),
+    kAudioSelectorControlPropertyAvailableItems = PEARL_FCC('s', 'c', 'a', 'i'),
+    kAudioSelectorControlPropertyItemName = PEARL_FCC('s', 'c', 'i', 'n'),
+
+    kAudioLevelControlClassID = PEARL_FCC('l', 'e', 'v', 'l'),
+    kAudioVolumeControlClassID = PEARL_FCC('v', 'l', 'm', 'e'),
+    kAudioControlPropertyScope = PEARL_FCC('c', 's', 'c', 'p'),
+    kAudioControlPropertyElement = PEARL_FCC('c', 'e', 'l', 'm'),
+    kAudioLevelControlPropertyScalarValue = PEARL_FCC('l', 'c', 's', 'v'),
+    kAudioLevelControlPropertyDecibelValue = PEARL_FCC('l', 'c', 'd', 'v'),
+    kAudioLevelControlPropertyDecibelRange = PEARL_FCC('l', 'c', 'd', 'r'),
+    kAudioLevelControlPropertyConvertScalarToDecibels = PEARL_FCC('l', 'c', 's', 'd'),
+    kAudioLevelControlPropertyConvertDecibelsToScalar = PEARL_FCC('l', 'c', 'd', 's'),
+
     kAudioStreamTerminalTypeSpeaker = PEARL_FCC('s', 'p', 'k', 'r'),
+    kAudioStreamTerminalTypeMicrophone = PEARL_FCC('m', 'i', 'c', 'r'),
+    kPearlMicSourceInternal = PEARL_FCC('i', 'm', 'i', 'c'),
     kPearlChannelLabelMono = 42,
 
+    kAudioServerPlugInIOOperationReadInput = PEARL_FCC('r', 'e', 'a', 'd'),
     kAudioServerPlugInIOOperationWriteMix = PEARL_FCC('r', 'i', 't', 'e'),
 
     kAudioHardwareNoError = 0,
