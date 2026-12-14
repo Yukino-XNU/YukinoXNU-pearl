@@ -48,8 +48,8 @@ class PayloadTests(unittest.TestCase):
         with self.assertRaises(ValueError): pack_xnu.pack(b"\x1f\x8b")
 
     def test_command_line_limits(self):
-        pack_xnu.pack(kernel(), command_line="a" * 607)
-        for text in ("a" * 608, "bad\0arg", "bad\narg", "中文"):
+        pack_xnu.pack(kernel(), command_line="a" * 2047)
+        for text in ("a" * 2048, "bad\0arg", "bad\narg", "中文"):
             with self.assertRaises((ValueError, UnicodeError)):
                 pack_xnu.pack(kernel(), command_line=text)
 

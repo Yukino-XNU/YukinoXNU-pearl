@@ -1,0 +1,31 @@
+--- a/pexpert/pexpert/arm64/boot.h
++++ b/pexpert/pexpert/arm64/boot.h
+@@ -23,7 +23,7 @@
+  * This value matches iBoot's IBOOT_MAX_ENV_VAR_DATA_SIZE.
+  * There are no iBoot headers so have to duplicate it here for now.
+  */
+-#define BOOT_LINE_LENGTH        608
++#define BOOT_LINE_LENGTH        2048
+ 
+ /*
+  * Video information..
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2164,10 +2164,14 @@
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
+ 	int error;
+-	char buf[BOOT_LINE_LENGTH];
++	/* Keep userland kern.bootargs within iOS 16's 608-byte BOOT_LINE_LENGTH ABI
++	 * so fixed-buffer callers (e.g. watchdogd / os_variant) never hit ENOMEM,
++	 * while LK and kernel PE_parse_boot_argn() use the full 2048-byte buffer. */
++	enum { USER_BOOT_LINE_LENGTH = 608 };
++	char buf[USER_BOOT_LINE_LENGTH];
+ 
+-	strlcpy(buf, PE_boot_args(), BOOT_LINE_LENGTH);
+-	error = sysctl_io_string(req, buf, BOOT_LINE_LENGTH, 0, NULL);
++	strlcpy(buf, PE_boot_args(), sizeof(buf));
++	error = sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
+ 	return error;
+ }
+ 

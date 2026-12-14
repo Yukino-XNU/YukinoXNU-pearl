@@ -18,8 +18,8 @@ def pack(kernel, ramdisk=b"", command_line="-v keepsyms=1"):
     if len(ramdisk) > 128 * 1024 * 1024:
         raise ValueError("RAM disk exceeds 128 MiB")
     command = command_line.encode("ascii")
-    if len(command) >= 608 or any(ch < 32 or ch > 126 for ch in command):
-        raise ValueError("command line must be printable ASCII and at most 607 bytes")
+    if len(command) >= 2048 or any(ch < 32 or ch > 126 for ch in command):
+        raise ValueError("command line must be printable ASCII and at most 1023 bytes")
     command += b"\0"
     data = bytearray(HEADER.size)
 

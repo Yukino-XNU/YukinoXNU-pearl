@@ -2,7 +2,7 @@
 #include <lk/types.h>
 #include <lk/simplefb.h>
 
-#define LK_XNU_COMMAND_LINE_SIZE 608U
+#define LK_XNU_COMMAND_LINE_SIZE 2048U
 #define LK_XNU_METADATA_SIZE 98304ULL
 #define LK_XNU_ADT_OFFSET 4096ULL
 #define LK_XNU_STACK_OFFSET 81920ULL
@@ -24,12 +24,12 @@ struct lk_xnu_boot_args {
     char command_line[LK_XNU_COMMAND_LINE_SIZE];
     lk_u64 boot_flags, actual_memory_size;
 };
-_Static_assert(sizeof(struct lk_xnu_boot_args) == 736, "XNU boot_args size");
+_Static_assert(sizeof(struct lk_xnu_boot_args) == 2176, "XNU boot_args size");
 _Static_assert(__builtin_offsetof(struct lk_xnu_boot_args, virtual_base) == 8, "XNU virtual base");
 _Static_assert(__builtin_offsetof(struct lk_xnu_boot_args, video) == 40, "XNU Boot_Video");
 _Static_assert(__builtin_offsetof(struct lk_xnu_boot_args, device_tree) == 96, "XNU tree pointer");
 _Static_assert(__builtin_offsetof(struct lk_xnu_boot_args, command_line) == 108, "XNU command line");
-_Static_assert(__builtin_offsetof(struct lk_xnu_boot_args, boot_flags) == 720, "XNU boot flags");
+_Static_assert(__builtin_offsetof(struct lk_xnu_boot_args, boot_flags) == 2160, "XNU boot flags");
 
 struct lk_xnu_args_input {
     lk_u64 virtual_base, physical_base, memory_size, actual_memory_size;
